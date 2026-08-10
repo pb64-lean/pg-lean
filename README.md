@@ -365,12 +365,15 @@ uses ordinary SCRAM-SHA-256.
 
 ## Toolchain notes
 
-Bazel builds with the pinned nix Lean (4.31-pre; `Std.Async.*` namespaces).
-The host/editor toolchain (4.27) uses `lakefile.lean` for LSP only. Restart the
-language server when initializing the checkout. Verify Lean sources with
-`~/.elan/bin/lean +grpc-lean-nix-4.31`, not the host Lean: the build API uses
-`Array.replicate`, returns `String.Slice` from `trimAscii`/`drop`, and represents
-`Std.Time` offsets as `UnitVal` structures.
+Bazel builds with a Nix-built Lean 4.31-pre pinned at upstream commit
+`24bef91f9a20a45f074729e869461d374687de1c`. Lake and editors use the official
+`nightly-2026-04-25` toolchain, which is built from that same commit. Install it
+with `elan toolchain install leanprover/lean4-nightly:nightly-2026-04-25`, then
+restart the language server after initializing the checkout. Keeping the
+editor and Bazel on the same upstream revision is required: the source uses
+APIs such as `Array.replicate`, `List.splitOn`, and `ByteArray.ext_getElem` that
+are absent from Lean 4.27. The `lean4-nightly` spelling is intentional because
+Lean4IJ maps the selector directly to Elan's on-disk nightly directory.
 
 ## Unsupported surface
 
