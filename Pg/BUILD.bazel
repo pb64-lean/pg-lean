@@ -38,3 +38,14 @@ lean_library(
         "//Pg/Types:types",
     ],
 )
+
+lean_library(
+    name = "pool",
+    srcs = ["Pool.lean"],
+    deps = [
+        ":config",
+        ":connection",
+        ":error",
+        "//Pg/Protocol:protocol",
+    ],
+)

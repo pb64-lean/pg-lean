@@ -29,6 +29,7 @@ PASS extended.portal_suspend       PASS bigrow.10mb
 PASS codec.param_roundtrip         PASS copy.roundtrip_100k
 PASS pipeline.mid_error            PASS notify.cross_connection
 PASS tx.status_tracking            PASS cancel.pg_sleep
+PASS pool.parallel_four_backends   PASS pool.replaces_terminated_backend
 PASS protocol.negotiate_3_2
 ALL PASS
 ```
@@ -72,6 +73,48 @@ Connection and query operations return `Std.Async.Async`. Multiple callers may
 submit bounded batches to one connection concurrently; none of them drives the
 socket or occupies a worker while waiting for its reply.
 
+For independent PostgreSQL backends, use the fixed-size connection pool. Pool
+construction opens every physical connection concurrently and succeeds
+all-or-nothing; `withConnection` gives its callback exclusive use of one
+session and always returns the lease:
+
+```lean
+def pooledDemo : Async Unit := do
+  let pool ← match ← Pg.Pool.connectUri
+      "postgres://bill:secret@localhost:5432/mydb"
+      { size := 8, acquireTimeoutMs := 15000, maxWaiters := 1024 } with
+    | .ok pool => pure pool
+    | .error e => throw (IO.userError s!"pool startup: {e}")
+  match ← pool.withConnection fun conn =>
+      conn.query "SELECT id, name FROM jobs WHERE ready" with
+  | .error poolError => IO.eprintln s!"checkout: {poolError}"
+  | .ok (.error pgError) => IO.eprintln s!"query: {pgError}"
+  | .ok (.ok rows) => IO.println s!"{rows[0]!.rows.size} job(s)"
+  pool.close
+```
+
+Waiters are FIFO, bounded by `maxWaiters`, and subject to
+`acquireTimeoutMs` (`0` means no timeout). Hold one lease for the whole
+transaction, COPY stream, prepared-statement sequence, or LISTEN lifetime so
+all operations retain physical-session affinity. Returning an open connection
+while a transaction is active or failed triggers one `ROLLBACK`; fatal and
+non-quiescent connections are retired and replaced on a later checkout (or
+immediately when a waiter already needs the slot). User SQL is never retried.
+Prepared statements and other session state remain local to their physical
+connection: the pool deliberately does not run `DISCARD ALL`, so borrowers
+must clean up `SET`, temporary objects, advisory locks, and LISTEN state they
+do not want a later borrower to inherit. Do not retain a connection or leave
+spawned work using it after the callback returns.
+
+`Pool.close` rejects queued and future checkouts, closes idle sessions, and
+waits for active callbacks before returning; concurrent calls are idempotent.
+Call it outside `withConnection`: invoking `close` from inside a lease callback
+would wait for that same callback to return.
+The optional notice callback passed to `Pool.connect`/`connectUri` can run for
+multiple physical connections, so shared callback state must be concurrency
+safe. `Pool.stats` exposes configured, idle, active, opening, retiring, and
+queued counts for diagnostics.
+
 `pg_lean` (`Cmd/PgLean.lean`) is the command-line query client — a minimal
 non-interactive psql that works against any supported connection (all auth
 modes, TLS options, protocol 3.2). One-shot statements via the simple
@@ -111,6 +154,11 @@ bazel run //Cmd:pg_lean -- -e -b postgres://postgres@localhost/postgres \
   skip-until-Sync recovery cannot cross an owner boundary
   (`taggedStep_error_stays_in_batch`). Generic `run` rejects ambiguous
   multi-boundary, mixed extended/simple-query, and protocol-control batches.
+- **Fixed-size connection pooling**: eager all-or-nothing startup, exclusive
+  callback-scoped leases, exact FIFO/bounded waiting with acquisition timeouts,
+  graceful idempotent close, transaction rollback on return, dead-session
+  eviction, and demand-driven single-slot replacement without retrying user
+  SQL.
 - **COPY IN/OUT** streaming with exclusive connection ownership for the COPY
   lifetime; **LISTEN/NOTIFY** with an independent queue that receives messages
   even while no request is pending; **cancellation** via separate-connection
@@ -355,13 +403,26 @@ close_notify.
 Live, on demand —
 `scripts/pg-live.sh [17|18] [trust|scram|password|md5] [plain|tls|tls-verify|tls-cb]`
 runs against disposable Docker containers.
-`plain`/`tls` execute the 15-item conformance checklist; `tls-verify` generates
+`plain`/`tls` execute the 17-item conformance checklist, including four-backend
+pool overlap and forced-backend replacement; `tls-verify` generates
 throwaway roots and server certificates and proves trusted `verify-full`,
 unknown-CA rejection, hostname separation between `verify-ca` and
 `verify-full`, self-signed policy, and expiry rejection. `tls-cb` (with
 `scram`) proves that `require` and TLS `prefer` negotiate
 SCRAM-SHA-256-PLUS, plaintext `require` fails closed, and plaintext `prefer`
 uses ordinary SCRAM-SHA-256.
+
+Pool throughput, on demand — `scripts/pg-pool-bench.sh [17|18]` starts a
+disposable server and runs an optimized benchmark. It compares 64 callers on
+one shared pipelined connection with pool sizes 1/2/4/8/16/32/64 for `SELECT 1`
+and `pg_sleep(1ms)`: one-second warmup, three eight-second trials. Every trial
+reports successes, errors, request IOPS, mean/p50/p95 latency, and observed
+backend PIDs; the final line identifies the maximum eight-second median. The
+ceiling run sets acquisition timeout to zero so a saturated checkout does not
+allocate a deadline timer; set `PG_POOL_BENCH_ACQUIRE_TIMEOUT_MS` to measure a
+production timeout policy instead.
+Set `PG_URL` to use an existing server, or override the documented
+`PG_POOL_BENCH_*` environment variables in the wrapper for a shorter probe.
 
 ## Toolchain notes
 
@@ -381,8 +442,6 @@ Lean4IJ maps the selector directly to Elan's on-disk nightly directory.
 - PostgreSQL direct TLS negotiation (`sslnegotiation=direct`, ALPN
   `postgresql`), AES-GCM suites, and HelloRetryRequest.
 - Full SASLprep (NFKC tables) for non-ASCII passwords.
-- Connection pooling and bounded/backpressured queues for applications that
-  need explicit memory caps under sustained pipeline or COPY load.
 - `date`/`timestamp` ±infinity (Std.Time has no representation; decoding
   returns an error), BC dates, multi-dimensional arrays, exotic types via an
   extensible registry.

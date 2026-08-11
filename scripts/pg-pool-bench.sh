@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Reproducible connection-pool throughput benchmark.
+#
+#   scripts/pg-pool-bench.sh [17|18]
+#
+# By default this starts a disposable, plaintext/trust PostgreSQL container.
+# Set PG_URL to benchmark an existing server instead.  The Lean driver accepts
+# these optional environment overrides:
+#
+#   PG_POOL_BENCH_WARMUP_MS   (default 1000)
+#   PG_POOL_BENCH_DURATION_MS (default 8000)
+#   PG_POOL_BENCH_WORKERS     (default 64)
+#   PG_POOL_BENCH_TRIALS      (default 3)
+#   PG_POOL_BENCH_ACQUIRE_TIMEOUT_MS (default 0; ceiling mode)
+#   PG_POOL_BENCH_SIZES       (default 1,2,4,8,16,32,64)
+set -euo pipefail
+
+VERSION="${1:-17}"
+PORT="${PG_POOL_BENCH_PORT:-54400}"
+NAME="pg-lean-pool-bench-$$"
+STARTED_CONTAINER=0
+
+case "$VERSION" in
+  17|18) ;;
+  *)
+    echo "unsupported PostgreSQL version: $VERSION (expected 17 or 18)" >&2
+    exit 2
+    ;;
+esac
+
+cleanup() {
+  if [[ "$STARTED_CONTAINER" -eq 1 ]]; then
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if [[ -n "${PG_URL:-}" ]]; then
+  URL="$PG_URL"
+  echo "benchmarking caller-supplied PG_URL"
+else
+  command -v docker >/dev/null || {
+    echo "docker is required unless PG_URL points at an existing server" >&2
+    exit 2
+  }
+  docker run --rm -d --name "$NAME" -p "${PORT}:5432" \
+    -e POSTGRES_HOST_AUTH_METHOD=trust "postgres:${VERSION}" \
+    -c max_connections=200 >/dev/null
+  STARTED_CONTAINER=1
+  URL="postgres://postgres@localhost:${PORT}/postgres"
+
+  for _ in $(seq 1 120); do
+    if docker exec "$NAME" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.25
+  done
+  if ! docker exec "$NAME" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; then
+    echo "postgres did not become ready" >&2
+    docker logs "$NAME" >&2 || true
+    exit 1
+  fi
+fi
+
+echo "building optimized benchmark"
+bazel build -c opt //Integration:pg_pool_bench
+
+echo "running benchmark against $URL"
+PG_URL="$URL" bazel run -c opt --noshow_progress //Integration:pg_pool_bench

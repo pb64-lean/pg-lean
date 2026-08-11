@@ -67,6 +67,17 @@ lean_test(
 )
 
 lean_test(
+    name = "pg_pool_test",
+    srcs = ["PoolTest.lean"],
+    deps = [
+        "//Pg:config",
+        "//Pg:connection",
+        "//Pg:pool",
+        "//Test/Support:pg_test_support",
+    ],
+)
+
+lean_test(
     name = "pg_tls_test",
     srcs = ["TlsTest.lean"],
     data = glob(["Fixtures/TlsCertificateVerify/*.pem"]),

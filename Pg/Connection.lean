@@ -1219,6 +1219,27 @@ def protocolVersion (conn : Connection) : Async Machine.ProtocolVersion :=
 def negotiatedSaslMechanism? (conn : Connection) : Async (Option String) :=
   conn.state.atomically do pure (← get).machine.negotiatedSaslMechanism?
 
+/-- Return the transaction status only when the connection is open and no
+protocol work is in flight.  A pool uses this atomic snapshot before returning
+a physical session to another borrower.  `none` deliberately conflates a
+closed connection with a connection whose caller retained asynchronous work:
+neither is safe to reuse. -/
+def quiescentTransactionStatus? (conn : Connection) :
+    Async (Option Protocol.TxStatus) :=
+  conn.state.atomically do
+    let st ← get
+    if st.life != .open || !st.pending.isEmpty || !st.routing.isEmpty ||
+        st.exclusiveOwner.isSome then
+      pure none
+    else
+      match st.machine.phase with
+      | .running pipe =>
+        if pipe.current.isNone && pipe.queued.isEmpty && !pipe.aborted then
+          pure (some st.machine.txStatus)
+        else
+          pure none
+      | .startup _ | .closed => pure none
+
 def usesTls (conn : Connection) : Bool := conn.tls.isSome
 
 def peerCertificate? (conn : Connection) : Async (Option ByteArray) := do

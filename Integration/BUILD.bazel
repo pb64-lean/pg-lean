@@ -11,7 +11,20 @@ lean_binary(
     deps = [
         "//Pg:config",
         "//Pg:connection",
+        "//Pg:pool",
         "//Pg/Crypto:crypto",
+        "//Pg/Types:types",
+    ],
+)
+
+# Opt-in real-server benchmark (never part of `bazel test`):
+#   scripts/pg-pool-bench.sh [17|18]
+lean_binary(
+    name = "pg_pool_bench",
+    srcs = ["PoolBench.lean"],
+    deps = [
+        "//Pg:connection",
+        "//Pg:pool",
         "//Pg/Types:types",
     ],
 )

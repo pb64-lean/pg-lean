@@ -1,5 +1,6 @@
 import Pg.Connection
 import Pg.Config
+import Pg.Pool
 import Pg.Types.Codec
 import Pg.Crypto.Hex
 
@@ -321,6 +322,70 @@ def transportSecurity (ctx : Ctx) : Async (Option String) := do
   else
     pure none
 
+def poolParallelBackends (ctx : Ctx) : Async (Option String) := do
+  let pool ← match ← Pool.connectUri ctx.url { size := 4 } with
+    | .ok pool => pure pool
+    | .error e => return some s!"pool startup: {e}"
+  let started ← IO.monoNanosNow
+  let mut tasks := #[]
+  for _ in [0:4] do
+    tasks := tasks.push (← Async.toIO do
+      match ← pool.withConnection fun conn => do
+        match ← conn.query "SELECT pg_backend_pid(), pg_sleep(0.25)" with
+        | .error _ => pure none
+        | .ok rows => pure ((rows[0]!.get (α := Int) 0 0).toOption)
+      with
+      | .ok pid => pure pid
+      | .error _ => pure none)
+  let mut pids := #[]
+  for task in tasks do
+    if let some pid ← Async.ofAsyncTask task then
+      unless pids.contains pid do
+        pids := pids.push pid
+  let elapsedMs := ((← IO.monoNanosNow) - started) / 1000000
+  pool.close
+  expectIs (pids.size == 4 && elapsedMs < 800)
+    s!"backends {repr pids}, elapsed {elapsedMs}ms (four serial sleeps need about 1000ms)"
+
+def poolReplacesTerminatedBackend (ctx : Ctx) : Async (Option String) := do
+  let pool ← match ← Pool.connectUri ctx.url { size := 1 } with
+    | .ok pool => pure pool
+    | .error e => return some s!"pool startup: {e}"
+  let first ← pool.withConnection fun conn => do
+    match ← conn.query "SELECT pg_backend_pid()" with
+    | .error e => pure (none, some s!"initial pid: {e}")
+    | .ok rows =>
+      match (rows[0]!.get (α := Int) 0 0).toOption with
+      | none => pure (none, some "initial pid did not decode")
+      | some pid =>
+        let killer ← connectUri ctx.url
+        let killed ← killer.query s!"SELECT pg_terminate_backend({pid})"
+        killer.close
+        match killed with
+        | .error e => pure (some pid, some s!"terminate: {e}")
+        | .ok _ =>
+          -- The checked-out physical session must surface its original
+          -- disconnect once; the pool never retries user SQL implicitly.
+          match ← conn.query "SELECT 1" with
+          | .error _ => pure (some pid, none)
+          | .ok _ => pure (some pid, some "query unexpectedly survived termination")
+  let result ← match first with
+    | .error e => pure (some s!"first checkout: {e}")
+    | .ok (_, some why) => pure (some why)
+    | .ok (none, none) => pure (some "first checkout returned no pid")
+    | .ok (some oldPid, none) =>
+      match ← pool.withConnection fun conn => do
+        match ← conn.query "SELECT pg_backend_pid()" with
+        | .error _ => pure none
+        | .ok rows => pure ((rows[0]!.get (α := Int) 0 0).toOption)
+      with
+      | .error e => pure (some s!"replacement checkout: {e}")
+      | .ok none => pure (some "replacement pid did not decode")
+      | .ok (some newPid) =>
+        expectIs (newPid != oldPid) s!"replacement reused terminated pid {oldPid}"
+  pool.close
+  pure result
+
 def protocolNegotiation (ctx : Ctx) : Async (Option String) := do
   let cfg ← match ConnectConfig.parseUri ctx.url with
     | .ok cfg => pure cfg
@@ -382,6 +447,8 @@ def runChecklist : Async UInt32 := do
   item ctx "copy.roundtrip_100k" (copyRoundtrip ctx)
   item ctx "notify.cross_connection" (listenNotify ctx)
   item ctx "cancel.pg_sleep" (cancelSleep ctx)
+  item ctx "pool.parallel_four_backends" (poolParallelBackends ctx)
+  item ctx "pool.replaces_terminated_backend" (poolReplacesTerminatedBackend ctx)
   item ctx "protocol.negotiate_3_2" (protocolNegotiation ctx)
   let failures ← ctx.failures.get
   if failures == 0 then
