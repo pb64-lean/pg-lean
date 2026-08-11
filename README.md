@@ -417,12 +417,20 @@ disposable server and runs an optimized benchmark. It compares 64 callers on
 one shared pipelined connection with pool sizes 1/2/4/8/16/32/64 for `SELECT 1`
 and `pg_sleep(1ms)`: one-second warmup, three eight-second trials. Every trial
 reports successes, errors, request IOPS, mean/p50/p95 latency, and observed
-backend PIDs; the final line identifies the maximum eight-second median. The
-ceiling run sets acquisition timeout to zero so a saturated checkout does not
-allocate a deadline timer; set `PG_POOL_BENCH_ACQUIRE_TIMEOUT_MS` to measure a
-production timeout policy instead.
-Set `PG_URL` to use an existing server, or override the documented
-`PG_POOL_BENCH_*` environment variables in the wrapper for a shorter probe.
+backend PIDs; on Linux it also reports process-wide client CPU per request and
+the equivalent number of CPU cores. The `MAX_8S_MEDIAN` line identifies the
+maximum eight-second median. The ceiling run sets acquisition timeout to zero so a
+saturated checkout does not allocate a deadline timer; set
+`PG_POOL_BENCH_ACQUIRE_TIMEOUT_MS` to measure a production timeout policy
+instead. Set `PG_POOL_BENCH_DIRECT_SIZE=64` (or the selected worker count) to
+add a one-worker-per-connection diagnostic that isolates pool checkout/return
+cost from connection and protocol cost without changing the default matrix.
+Set `LEAN_NUM_THREADS` to pin the Lean runtime scheduler width when comparing
+runs; leave it unset to retain Lean's hardware-derived default. The benchmark
+config line reports the configured value or `hardware-default`. Set `PG_URL`
+to use an existing server, or override the documented `PG_POOL_BENCH_*`
+environment variables in the wrapper for a shorter probe. The wrapper never
+prints the supplied URL, which may contain database credentials.
 
 ## Toolchain notes
 

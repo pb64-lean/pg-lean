@@ -148,11 +148,19 @@ def cstring? (r : Reader) : Option (String × Reader) :=
 
 def take? (r : Reader) (n : Nat) : Option (ByteArray × Reader) :=
   if r.off + n ≤ r.bytes.size then
-    some (r.bytes.extract r.off (r.off + n), { r with off := r.off + n })
+    let next := { r with off := r.off + n }
+    if r.off == 0 && n == r.bytes.size then
+      some (r.bytes, next)
+    else
+      some (r.bytes.extract r.off (r.off + n), next)
   else none
 
 def rest (r : Reader) : ByteArray × Reader :=
-  (r.bytes.extract r.off r.bytes.size, { r with off := r.bytes.size })
+  let bytes :=
+    if r.off == 0 then r.bytes
+    else if r.off ≥ r.bytes.size then ByteArray.empty
+    else r.bytes.extract r.off r.bytes.size
+  (bytes, { r with off := r.bytes.size })
 
 end Reader
 
@@ -183,7 +191,11 @@ private def rdone (what : String) : DecodeM Unit := do
   unless r.atEnd do throw s!"{what}: {r.remaining} trailing bytes"
 
 private def rcount (n : Nat) (item : DecodeM α) : DecodeM (Array α) := do
-  let mut out := Array.empty
+  -- Counts are server-controlled (and one is UInt32 on the wire).  Reserve
+  -- enough for ordinary batches without turning a corrupt count in a tiny
+  -- payload into a giant speculative allocation.
+  let capacity := min n (min (← get).remaining 4096)
+  let mut out := Array.emptyWithCapacity capacity
   for _ in [0:n] do
     out := out.push (← item)
   pure out

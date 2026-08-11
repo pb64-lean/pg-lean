@@ -13,6 +13,15 @@
 #   PG_POOL_BENCH_TRIALS      (default 3)
 #   PG_POOL_BENCH_ACQUIRE_TIMEOUT_MS (default 0; ceiling mode)
 #   PG_POOL_BENCH_SIZES       (default 1,2,4,8,16,32,64)
+#   PG_POOL_BENCH_DIRECT_SIZE (default 0; set equal to WORKERS to compare
+#                              one dedicated connection per worker)
+#   LEAN_NUM_THREADS           (default unset; Lean's hardware-derived default)
+#
+# On Linux each trial and case median also reports process-wide user+system
+# CPU per successful request.  This is collected from /proc/self/stat and does
+# not require perf, a profiler, or an additional native benchmark dependency.
+# Pin LEAN_NUM_THREADS to compare runs with the same Lean scheduler width; the
+# benchmark config line records either that value or `hardware-default`.
 set -euo pipefail
 
 VERSION="${1:-17}"
@@ -67,5 +76,5 @@ fi
 echo "building optimized benchmark"
 bazel build -c opt //Integration:pg_pool_bench
 
-echo "running benchmark against $URL"
+echo "running benchmark"
 PG_URL="$URL" bazel run -c opt --noshow_progress //Integration:pg_pool_bench

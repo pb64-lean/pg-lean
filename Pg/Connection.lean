@@ -65,6 +65,15 @@ def getByName (rs : Rows) (row : Nat) (name : String) [PgDecode α] : Except Str
 
 end Rows
 
+/-!
+Awaiting a call's plain `IO.Promise` through the generic `MonadAwait` instance
+schedules a task solely to wrap its PostgreSQL result in `Except.ok`.  The
+specialized await below performs only that constant-time envelope conversion
+synchronously when the promise resolves; the surrounding `Async` bind remains
+asynchronous, so no parser, result fold, or user continuation runs inline.
+-/
+private abbrev CallResult := Except Error (Array Machine.Event)
+
 inductive Life where
   | open
   | closing
@@ -123,6 +132,61 @@ structure Connection where
   cancellation connection without touching the coordinator. -/
   cancelKey : Option Machine.BackendKey
 
+/-!
+`Std.Async.TCP.recv?` allocates a `ByteArray` with the full requested capacity
+before any bytes arrive.  Keeping a fixed 64 KiB receive request therefore
+reserves 64 KiB for every small OLTP response.  Start at PostgreSQL's customary
+8 KiB buffering scale, grow quickly when the peer fills it, and shrink only
+after sustained sparse reads so large rows and COPY streams retain a wide
+window.
+
+This policy affects allocation and read fragmentation only.  The sole reader
+still feeds every received byte, in order, through the same TLS and protocol
+state machines.
+-/
+private def minReceiveBytes : Nat := 8 * 1024
+private def maxReceiveBytes : Nat := 64 * 1024
+private def sparseReadsBeforeShrink : Nat := 4
+
+private structure ReceiveSizing where
+  bytes : Nat := minReceiveBytes
+  sparseReads : Nat := 0
+  deriving Repr, BEq, Inhabited
+
+private def ReceiveSizing.afterRead (sizing : ReceiveSizing)
+    (received : Nat) : ReceiveSizing :=
+  if received >= sizing.bytes then
+    { bytes := min maxReceiveBytes (sizing.bytes * 2), sparseReads := 0 }
+  else if received * 4 <= sizing.bytes then
+    let sparseReads := sizing.sparseReads + 1
+    if sparseReads >= sparseReadsBeforeShrink then
+      { bytes := max minReceiveBytes (sizing.bytes / 2), sparseReads := 0 }
+    else
+      { sizing with sparseReads }
+  else
+    { sizing with sparseReads := 0 }
+
+private def ReceiveSizing.afterReads (sizing : ReceiveSizing)
+    (reads : Array Nat) : ReceiveSizing :=
+  reads.foldl ReceiveSizing.afterRead sizing
+
+-- Focused policy checks: grow immediately, shrink only with hysteresis, and
+-- never move beyond the intended bounds.
+private example :
+    (ReceiveSizing.afterRead {} minReceiveBytes).bytes = 16 * 1024 := by decide
+
+private example :
+    (ReceiveSizing.afterRead { bytes := maxReceiveBytes } maxReceiveBytes).bytes =
+      maxReceiveBytes := by decide
+
+private example :
+    (ReceiveSizing.afterReads { bytes := maxReceiveBytes }
+      #[1, 1, 1]).bytes = maxReceiveBytes := by decide
+
+private example :
+    (ReceiveSizing.afterReads { bytes := maxReceiveBytes }
+      #[1, 1, 1, 1]).bytes = 32 * 1024 := by decide
+
 private def sendWire (socket : TCP.Socket.Client) (bytes : ByteArray) : Async Unit := do
   if bytes.size > 0 then
     socket.send bytes
@@ -136,8 +200,9 @@ private def sendTlsFatalAlert (socket : TCP.Socket.Client)
   | .ok output =>
     try sendWire socket output.wireBytes catch _ => pure ()
 
-private def recvWire (socket : TCP.Socket.Client) : Async (Option ByteArray) :=
-  socket.recv? 65536
+private def recvWire (socket : TCP.Socket.Client)
+    (bytes : Nat := maxReceiveBytes) : Async (Option ByteArray) :=
+  socket.recv? bytes.toUInt64
 
 private def shutdownSocket (socket : TCP.Socket.Client) : Async Unit := do
   try socket.shutdown catch _ => pure ()
@@ -235,8 +300,13 @@ private def enqueueApplicationLocked (conn : Connection) (bytes : ByteArray) :
     IO (Except Error Unit) := do
   if bytes.isEmpty then return .ok ()
   try
-    let wire ← conn.tlsLock.atomically do
-      sealTransportBytes conn.tls bytes
+    -- Plaintext has no transport state to serialize.  Avoid taking the TLS
+    -- mutex on every query in the overwhelmingly common plaintext fast path;
+    -- the coordinator already orders outbound application messages.
+    let wire ← match conn.tls with
+      | none => pure bytes
+      | some _ => conn.tlsLock.atomically do
+        sealTransportBytes conn.tls bytes
     if ← conn.outbound.trySend (.wire wire) then
       pure (.ok ())
     else
@@ -445,9 +515,10 @@ private inductive ReaderOutcome where
   | failed (error : Error) (calls : Array PendingCall)
   | continued (actions : Option RouteActions)
 
-private partial def readerLoop (conn : Connection) : Async Unit := do
+private partial def readerLoop (conn : Connection)
+    (receiveSizing : ReceiveSizing := {}) : Async Unit := do
   try
-    match ← recvWire conn.socket with
+    match ← recvWire conn.socket receiveSizing.bytes with
     | none =>
       let cleanTlsEof ← conn.tlsLock.atomically do
         match conn.tls with
@@ -456,6 +527,7 @@ private partial def readerLoop (conn : Connection) : Async Unit := do
       failConnection conn (if cleanTlsEof then .disconnected
         else .transport "TLS connection closed without close_notify")
     | some wireChunk =>
+      let nextReceiveSizing := receiveSizing.afterRead wireChunk.size
       -- The coordinator orders TLS read transitions, generated TLS replies,
       -- application sealing, and writer-queue insertion.  In particular a
       -- KeyUpdate reply is queued before any caller can seal later data.
@@ -464,8 +536,12 @@ private partial def readerLoop (conn : Connection) : Async Unit := do
         if st.life == .closed then
           pure ReaderOutcome.stop
         else
-          let opened ← conn.tlsLock.atomically do
-            openTransportBytes conn.tls wireChunk
+          -- As on the write side, plaintext has no record-layer state.  The
+          -- reader is unique, so only TLS connections need the nested lock.
+          let opened ← match conn.tls with
+            | none => pure (.ok (some wireChunk) ByteArray.empty)
+            | some _ => conn.tlsLock.atomically do
+              openTransportBytes conn.tls wireChunk
           match opened with
           | .error error alert =>
             unless alert.isEmpty do discard <| conn.outbound.trySend (.wire alert)
@@ -523,10 +599,10 @@ private partial def readerLoop (conn : Connection) : Async Unit := do
               (Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat 1000))
           catch _ => pure ()
         try conn.socket.shutdown catch _ => pure ()
-      | .continued none => readerLoop conn
+      | .continued none => readerLoop conn nextReceiveSizing
       | .continued (some actions) =>
         applyRouteActions conn actions
-        readerLoop conn
+        readerLoop conn nextReceiveSizing
   catch e =>
     failConnection conn (.transport (toString e))
     try conn.socket.shutdown catch _ => pure ()
@@ -980,6 +1056,11 @@ private def submitCopyControl (conn : Connection) (owner : Machine.OwnerId)
     pure (.error e)
   | .ok () => pure (.ok ())
 
+private def awaitCallCompletion
+    (completion : IO.Promise CallResult) : Async CallResult :=
+  Async.ofAsyncTask <| completion.result!.map (sync := true) fun result =>
+    (Except.ok result : Except IO.Error CallResult)
+
 /-- Submit one bounded batch.  Batches are admitted concurrently and written
 in submission order.  Each batch must have exactly one final ReadyForQuery
 boundary; protocol-control traffic is reserved for the dedicated COPY/close
@@ -988,7 +1069,7 @@ def run (conn : Connection) (reqs : Array Machine.Request) :
     Async (Except Error (Array Machine.Event)) := do
   match ← submitBatch conn reqs with
   | .error e => pure (.error e)
-  | .ok call => await call.completion
+  | .ok call => awaitCallCompletion call.completion
 
 /-- Interpret a simple-query event stream: one `Rows` per statement. -/
 private def foldSimple (events : Array Machine.Event) :
@@ -1117,7 +1198,7 @@ def copyIn (conn : Connection) (sql : String)
     match ← submitCopyControl conn call.owner finish with
     | .error e => pure (.error e)
     | .ok () =>
-      match ← await call.completion with
+      match ← awaitCallCompletion call.completion with
       | .error e => pure (.error e)
       | .ok events =>
         match firstServerError events with
@@ -1154,7 +1235,7 @@ def copyOut (conn : Connection) (sql : String) (sink : ByteArray → Async Unit)
   | .error e => pure (.error e)
   | .ok _ =>
     pumpCopyOut data sink
-    match ← await call.completion with
+    match ← awaitCallCompletion call.completion with
     | .error e => pure (.error e)
     | .ok events =>
       match firstServerError events with

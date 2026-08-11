@@ -411,6 +411,60 @@ def replacementTest : IO Unit := do
   runAsync (Pool.close pool)
   finishServer serverTask "replacement server"
 
+/-- Close a session only after its first lease has returned to the pool, then
+accept the replacement opened by the next checkout.  The client test waits on
+the connection's monotonic `closeDone` signal, so no scheduler delay is used to
+guess when the background reader has observed EOF. -/
+def serveIdlePeerDisconnect (server : TCP.Socket.Server) (control : ServerControl)
+    (closeIdle : IO.Promise Unit) : IO Unit := do
+  let initial ← server.accept.block
+  readStartup initial
+  let conn ← ServerConn.mk' initial
+  send initial (authOk ++ backendKeyData 2000 (putUInt32 ByteArray.empty 0) ++
+    readyForQuery 'I')
+  let message ← conn.readMsg
+  expect (message.tag == 81 && queryText message == "WHO")
+    "idle-disconnect server expected the initial WHO query"
+  send initial (queryResult "backend-0")
+  awaitPromise closeIdle "idle-disconnect close gate"
+  (initial.shutdown).block
+
+  let replacement ← server.accept.block
+  serveSession replacement 1 control
+
+/-- A peer failure observed while a physical connection is idle must be
+filtered at checkout.  User SQL is not sent to the stale session; the vacant
+slot is opened and the same checkout runs on that replacement. -/
+def idlePeerDisconnectTest : IO Unit := do
+  let (server, port) ← mkServer
+  let control ← ServerControl.new
+  let closeIdle ← IO.Promise.new
+  let serverTask ← IO.asTask (serveIdlePeerDisconnect server control closeIdle)
+  let pool ← openPool port { size := 1, acquireTimeoutMs := 1000, maxWaiters := 4 }
+  let captured ← IO.mkRef (none : Option Connection)
+
+  let first ← runAsync <| Pool.withConnection pool fun connection => do
+    captured.set (some connection)
+    connection.query "WHO"
+  expectQuerySuccess first "idle-disconnect initial query"
+  let returned ← runAsync (Pool.stats pool)
+  expect (returned.idle == 1 && returned.active == 0)
+    "idle-disconnect connection was not idle before peer close"
+
+  let some stale ← captured.get
+    | throw (IO.userError "idle-disconnect test did not capture its connection")
+  discard <| closeIdle.resolve ()
+  awaitPromise stale.closeDone "idle-disconnect client close signal"
+
+  expect ((← who pool) == "backend-1")
+    "idle-disconnect checkout exposed the stale backend"
+  let restored ← runAsync (Pool.stats pool)
+  expect (restored.idle == 1 && restored.active == 0 &&
+      restored.opening == 0 && restored.retiring == 0)
+    "idle-disconnect replacement did not restore pool occupancy"
+  runAsync (Pool.close pool)
+  finishServer serverTask "idle-disconnect server"
+
 def serveFailedReplacementCohort (server : TCP.Socket.Server)
     (control : ServerControl) (replacementStarted failReplacement : IO.Promise Unit) :
     IO Unit := do
@@ -622,6 +676,8 @@ def main : IO Unit := do
   cleanupAndReuseTest
   IO.println "pool: replacement"
   replacementTest
+  IO.println "pool: idle peer disconnect"
+  idlePeerDisconnectTest
   IO.println "pool: failed replacement cohort"
   failedReplacementCohortTest
   IO.println "pool: independent producer opening failure"

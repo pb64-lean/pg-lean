@@ -64,7 +64,13 @@ private structure Waiter where
   completion : Std.CloseableChannel (Except Error Connection)
 
 private structure State where
-  idle : Array Connection := #[]
+  /-- LIFO free list.  Unlike `Array.pop`/`push`, head removal/insertion does
+  not copy a reference-shared backing store after `Mutex` reads the state. -/
+  idle : List Connection := []
+  idleCount : Nat := 0
+  /-- Erased witness that keeps the cached count exact without traversing the
+  list in the acquisition invariant. -/
+  idleCount_eq : idle.length = idleCount := by simp
   active : Nat := 0
   opening : Nat := 0
   retiring : Nat := 0
@@ -87,10 +93,11 @@ structure Pool where
 namespace Pool
 
 private def State.total (st : State) : Nat :=
-  st.idle.size + st.active + st.opening + st.retiring
+  st.idleCount + st.active + st.opening + st.retiring
 
 private def State.invariant (cfg : PoolConfig) (st : State) : Bool :=
   st.total <= cfg.size &&
+    (st.idle.isEmpty == (st.idleCount == 0)) &&
     (st.waiters.isEmpty == (st.waiterCount == 0)) &&
     (st.life == .open || (st.waiters.isEmpty && st.idle.isEmpty))
 
@@ -153,27 +160,35 @@ private def beginAcquire (pool : Pool) : IO AcquireDecision :=
               waiterCount := st.waiterCount + 1
               nextWaiterId := waiter.id + 1 }
             pure (.wait waiter)
-        else if let some conn := st.idle.back? then
-          set { st with
-            idle := st.idle.pop
-            active := st.active + 1 }
-          pure (.ready conn)
-        else if st.total < pool.config.size then
-          set { st with opening := st.opening + 1 }
-          pure .open
-        else if pool.config.maxWaiters == 0 then
-          pure (.error (.waitQueueFull 0))
-        else if st.waiterCount >= pool.config.maxWaiters then
-          pure (.error (.waitQueueFull pool.config.maxWaiters))
         else
-          let waiter : Waiter := {
-            id := st.nextWaiterId
-            completion := ← Std.CloseableChannel.new (some 1) }
-          set { st with
-            waiters := st.waiters.enqueue waiter
-            waiterCount := st.waiterCount + 1
-            nextWaiterId := waiter.id + 1 }
-          pure (.wait waiter)
+          match hIdle : st.idle with
+          | conn :: idle =>
+            set { st with
+              idle
+              idleCount := st.idleCount - 1
+              idleCount_eq := by
+                have exactCount := st.idleCount_eq
+                rw [hIdle, List.length_cons] at exactCount
+                omega
+              active := st.active + 1 }
+            pure (.ready conn)
+          | [] =>
+            if st.total < pool.config.size then
+              set { st with opening := st.opening + 1 }
+              pure .open
+            else if pool.config.maxWaiters == 0 then
+              pure (.error (.waitQueueFull 0))
+            else if st.waiterCount >= pool.config.maxWaiters then
+              pure (.error (.waitQueueFull pool.config.maxWaiters))
+            else
+              let waiter : Waiter := {
+                id := st.nextWaiterId
+                completion := ← Std.CloseableChannel.new (some 1) }
+              set { st with
+                waiters := st.waiters.enqueue waiter
+                waiterCount := st.waiterCount + 1
+                nextWaiterId := waiter.id + 1 }
+              pure (.wait waiter)
 
 private def withdrawWaiter (pool : Pool) (id : Nat) : IO Bool :=
   pool.state.atomically do
@@ -315,7 +330,11 @@ private def beginRelease (pool : Pool) (canReuse : Bool) (conn : Connection) :
           waiterCount := st.waiterCount - 1 }
         pure (.handoff waiter)
       else
-        set { st with active := st.active - 1, idle := st.idle.push conn }
+        set { st with
+          idle := conn :: st.idle
+          idleCount := st.idleCount + 1
+          idleCount_eq := by simp [st.idleCount_eq]
+          active := st.active - 1 }
         pure .idle
     else
       let replace := st.life == .open
@@ -343,7 +362,9 @@ private def finishReplacement (pool : Pool)
         else
           set { st with
             opening := st.opening - 1
-            idle := st.idle.push conn }
+            idle := conn :: st.idle
+            idleCount := st.idleCount + 1
+            idleCount_eq := by simp [st.idleCount_eq] }
           pure (some none)
       | .closing | .closed =>
         set { st with opening := st.opening - 1, retiring := st.retiring + 1 }
@@ -418,7 +439,10 @@ def connect (connectConfig : ConnectConfig) (poolConfig : PoolConfig := {})
     closeAll connections
     pure (.error error)
   | none =>
-    let state ← Std.Mutex.new ({ idle := connections } : State)
+    let state ← Std.Mutex.new ({
+      idle := connections.toList.reverse
+      idleCount := connections.size
+      idleCount_eq := by simp } : State)
     pure (.ok {
       config := poolConfig
       connectConfig
@@ -455,7 +479,7 @@ def stats (pool : Pool) : Async Stats :=
     let st ← get
     pure {
       configuredSize := pool.config.size
-      idle := st.idle.size
+      idle := st.idleCount
       active := st.active
       opening := st.opening
       retiring := st.retiring
@@ -466,24 +490,26 @@ def stats (pool : Pool) : Async Stats :=
 the call completes after every scoped borrower returns and every physical
 session has closed. -/
 def close (pool : Pool) : Async Unit := do
-  let (leader, idle, waiters) ← pool.state.atomically do
+  let (leader, idle, idleCount, waiters) ← pool.state.atomically do
     let st ← get
     match st.life with
     | .open =>
       set { st with
         life := .closing
-        idle := #[]
+        idle := []
+        idleCount := 0
+        idleCount_eq := by simp
         waiters := ∅
         waiterCount := 0
-        retiring := st.retiring + st.idle.size }
-      pure (true, st.idle, st.waiters.toArray)
-    | .closing | .closed => pure (false, #[], #[])
+        retiring := st.retiring + st.idleCount }
+      pure (true, st.idle, st.idleCount, st.waiters.toArray)
+    | .closing | .closed => pure (false, [], 0, #[])
   if leader then
     for waiter in waiters do
       completeWaiter waiter (.error .closed)
-    closeAll idle
+    closeAll idle.toArray
     pool.state.atomically do
-      modify fun st => { st with retiring := st.retiring - idle.size }
+      modify fun st => { st with retiring := st.retiring - idleCount }
     finishCloseIfDrained pool
   discard <| await pool.closeDone
 

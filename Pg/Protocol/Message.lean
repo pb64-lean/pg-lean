@@ -129,7 +129,7 @@ structure DecodeState where
   messages : Array RawMessage := #[]
   deriving Inhabited
 
-private def parseBuffered (buffered : ByteArray) (messages : Array RawMessage) :
+private def parseBufferedSpec (buffered : ByteArray) (messages : Array RawMessage) :
     Except String DecodeState :=
   if buffered.size < 1 + lengthFieldSize then
     pure { buffered, messages }
@@ -146,16 +146,203 @@ private def parseBuffered (buffered : ByteArray) (messages : Array RawMessage) :
       else
         let payload := buffered.extract (1 + lengthFieldSize) (1 + len)
         let rest := buffered.extract (1 + len) buffered.size
-        parseBuffered rest (messages.push { tag, payload })
+        parseBufferedSpec rest (messages.push { tag, payload })
   termination_by buffered.size
   decreasing_by
     simp only [ByteArray.size_extract, lengthFieldSize] at *
     simp only [decide_eq_true_eq, Bool.or_eq_true, not_or] at hlen
     omega
 
+/-!
+`parseBufferedSpec` is the direct, suffix-recursive description used by the
+framing proofs below.  Extracting `rest` on every recursive call is a poor
+runtime strategy, however: when one socket read contains many frames it copies
+the remaining suffix once per frame.
+
+The production scanner keeps one input array and advances an offset.  Payloads
+still have to be copied because `RawMessage.payload` owns a `ByteArray`, but the
+unconsumed tail is extracted only once, when parsing stops.  The offset-zero
+case returns the original buffer so fragmented headers/bodies do not acquire an
+extra copy either.
+-/
+@[inline] private def retainedSuffix (bytes : ByteArray) (off : Nat) : ByteArray :=
+  if off == 0 then bytes
+  else if off >= bytes.size then ByteArray.empty
+  else bytes.extract off bytes.size
+
+private def parseBufferedAt (bytes : ByteArray) (off : Nat)
+    (messages : Array RawMessage) : Except String DecodeState :=
+  if bytes.size < off + 1 + lengthFieldSize then
+    pure { buffered := retainedSuffix bytes off, messages }
+  else
+    match getUInt32? bytes (off + 1) with
+    | none => pure { buffered := retainedSuffix bytes off, messages }
+    | some len32 =>
+      let tag := bytes.get! off
+      let len := len32.toNat
+      if hlen : len < lengthFieldSize || len > maxMessageLength then
+        throw s!"invalid message length {len} (tag {tag})"
+      else if hend : bytes.size < off + 1 + len then
+        pure { buffered := retainedSuffix bytes off, messages }
+      else
+        let payload := bytes.extract (off + 1 + lengthFieldSize) (off + 1 + len)
+        parseBufferedAt bytes (off + 1 + len) (messages.push { tag, payload })
+  termination_by bytes.size - off
+  decreasing_by
+    simp only [lengthFieldSize] at *
+    simp only [decide_eq_true_eq, Bool.or_eq_true, not_or] at hlen
+    omega
+
+private def parseBuffered (buffered : ByteArray) (messages : Array RawMessage) :
+    Except String DecodeState :=
+  parseBufferedAt buffered 0 messages
+
+private theorem retainedSuffix_eq_extract (bytes : ByteArray) (off : Nat) :
+    retainedSuffix bytes off = bytes.extract off bytes.size := by
+  unfold retainedSuffix
+  split
+  · rename_i h
+    simp only [beq_iff_eq] at h
+    subst off
+    exact ByteArray.extract_zero_size.symm
+  · split
+    · rename_i h
+      symm
+      rw [ByteArray.extract_eq_empty_iff]
+      simpa using h
+    · rfl
+
+private theorem get!_eq_getElem_early {a : ByteArray} {i : Nat} (h : i < a.size) :
+    a.get! i = a[i] := by
+  rcases a with ⟨data⟩
+  show data[i]! = _
+  rw [getElem!_pos data i (by simpa using h)]
+  simp [ByteArray.getElem_eq_getElem_data]
+
+private theorem getUInt32?_extract_suffix (bytes : ByteArray) (off i : Nat)
+    (hoff : off ≤ bytes.size) :
+    getUInt32? (bytes.extract off bytes.size) i = getUInt32? bytes (off + i) := by
+  unfold getUInt32?
+  rw [ByteArray.size_extract]
+  simp only [Nat.min_self]
+  by_cases h : i + 4 ≤ bytes.size - off
+  · rw [if_pos h, if_pos (by omega)]
+    rw [get!_eq_getElem_early (by
+          simp only [ByteArray.size_extract, Nat.min_self]; omega),
+      get!_eq_getElem_early (by simp only [ByteArray.size_extract, Nat.min_self]; omega),
+      get!_eq_getElem_early (by simp only [ByteArray.size_extract, Nat.min_self]; omega),
+      get!_eq_getElem_early (by simp only [ByteArray.size_extract, Nat.min_self]; omega),
+      get!_eq_getElem_early (by omega), get!_eq_getElem_early (by omega),
+      get!_eq_getElem_early (by omega), get!_eq_getElem_early (by omega)]
+    simp only [ByteArray.getElem_extract]
+    congr 1 <;> omega
+  · rw [if_neg h, if_neg (by omega)]
+
+private theorem get!_extract_suffix_zero (bytes : ByteArray) (off : Nat)
+    (hoff : off < bytes.size) :
+    (bytes.extract off bytes.size).get! 0 = bytes.get! off := by
+  rw [get!_eq_getElem_early (by simp only [ByteArray.size_extract, Nat.min_self]; omega),
+    get!_eq_getElem_early hoff, ByteArray.getElem_extract]
+  rfl
+
+private theorem extract_extract_suffix (bytes : ByteArray) (off i j : Nat)
+    (hj : off + j ≤ bytes.size) :
+    (bytes.extract off bytes.size).extract i j = bytes.extract (off + i) (off + j) := by
+  rw [ByteArray.extract_extract]
+  congr 1
+  omega
+
+private theorem extract_suffix_rest (bytes : ByteArray) (off i : Nat)
+    (hoff : off ≤ bytes.size) :
+    (bytes.extract off bytes.size).extract i (bytes.extract off bytes.size).size =
+      bytes.extract (off + i) bytes.size := by
+  rw [ByteArray.extract_extract, ByteArray.size_extract, Nat.min_self]
+  congr 1
+  omega
+
+private theorem parseBufferedAt_eq_spec (bytes : ByteArray) (off : Nat)
+    (messages : Array RawMessage) (hoff : off ≤ bytes.size) :
+    parseBufferedAt bytes off messages =
+      parseBufferedSpec (bytes.extract off bytes.size) messages := by
+  fun_induction parseBufferedAt bytes off messages with
+  | case1 off messages hshort =>
+    rw [parseBufferedSpec.eq_def]
+    rw [if_pos (by
+      simp only [ByteArray.size_extract, Nat.min_self]
+      omega)]
+    rw [retainedSuffix_eq_extract]
+  | case2 off messages hheader hget =>
+    unfold getUInt32? at hget
+    rw [if_pos (by simp only [lengthFieldSize] at hheader; omega)] at hget
+    cases hget
+  | case3 off messages hheader len32 hget tag len hlen =>
+    rw [parseBufferedSpec.eq_def]
+    rw [if_neg (by
+      simp only [ByteArray.size_extract, Nat.min_self, lengthFieldSize] at *
+      omega)]
+    rw [getUInt32?_extract_suffix bytes off 1 hoff, hget]
+    simp only
+    rw [dif_pos hlen]
+    rw [get!_extract_suffix_zero bytes off (by
+      simp only [lengthFieldSize] at hheader
+      omega)]
+  | case4 off messages hheader len32 hget len hlen hpartial =>
+    rw [parseBufferedSpec.eq_def]
+    rw [if_neg (by
+      simp only [ByteArray.size_extract, Nat.min_self, lengthFieldSize] at *
+      omega)]
+    rw [getUInt32?_extract_suffix bytes off 1 hoff, hget]
+    simp only
+    rw [dif_neg hlen]
+    rw [dif_pos (by
+      simp only [ByteArray.size_extract, Nat.min_self]
+      omega)]
+    rw [retainedSuffix_eq_extract]
+  | case5 off messages hheader len32 hget tag len hlen hcomplete payload ih =>
+    rw [parseBufferedSpec.eq_def]
+    rw [if_neg (by
+      simp only [ByteArray.size_extract, Nat.min_self, lengthFieldSize] at *
+      omega)]
+    rw [getUInt32?_extract_suffix bytes off 1 hoff, hget]
+    simp only
+    rw [dif_neg hlen]
+    rw [dif_neg (by
+      simp only [ByteArray.size_extract, Nat.min_self]
+      omega)]
+    rw [get!_extract_suffix_zero bytes off (by
+      simp only [lengthFieldSize] at hheader
+      omega)]
+    rw [extract_extract_suffix bytes off (1 + lengthFieldSize) (1 + len)
+      (by omega)]
+    rw [extract_suffix_rest bytes off (1 + len) hoff]
+    rw [show off + (1 + len) = off + 1 + len by omega,
+      show off + (1 + lengthFieldSize) = off + 1 + lengthFieldSize by omega]
+    exact ih (by omega)
+
+private theorem parseBuffered_eq_spec (buffered : ByteArray)
+    (messages : Array RawMessage) :
+    parseBuffered buffered messages = parseBufferedSpec buffered messages := by
+  unfold parseBuffered
+  simpa only [ByteArray.extract_zero_size] using
+    parseBufferedAt_eq_spec buffered 0 messages (Nat.zero_le _)
+
+@[inline] private def appendChunk (buffered chunk : ByteArray) : ByteArray :=
+  if buffered.isEmpty then chunk else buffered ++ chunk
+
+private theorem appendChunk_eq_append (buffered chunk : ByteArray) :
+    appendChunk buffered chunk = buffered ++ chunk := by
+  unfold appendChunk ByteArray.isEmpty
+  split
+  · rename_i h
+    simp only [beq_iff_eq] at h
+    rw [ByteArray.size_eq_zero_iff] at h
+    subst buffered
+    exact ByteArray.empty_append.symm
+  · rfl
+
 def DecodeState.feed (state : DecodeState) (chunk : ByteArray) :
     Except String DecodeState :=
-  parseBuffered (state.buffered ++ chunk) state.messages
+  parseBuffered (appendChunk state.buffered chunk) state.messages
 
 /-- Drains completed messages, keeping any partial trailing bytes buffered. -/
 def DecodeState.take (state : DecodeState) : Array RawMessage × DecodeState :=
@@ -556,11 +743,11 @@ private theorem encode_extract {buffered : ByteArray} {len32 : UInt32}
 
 /-- Parsing never invents or drops bytes: re-encoding all accumulated messages
 and appending the retained buffer is a left-invariant of the scan. -/
-private theorem parseBuffered_conservation {buffered : ByteArray}
+private theorem parseBufferedSpec_conservation {buffered : ByteArray}
     {messages : Array RawMessage} :
-    ∀ {st : DecodeState}, parseBuffered buffered messages = .ok st →
+    ∀ {st : DecodeState}, parseBufferedSpec buffered messages = .ok st →
       encodeMessages st.messages ++ st.buffered = encodeMessages messages ++ buffered := by
-  fun_induction parseBuffered buffered messages with
+  fun_induction parseBufferedSpec buffered messages with
   | case1 buffered messages _ =>
     intro st h
     cases h
@@ -603,9 +790,12 @@ theorem DecodeState.feed_conservation {s : DecodeState} {chunk : ByteArray}
     {s' : DecodeState} (h : s.feed chunk = .ok s') :
     encodeMessages s'.messages ++ s'.buffered =
       encodeMessages s.messages ++ (s.buffered ++ chunk) := by
-  have := parseBuffered_conservation (buffered := s.buffered ++ chunk)
-    (messages := s.messages) h
-  exact this
+  unfold DecodeState.feed at h
+  rw [appendChunk_eq_append] at h
+  have hspec : parseBufferedSpec (s.buffered ++ chunk) s.messages = .ok s' := by
+    rw [← parseBuffered_eq_spec]
+    exact h
+  exact parseBufferedSpec_conservation hspec
 
 /-- Conservation in drained form (`messages` empty, e.g. right after `take`):
 the emitted messages plus the retained buffer are exactly the input bytes. -/
@@ -700,12 +890,12 @@ private theorem extract_append_chunk {a b : ByteArray} {i : Nat} (hi : i ≤ a.s
 /-- One scan step commutes with appending more bytes: parsing `buffered ++ b`
 is parsing `buffered` first, then continuing on the retained residue plus
 `b` — including identical error behavior. -/
-private theorem parseBuffered_append (buffered : ByteArray)
+private theorem parseBufferedSpec_append (buffered : ByteArray)
     (messages : Array RawMessage) (b : ByteArray) :
-    parseBuffered (buffered ++ b) messages =
-      (parseBuffered buffered messages).bind
-        (fun st => parseBuffered (st.buffered ++ b) st.messages) := by
-  fun_induction parseBuffered buffered messages with
+    parseBufferedSpec (buffered ++ b) messages =
+      (parseBufferedSpec buffered messages).bind
+        (fun st => parseBufferedSpec (st.buffered ++ b) st.messages) := by
+  fun_induction parseBufferedSpec buffered messages with
   | case1 buffered messages hsize =>
     rfl
   | case2 buffered messages hsize hget =>
@@ -717,7 +907,7 @@ private theorem parseBuffered_append (buffered : ByteArray)
       simp only [lengthFieldSize] at hsize; omega
     have hlen' : (decide (len32.toNat < lengthFieldSize) ||
         decide (len32.toNat > maxMessageLength)) = true := hlen
-    rw [parseBuffered.eq_def]
+    rw [parseBufferedSpec.eq_def]
     rw [if_neg (show ¬(buffered ++ b).size < 1 + lengthFieldSize by
       rw [ByteArray.size_append]; omega)]
     rw [getUInt32?_append_left (by omega)]
@@ -740,7 +930,7 @@ private theorem parseBuffered_append (buffered : ByteArray)
     have hlen' : ¬(decide (len32.toNat < lengthFieldSize) ||
         decide (len32.toNat > maxMessageLength)) = true := hlen
     have hend' : 1 + len32.toNat ≤ buffered.size := by omega
-    rw [parseBuffered.eq_def]
+    rw [parseBufferedSpec.eq_def]
     rw [if_neg (show ¬(buffered ++ b).size < 1 + lengthFieldSize by
       rw [ByteArray.size_append]; omega)]
     rw [getUInt32?_append_left (by omega)]
@@ -757,9 +947,15 @@ private theorem parseBuffered_append (buffered : ByteArray)
 /-- Feeding a concatenation is feeding its parts in sequence. -/
 theorem DecodeState.feed_append (s : DecodeState) (a b : ByteArray) :
     s.feed (a ++ b) = (s.feed a).bind (fun st => st.feed b) := by
-  show parseBuffered (s.buffered ++ (a ++ b)) s.messages = _
-  rw [← ByteArray.append_assoc, parseBuffered_append]
-  rfl
+  unfold DecodeState.feed
+  simp only [appendChunk_eq_append]
+  rw [parseBuffered_eq_spec, ← ByteArray.append_assoc, parseBufferedSpec_append]
+  rw [← parseBuffered_eq_spec (s.buffered ++ a) s.messages]
+  cases parseBuffered (s.buffered ++ a) s.messages with
+  | error e => rfl
+  | ok st =>
+    simp only [Except.bind]
+    exact (parseBuffered_eq_spec (st.buffered ++ b) st.messages).symm
 
 /-- Feeding chunks one at a time equals feeding their concatenation. -/
 theorem DecodeState.feed_chunks (s : DecodeState) (c : ByteArray)
