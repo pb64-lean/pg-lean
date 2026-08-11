@@ -67,10 +67,11 @@ end Rows
 
 /-!
 Awaiting a call's plain `IO.Promise` through the generic `MonadAwait` instance
-schedules a task solely to wrap its PostgreSQL result in `Except.ok`.  The
-specialized await below performs only that constant-time envelope conversion
-synchronously when the promise resolves; the surrounding `Async` bind remains
-asynchronous, so no parser, result fold, or user continuation runs inline.
+schedules a task solely to wrap its PostgreSQL result in `Except.ok`.
+`Promise.result!` would add another synchronous map to unwrap `Option`; the
+specialized await below combines both constant-time conversions in one map.
+The surrounding `Async` bind remains asynchronous, so no parser, result fold,
+or user continuation runs inline.
 -/
 private abbrev CallResult := Except Error (Array Machine.Event)
 
@@ -373,13 +374,21 @@ private structure CopyDataAction where
   data : ByteArray
 
 private structure RouteActions where
-  completions : Array CompletionAction := #[]
+  firstCompletion : Option CompletionAction := none
+  moreCompletions : Array CompletionAction := #[]
   copyStarts : Array CopyStartAction := #[]
   copyData : Array CopyDataAction := #[]
   closeCopyData : Array (Std.CloseableChannel ByteArray) := #[]
   notices : Array ErrorFields := #[]
   notifications : Array Notification := #[]
   resolveDrained : Bool := false
+
+private def RouteActions.pushCompletion (actions : RouteActions)
+    (completion : CompletionAction) : RouteActions :=
+  match actions.firstCompletion with
+  | none => { actions with firstCompletion := some completion }
+  | some _ => { actions with
+      moreCompletions := actions.moreCompletions.push completion }
 
 private def eventOwner? (routing : List Machine.TaggedOp) : Option Machine.OwnerId :=
   routing.head?.map (·.owner)
@@ -436,8 +445,7 @@ private def routeEvents (initial : ConnState) (events : Array Machine.Event) :
         let call := st.pending[0]
         let completionAction : CompletionAction := {
           promise := call.completion, result := .ok call.events }
-        actions := { actions with completions :=
-          (actions.completions.push completionAction) }
+        actions := actions.pushCompletion completionAction
         if let some promise := call.copyStarted then
           let copyStartAction : CopyStartAction := { promise, result :=
             (Except.error (.rejected (.rejectedInvalid
@@ -456,7 +464,9 @@ private def routeEvents (initial : ConnState) (events : Array Machine.Event) :
   return (st, actions)
 
 private def applyRouteActions (conn : Connection) (actions : RouteActions) : IO Unit := do
-  for action in actions.completions do
+  if let some action := actions.firstCompletion then
+    discard <| action.promise.resolve action.result
+  for action in actions.moreCompletions do
     discard <| action.promise.resolve action.result
   for action in actions.copyStarts do
     discard <| action.promise.resolve action.result
@@ -973,12 +983,6 @@ private def validateRun (reqs : Array Machine.Request) : Except Error (List Mach
       "run does not allow extended requests before a simpleQuery boundary; end extended batches with sync")
   pure (reqs.toList.filterMap requestOpKind?)
 
-private structure CallHandle where
-  owner : Machine.OwnerId
-  completion : IO.Promise (Except Error (Array Machine.Event))
-  copyStarted : Option (IO.Promise (Except Error Machine.CopyInfo)) := none
-  copyData : Option (Std.CloseableChannel ByteArray) := none
-
 private inductive CoordinatorResult (α : Type) where
   | rejected (error : Error)
   | failed (error : Error) (calls : Array PendingCall)
@@ -988,12 +992,12 @@ private def submitBatch (conn : Connection) (reqs : Array Machine.Request)
     (exclusive : Bool := false)
     (copyStarted : Option (IO.Promise (Except Error Machine.CopyInfo)) := none)
     (copyData : Option (Std.CloseableChannel ByteArray) := none) :
-    Async (Except Error CallHandle) := do
+    IO (Except Error PendingCall) := do
   let kinds ← match validateRun reqs with
     | .ok kinds => pure kinds
     | .error e => return .error e
   let completion ← IO.Promise.new
-  let submitted : CoordinatorResult Machine.OwnerId ← conn.state.atomically do
+  let submitted : CoordinatorResult PendingCall ← conn.state.atomically do
     let st ← get
     match st.life with
     | .closing | .closed => pure (.rejected Error.closed)
@@ -1022,16 +1026,16 @@ private def submitBatch (conn : Connection) (reqs : Array Machine.Request)
               pending := st.pending.push call
               nextOwner := owner + 1
               exclusiveOwner := if exclusive then some owner else none }
-            pure (.ok owner)
+            pure (.ok call)
   match submitted with
   | .rejected e => pure (.error e)
   | .failed e calls =>
     finishFailure conn e calls
     pure (.error e)
-  | .ok owner => pure (.ok { owner, completion, copyStarted, copyData })
+  | .ok call => pure (.ok call)
 
 private def submitCopyControl (conn : Connection) (owner : Machine.OwnerId)
-    (request : Machine.Request) : Async (Except Error Unit) := do
+    (request : Machine.Request) : IO (Except Error Unit) := do
   let submitted : CoordinatorResult Unit ← conn.state.atomically do
     let st ← get
     if st.life == .closed then
@@ -1058,8 +1062,10 @@ private def submitCopyControl (conn : Connection) (owner : Machine.OwnerId)
 
 private def awaitCallCompletion
     (completion : IO.Promise CallResult) : Async CallResult :=
-  Async.ofAsyncTask <| completion.result!.map (sync := true) fun result =>
-    (Except.ok result : Except IO.Error CallResult)
+  Async.ofAsyncTask <| completion.result?.map (sync := true) fun
+    | some result => (Except.ok result : Except IO.Error CallResult)
+    | none => Except.error (IO.userError
+        "PostgreSQL call completion promise was dropped")
 
 /-- Submit one bounded batch.  Batches are admitted concurrently and written
 in submission order.  Each batch must have exactly one final ReadyForQuery
@@ -1095,7 +1101,15 @@ private def foldSimple (events : Array Machine.Event) :
   | none => return .ok results
 
 def query (conn : Connection) (sql : String) : Async (Except Error (Array Rows)) := do
-  pure ((← conn.run #[.simpleQuery sql]).bind foldSimple)
+  match ← submitBatch conn #[.simpleQuery sql] with
+  | .error e => pure (.error e)
+  | .ok call =>
+    Async.ofAsyncTask <| call.completion.result?.map (sync := false) fun
+      | some result =>
+        (Except.ok (result.bind foldSimple) :
+          Except IO.Error (Except Error (Array Rows)))
+      | none => Except.error (IO.userError
+          "PostgreSQL call completion promise was dropped")
 
 def exec (conn : Connection) (sql : String) : Async (Except Error (Array String)) := do
   pure ((← conn.query sql).map (·.map (·.tag)))

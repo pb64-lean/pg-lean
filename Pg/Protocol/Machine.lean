@@ -664,7 +664,12 @@ def runSteps (s : State) (msgs : List RawMessage) (events : Array Event)
   | m :: rest =>
     match step s m with
     | .error e => .error e
-    | .ok (s', evs, bytes) => runSteps s' rest (events ++ evs) (out ++ bytes)
+    | .ok (s', evs, bytes) =>
+      let out :=
+        if bytes.isEmpty then out
+        else if out.isEmpty then bytes
+        else out ++ bytes
+      runSteps s' rest (events ++ evs) out
 
 /-- Shell entry point: buffer a TCP chunk, then `step` each completed frame.
 Feeding byte-at-a-time is semantically identical to feeding whole — the
