@@ -1,12 +1,16 @@
-{"version": "1.1.0",
+{"version": "1.2.0",
  "packagesDir": ".lake/packages",
  "packages":
- [{"type": "path",
+ [{"url": "https://github.com/pb64-lean/tls13-lean.git",
+   "type": "git",
+   "subDir": null,
    "scope": "",
+   "rev": "4fd842088c687cde8316a11be9416e08dc5b6186",
    "name": "«tls13-lean»",
    "manifestFile": "lake-manifest.json",
+   "inputRev": "4fd842088c687cde8316a11be9416e08dc5b6186",
    "inherited": false,
-   "dir": "../tls13-lean",
    "configFile": "lakefile.lean"}],
  "name": "«pg-lean»",
- "lakeDir": ".lake"}
+ "lakeDir": ".lake",
+ "fixedToolchain": false}

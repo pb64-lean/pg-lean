@@ -4,11 +4,13 @@
 
 A PostgreSQL client for Lean 4 built on the standard library's networking
 foundations (`Std.Async.TCP`). The PostgreSQL protocol and TLS 1.3 state
-machines are pure Lean; TLS cryptography uses the sibling `tls13-lean` HACL*
+machines are pure Lean; TLS cryptography uses the `tls13-lean` HACL*
 bindings for formally verified, constant-time primitives.
 
-Bazel + `rules_lean` project, sibling to `../tls13-lean`, `../rules_lean`, and
-`../grpc-lean` (same pinned nix Lean toolchain).
+Bazel + `rules_lean` project. `rules_lean` and `tls13-lean` resolve from the
+checksummed GitHub archives pinned in `MODULE.bazel`; `../grpc-lean` remains a
+sibling checkout for the shared Nix-pinned Lean toolchain files. The IDE-only
+Lake model resolves the same pinned `tls13-lean` revision from GitHub.
 
 ## Status
 
@@ -361,7 +363,7 @@ for `sorry`, stray axioms, `unsafe`, and `@[extern]`. Exact mode is a closed
 world at module granularity: every module the audited environment imports must
 be covered by `module_prefixes`, by `unaudited_module_prefixes`, or by the
 toolchain allowlist. The root target declares `HaclStar`/`TLS13`/`Tls` as
-unaudited here because the tls13-lean sibling's own assurance targets audit
+unaudited here because the tls13-lean dependency's own assurance targets audit
 them; the three per-library targets import nothing outside `Pg` and the
 toolchain, so importing an unlisted module anywhere fails the build.
 The whole-client inventory contains no `sorry`, no `unsafe`, no `opaque`, four

@@ -4,22 +4,30 @@ module(
     compatibility_level = 1,
 )
 
-# Base Lean build rules. local_path_override is honored only when
-# pg-lean is the root module; downstream consumers supply their own
-# overrides (or the registry resolves these).
+# Base Lean build rules. Overrides are honored only in the root module, so pin
+# standalone pg-lean builds to the current public rules_lean main revision.
+# Downstream consumers select their own override or registry version.
 bazel_dep(name = "rules_lean", version = "0.1.0")
-local_path_override(
+archive_override(
     module_name = "rules_lean",
-    path = "../rules_lean",
+    integrity = "sha256-R04+5hNuca2KRdLDQDnQ68hZYjpKcw6p6kz/aU/fmAc=",
+    strip_prefix = "rules_lean-fbc2dd0626da1dee86348ff4841798ea8c8cbb34",
+    urls = [
+        "https://github.com/pb64-lean/rules_lean/archive/fbc2dd0626da1dee86348ff4841798ea8c8cbb34.tar.gz",
+    ],
 )
 
-# TLS 1.3 protocol/crypto foundation.  The root override keeps sibling
-# development reproducible; downstream users provide a registry version or
-# their own override in the usual Bzlmod fashion.
+# TLS 1.3 protocol/crypto foundation. Pin standalone pg-lean builds to the
+# current public tls13-lean main revision; downstream roots choose their own
+# override or registry version.
 bazel_dep(name = "tls13-lean", version = "0.1.0", repo_name = "tls13_lean")
-local_path_override(
+archive_override(
     module_name = "tls13-lean",
-    path = "../tls13-lean",
+    integrity = "sha256-wT4j4W7u4vutu4sBdEAxT3F7V+nMF+KLSFUpdz5krCA=",
+    strip_prefix = "tls13-lean-4fd842088c687cde8316a11be9416e08dc5b6186",
+    urls = [
+        "https://github.com/pb64-lean/tls13-lean/archive/4fd842088c687cde8316a11be9416e08dc5b6186.tar.gz",
+    ],
 )
 
 # The lean4_upstream_std nix overlay (pinned lean + upstream Std) lives in the
