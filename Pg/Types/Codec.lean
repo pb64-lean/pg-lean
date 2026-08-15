@@ -1,7 +1,7 @@
 module
 
 public import Std.Time
-public import Pg.Protocol.Message
+public import Pg.Protocol.Backend
 public import Pg.Crypto.Hex
 public import Pg.Types.Digits
 public import Pg.Types.Oid
@@ -42,6 +42,19 @@ class PgDecode (α : Type) where
     fun oid _ => throw s!"no binary decoder for oid {oid}"
   decodeNull : Except String α := throw "unexpected NULL"
 
+/-- Additive companion to `PgDecode` for reading a binary value directly from
+a row-owned payload. Keeping this separate preserves the positional
+constructor shape of the established public `PgDecode` class. -/
+class PgDecodeSpan (α : Type) where
+  decodeBinarySpan : UInt32 → @& ByteArray → Nat → Nat → Except String α
+
+/-- Every existing or downstream `PgDecode` automatically has span support by
+materializing exactly one cell. Concrete fixed-width codecs override this
+low-priority fallback. -/
+instance (priority := low) [PgDecode α] : PgDecodeSpan α where
+  decodeBinarySpan oid bytes offset length :=
+    PgDecode.decodeBinary oid (bytes.extract offset (offset + length))
+
 class PgEncode (α : Type) where
   /-- Wire format produced (0 text, 1 binary). -/
   format : UInt16 := 0
@@ -59,6 +72,27 @@ def decodeValue [PgDecode α] (oid : UInt32) (format : UInt16) :
     else
       match String.fromUTF8? bytes with
       | some s => PgDecode.decodeText oid s
+      | none => throw "text value is not valid UTF-8"
+
+/-- Decode one value from a DataRow's packed span.  Text and generic binary
+codecs materialize exactly one cell; codecs with `decodeBinarySpan` overrides
+can read the retained payload directly. -/
+def decodeDataRowValue [PgDecode α] [PgDecodeSpan α] (oid : UInt32) (format : UInt16)
+    (row : @& Protocol.DataRowSpans) (index : Nat) : Except String α := do
+  let some span := row.spans[index]?
+    | throw s!"column {index} missing in row"
+  if span == Protocol.DataRowSpans.nullSpan then
+    PgDecode.decodeNull
+  else
+    let offset := Protocol.DataRowSpans.spanOffset span
+    let length := Protocol.DataRowSpans.spanLength span
+    unless offset + length ≤ row.payload.size do
+      throw s!"column {index} has an invalid payload span"
+    if format == 1 then
+      PgDecodeSpan.decodeBinarySpan oid row.payload offset length
+    else
+      match String.fromUTF8? (row.payload.extract offset (offset + length)) with
+      | some value => PgDecode.decodeText oid value
       | none => throw "text value is not valid UTF-8"
 
 /-- Encoded parameter with its format code, for `Connection.execute`-style
@@ -104,6 +138,10 @@ instance [PgDecode α] : PgDecode (Option α) where
   decodeBinary oid b := some <$> PgDecode.decodeBinary oid b
   decodeNull := pure none
 
+instance [PgDecodeSpan α] : PgDecodeSpan (Option α) where
+  decodeBinarySpan oid bytes offset length :=
+    some <$> PgDecodeSpan.decodeBinarySpan oid bytes offset length
+
 instance [PgEncode α] : PgEncode (Option α) where
   format := PgEncode.format α
   typeOid := PgEncode.typeOid α
@@ -139,6 +177,14 @@ def rdIntAny (b : ByteArray) : Except String Int := do
   | 8 => pure (← rdInt64 b).toInt
   | n => throw s!"unexpected integer width {n}"
 
+/-- Read a whole-width integer from a row-owned payload without slicing it. -/
+def rdIntAnySpan (b : ByteArray) (off len : Nat) : Except String Int := do
+  match len with
+  | 2 => pure (← rdInt16 b off).toInt
+  | 4 => pure (← rdInt32 b off).toInt
+  | 8 => pure (← rdInt64 b off).toInt
+  | n => throw s!"unexpected integer width {n}"
+
 def putInt64BE (v : Int64) : ByteArray :=
   Protocol.putUInt32 (Protocol.putUInt32 ByteArray.empty (v.toUInt64 >>> 32).toUInt32)
     v.toUInt64.toUInt32
@@ -171,6 +217,9 @@ instance : PgDecode Int where
     | none => throw s!"not an integer: {s}"
   decodeBinary _ b := rdIntAny b
 
+instance : PgDecodeSpan Int where
+  decodeBinarySpan _ b off len := rdIntAnySpan b off len
+
 instance : PgDecode Int64 where
   decodeText _ s := do
     let some v := s.toInt? | throw s!"not an integer: {s}"
@@ -183,6 +232,11 @@ instance : PgDecode Int64 where
     match b.size with
     | 8 => rdInt64 b
     | _ => do pure (Int64.ofInt (← rdIntAny b))
+instance : PgDecodeSpan Int64 where
+  decodeBinarySpan _ b off len :=
+    match len with
+    | 8 => rdInt64 b off
+    | _ => do pure (Int64.ofInt (← rdIntAnySpan b off len))
 
 instance : PgDecode Int32 where
   decodeText _ s := do
@@ -193,6 +247,13 @@ instance : PgDecode Int32 where
     | 4 => rdInt32 b
     | _ => do
         pure (Int32.ofInt (← intInRange (← rdIntAny b) (-2147483648) 2147483647 "int4"))
+instance : PgDecodeSpan Int32 where
+  decodeBinarySpan _ b off len :=
+    match len with
+    | 4 => rdInt32 b off
+    | _ => do
+        pure (Int32.ofInt (← intInRange (← rdIntAnySpan b off len)
+          (-2147483648) 2147483647 "int4"))
 
 instance : PgDecode Int16 where
   decodeText _ s := do
@@ -203,6 +264,13 @@ instance : PgDecode Int16 where
     | 2 => rdInt16 b
     | _ => do
         pure (Int16.ofInt (← intInRange (← rdIntAny b) (-32768) 32767 "int2"))
+instance : PgDecodeSpan Int16 where
+  decodeBinarySpan _ b off len :=
+    match len with
+    | 2 => rdInt16 b off
+    | _ => do
+        pure (Int16.ofInt (← intInRange (← rdIntAnySpan b off len)
+          (-32768) 32767 "int2"))
 
 instance : PgEncode Int where
   encode v := some (toString v).toUTF8
@@ -326,6 +394,12 @@ instance : PgDecode ByteArray where
     | some bytes => pure bytes
     | none => throw "invalid bytea hex"
   decodeBinary _ b := pure b
+
+instance : PgDecodeSpan ByteArray where
+  -- A span's owner also contains the DataRow count, length words, and sibling
+  -- cells.  Returning that owner would both expose unrelated bytes and retain
+  -- the entire row, so `bytea` always receives an exact owned slice.
+  decodeBinarySpan _ b off len := pure (b.extract off (off + len))
 
 instance : PgEncode ByteArray where
   format := 1

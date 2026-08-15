@@ -186,6 +186,22 @@ inductive Event where
   | copyOutDone
   deriving Repr, BEq, Inhabited
 
+/-- Internal/additive event stream whose DataRows retain one owning payload.
+Mapping `materialize` over this stream recovers the ordinary public `Event`
+stream. -/
+inductive SpanEvent where
+  | event (value : Event)
+  | dataRow (row : DataRowSpans)
+  deriving Repr, Inhabited
+
+namespace SpanEvent
+
+def materialize : SpanEvent → Event
+  | .event value => value
+  | .dataRow row => .dataRow row.materialize
+
+end SpanEvent
+
 inductive PgError where
   -- fatal (step/feed): connection poisoned
   | decode (message : String)
@@ -663,6 +679,39 @@ def step (s : State) (msg : RawMessage) : Except PgError (State × Array Event �
         | .running pipe => stepRunning s pipe m
         | .closed => throw (.protocol "unreachable")
 
+/-- Advance one framed message while retaining DataRow payload spans.  Only
+DataRow takes a separate decode path; every other message delegates to `step`.
+This avoids a second copy of the state machine. -/
+def stepSpans (s : State) (msg : RawMessage) :
+    Except PgError (State × Array SpanEvent × ByteArray) := do
+  match s.phase, BackendTag.ofUInt8 msg.tag with
+  | .running pipe, .dataRow =>
+    let row ← match Backend.decodeDataRowSpans msg with
+      | .ok row => pure row
+      | .error error => throw (.decode error)
+    match pipe.current with
+    | none => throw (.protocol "unsolicited DataRow")
+    | some op =>
+      match op.kind, op.progress with
+      | .execute, .start =>
+        let next := withPipe s {
+          pipe with current := some { op with progress := .rows none } }
+        pure (next, #[.dataRow row], ByteArray.empty)
+      | .execute, .rows _ =>
+        pure (withPipe s pipe, #[.dataRow row], ByteArray.empty)
+      | .simpleQuery, .rows cols =>
+        match cols with
+        | some n =>
+          if row.size == n then
+            pure (withPipe s pipe, #[.dataRow row], ByteArray.empty)
+          else
+            throw (.protocol s!"DataRow arity {row.size}, RowDescription said {n}")
+        | none => pure (withPipe s pipe, #[.dataRow row], ByteArray.empty)
+      | _, _ => throw (.protocol "DataRow without a RowDescription/Execute context")
+  | _, _ =>
+    let (next, events, out) ← step s msg
+    pure (next, events.map SpanEvent.event, out)
+
 /-- `step` each frame in order, accumulating events and output bytes. Public
 because the framing-bridge theorems (`feed_frames`) factor `feed` through it. -/
 def runSteps (s : State) (msgs : List RawMessage) (events : Array Event)
@@ -679,6 +728,21 @@ def runSteps (s : State) (msgs : List RawMessage) (events : Array Event)
         else out ++ bytes
       runSteps s' rest (events ++ evs) out
 
+/-- `runSteps` with the additive span event representation. -/
+def runSpanSteps (s : State) (msgs : List RawMessage) (events : Array SpanEvent)
+    (out : ByteArray) : Except PgError (State × Array SpanEvent × ByteArray) :=
+  match msgs with
+  | [] => pure (s, events, out)
+  | m :: rest =>
+    match stepSpans s m with
+    | .error e => .error e
+    | .ok (s', evs, bytes) =>
+      let out :=
+        if bytes.isEmpty then out
+        else if out.isEmpty then bytes
+        else out ++ bytes
+      runSpanSteps s' rest (events ++ evs) out
+
 /-- Shell entry point: buffer a TCP chunk, then `step` each completed frame.
 Feeding byte-at-a-time is semantically identical to feeding whole — the
 fragmentation-torture hook. -/
@@ -688,6 +752,15 @@ def feed (s : State) (chunk : ByteArray) : Except PgError (State × Array Event 
   | .ok fed =>
     let (msgs, decode) := fed.take
     runSteps { s with decode } msgs.toList #[] ByteArray.empty
+
+/-- Buffer a TCP chunk and emit row-owned DataRow spans. -/
+def feedSpans (s : State) (chunk : ByteArray) :
+    Except PgError (State × Array SpanEvent × ByteArray) :=
+  match s.decode.feed chunk with
+  | .error e => throw (.decode e)
+  | .ok fed =>
+    let (msgs, decode) := fed.take
+    runSpanSteps { s with decode } msgs.toList #[] ByteArray.empty
 
 /-- Queue an op behind the pipeline. -/
 private def enqueue (pipe : Pipeline) (kind : OpKind) : Pipeline :=

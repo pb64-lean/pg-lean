@@ -73,6 +73,77 @@ structure ColumnDesc where
   format : UInt16
   deriving Repr, BEq, Inhabited
 
+/-!
+`DataRowSpans` retains one complete DataRow payload and packs every non-NULL
+cell's `(offset, length)` into one immediate `Nat`.  The protocol framer caps a
+message at `2^30` bytes, so the two 30-bit components and the distinct `2^60`
+NULL sentinel remain unboxed on the supported 64-bit runtime.
+
+The constructor is private: decoding and `ofCells` establish that every span
+is within `payload`.  Ordinary protocol and connection APIs continue to expose
+materialized `Array (Option ByteArray)` rows.
+-/
+structure DataRowSpans where
+  private mk ::
+  payload : ByteArray
+  spans : Array Nat
+  deriving Inhabited
+
+namespace DataRowSpans
+
+private def spanBits : Nat := 30
+private def spanMask : Nat := (1 <<< spanBits) - 1
+
+/-- Packed descriptor reserved for a PostgreSQL NULL cell. -/
+def nullSpan : Nat := 1 <<< (2 * spanBits)
+
+/-- Pack a parser-validated payload offset and cell length. -/
+@[inline] private def packSpan (offset length : Nat) : Nat :=
+  (offset <<< spanBits) ||| length
+
+@[inline] def spanOffset (span : Nat) : Nat := span >>> spanBits
+
+@[inline] def spanLength (span : Nat) : Nat := span &&& spanMask
+
+@[expose, inline] def size (row : DataRowSpans) : Nat := row.spans.size
+
+/-- Materialize one cell.  The outer `Option` distinguishes an invalid index
+from a PostgreSQL NULL. -/
+def cell? (row : @& DataRowSpans) (index : Nat) : Option (Option ByteArray) := do
+  let span ← row.spans[index]?
+  if span == nullSpan then
+    pure none
+  else
+    let offset := spanOffset span
+    let length := spanLength span
+    if offset + length ≤ row.payload.size then
+      pure (some (row.payload.extract offset (offset + length)))
+    else
+      none
+
+/-- Materialize the traditional public row representation. -/
+def materialize (row : @& DataRowSpans) : Array (Option ByteArray) :=
+  row.spans.mapIdx fun index _ => (row.cell? index).getD none
+
+/-- Construct a validated span row from logical cells for focused tests and
+callers that need a synthetic row. -/
+def ofCells (cells : Array (Option ByteArray)) : DataRowSpans := Id.run do
+  let mut payload := ByteArray.empty
+  let mut spans := Array.emptyWithCapacity cells.size
+  for cell in cells do
+    match cell with
+    | none => spans := spans.push nullSpan
+    | some bytes =>
+      let offset := payload.size
+      payload := payload ++ bytes
+      spans := spans.push (packSpan offset bytes.size)
+  return .mk payload spans
+
+instance : Repr DataRowSpans where
+  reprPrec row prec := reprPrec (row.size, row.payload.size) prec
+
+end DataRowSpans
+
 /-- Authentication request subtypes ('R' messages). -/
 inductive AuthRequest where
   | ok
@@ -180,6 +251,7 @@ private def ri32 (what : String := "int32") : DecodeM Int32 := lift? what Reader
 private def rcstring (what : String := "string") : DecodeM String := lift? what Reader.cstring?
 private def rtake (n : Nat) (what : String := "bytes") : DecodeM ByteArray :=
   lift? what (Reader.take? · n)
+
 private def rrest : DecodeM ByteArray := do
   let (bytes, r) := (← get).rest
   set r
@@ -253,6 +325,37 @@ private def column : DecodeM ColumnDesc := do
   let format ← ru16 "format code"
   pure { name, tableOid, attnum, typeOid, typeSize, typeMod, format }
 
+/-- Parse DataRow's counted cells with one cursor.  The generic Reader
+combinators remain useful for heterogeneous messages, but constructing an
+`Option (value × Reader)` twice per DataRow cell would replace much of the
+allocation removed by retaining spans. -/
+private def dataRowSpans : DecodeM DataRowSpans := do
+  let reader ← get
+  unless reader.bytes.size + lengthFieldSize ≤ maxMessageLength do
+    throw s!"DataRow payload exceeds {maxMessageLength - lengthFieldSize} bytes"
+  let some count := getUInt16? reader.bytes reader.off
+    | throw "truncated column count"
+  let mut offset := reader.off + 2
+  let capacity := min count.toNat (min (reader.bytes.size - offset) 4096)
+  let mut spans := Array.emptyWithCapacity capacity
+  for _ in [0:count.toNat] do
+    let some rawLength := getUInt32? reader.bytes offset
+      | throw "truncated column length"
+    offset := offset + 4
+    let length := rawLength.toInt32
+    if length == -1 then
+      spans := spans.push DataRowSpans.nullSpan
+    else if length < 0 then
+      throw s!"negative column length {length}"
+    else
+      let length := length.toInt.toNat
+      unless offset + length ≤ reader.bytes.size do
+        throw "truncated column value"
+      spans := spans.push (DataRowSpans.packSpan offset length)
+      offset := offset + length
+  set { reader with off := offset }
+  pure (.mk reader.bytes spans)
+
 private def body (tag : BackendTag) : DecodeM BackendMsg := do
   match tag with
   | .authentication => pure (.auth (← authRequest))
@@ -277,16 +380,7 @@ private def body (tag : BackendTag) : DecodeM BackendMsg := do
     let (overall, formats) ← copyResponse
     pure (.copyBothResponse overall formats)
   | .dataRow =>
-    let n ← ru16 "column count"
-    let columns ← rcount n.toNat do
-      let len ← ri32 "column length"
-      if len == -1 then
-        pure none
-      else if len < 0 then
-        throw s!"negative column length {len}"
-      else
-        some <$> rtake len.toInt.toNat "column value"
-    pure (.dataRow columns)
+    pure (.dataRow (← dataRowSpans).materialize)
   | .emptyQueryResponse => pure .emptyQueryResponse
   | .errorResponse => pure (.errorResponse (← errorFields))
   | .functionCallResponse =>
@@ -335,6 +429,18 @@ def decode (msg : RawMessage) : Except String BackendMsg := do
   unless r.atEnd do
     throw s!"{repr tag}: {r.remaining} trailing bytes"
   pure result
+
+/-- Decode a DataRow while retaining its single owning payload.  This is the
+opt-in counterpart of `decode`; all other backend messages continue through
+the materializing public decoder. -/
+def decodeDataRowSpans (msg : RawMessage) : Except String DataRowSpans := do
+  let tag := BackendTag.ofUInt8 msg.tag
+  unless tag = .dataRow do
+    throw s!"expected DataRow, got {repr tag}"
+  let (row, r) ← dataRowSpans.run (Reader.ofPayload msg.payload)
+  unless r.atEnd do
+    throw s!"{repr tag}: {r.remaining} trailing bytes"
+  pure row
 
 end Backend
 

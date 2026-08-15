@@ -238,6 +238,53 @@ def serveConcurrent (server : TCP.Socket.Server) (sendIdle : IO.Promise Unit)
   expect (tag == 88) "concurrent server: expected Terminate"
   (client.shutdown).block
 
+/-- Read either one simple-query batch or one complete extended execute batch.
+Returns true for the span-retaining extended call. -/
+def readMixedSpanBatch (sc : ServerConn) : IO Bool := do
+  let first ← readTagged sc
+  if first == 81 then  -- 'Q'
+    pure false
+  else if first == 66 then  -- 'B' Bind
+    for expected in #[68, 69, 83] do  -- Describe, Execute, Sync
+      let tag ← readTagged sc
+      expect (tag == expected)
+        s!"mixed span server: expected tag {expected}, got {tag}"
+    pure true
+  else
+    throw (IO.userError s!"mixed span server: unexpected first tag {first}")
+
+/-- Prepare one statement, then receive an ordinary query and a span-retaining
+execute in either admission order. Both replies are sent in one socket write,
+which exercises owner-local mixed routing without giving either call a turn to
+drain the reader independently. -/
+def serveMixedSpans (server : TCP.Socket.Server) : IO Unit := do
+  let client ← server.accept.block
+  let _ ← readStartup client
+  let sc ← ServerConn.mk' client
+  send client (authOk ++ readyForQuery 'I')
+  for expected in #[80, 68, 83] do  -- Parse, Describe(S), Sync
+    let tag ← readTagged sc
+    expect (tag == expected)
+      s!"mixed span server prepare: expected tag {expected}, got {tag}"
+  send client (parseComplete ++ parameterDescription #[] ++
+    rowDescription #[col "value" 25, col "nullable" 25, col "empty" 25] ++
+    readyForQuery 'I')
+  let firstIsSpan ← readMixedSpanBatch sc
+  let secondIsSpan ← readMixedSpanBatch sc
+  expect (firstIsSpan != secondIsSpan) "mixed span server: expected one call of each kind"
+  let spanResponse := bindComplete ++
+    rowDescription #[col "value" 25, col "nullable" 25, col "empty" 25] ++
+    dataRow #[some (ascii "span"), none, some ByteArray.empty] ++
+    commandComplete "SELECT 1" ++ readyForQuery 'I'
+  let ordinaryResponse := rowDescription #[col "value" 25] ++
+    dataRow #[some (ascii "ordinary")] ++ commandComplete "SELECT 1" ++
+    readyForQuery 'I'
+  send client (if firstIsSpan then spanResponse ++ ordinaryResponse
+    else ordinaryResponse ++ spanResponse)
+  let tag ← readTagged sc
+  expect (tag == 88) "mixed span server: expected Terminate"
+  (client.shutdown).block
+
 /-- Owner-local error-recovery server: replies strictly in arrival order, so
 attribution is decided by the client's FIFO alone.  A Sync is answered with an
 error + ReadyForQuery (its extended batch failed at Parse, before any
@@ -388,6 +435,46 @@ def errorRecoveryChecks : IO Unit := do
     "owner after erroring simple query got its own result"
   runAsync errConn.close
   match errServerTask.get with
+  | .ok () => pure ()
+  | .error e => throw e
+
+/-- Span and ordinary calls may share one reader chunk while retaining their
+own delivery modes and owners. Neither row representation may leak into the
+neighboring call. -/
+def mixedSpanChecks : IO Unit := do
+  let (mixedServer, mixedPort) ← mkServer
+  let mixedServerTask ← IO.asTask (serveMixedSpans mixedServer)
+  let mixedConn ← runAsync (connect {
+    host := "127.0.0.1", port := mixedPort, user := "u" })
+  match ← runAsync (mixedConn.prepare "span_stmt" "SELECT 'span'") with
+  | .error e => throw (IO.userError s!"mixed span prepare: {toString e}")
+  | .ok stmt =>
+    expect (stmt.columns.map (·.name) == #["value", "nullable", "empty"])
+      "mixed span prepared columns"
+  let spanTask ← Async.toIO (mixedConn.executeSpans "span_stmt")
+  let ordinaryTask ← Async.toIO (mixedConn.query "SELECT 'ordinary'")
+  let ordinaryResult ← runAsync (Async.ofAsyncTask ordinaryTask)
+  let spanResult ← runAsync (Async.ofAsyncTask spanTask)
+  match ordinaryResult with
+  | .error e => throw (IO.userError s!"mixed ordinary query: {toString e}")
+  | .ok results =>
+    expect (results.size == 1) "mixed ordinary result count"
+    expect (results[0]!.rows == #[#[some (ascii "ordinary")]])
+      "mixed ordinary row attribution"
+  match spanResult with
+  | .error e => throw (IO.userError s!"mixed span execute: {toString e}")
+  | .ok rows =>
+    expect (rows.columns.map (·.name) == #["value", "nullable", "empty"])
+      "mixed span result columns"
+    expect (rows.rows.size == 1) "mixed span row count"
+    expect (rows.rows[0]!.materialize ==
+      #[some (ascii "span"), none, some ByteArray.empty])
+      "mixed span row attribution and materialization"
+    expect (rows.materialize.rows ==
+      #[#[some (ascii "span"), none, some ByteArray.empty]])
+      "mixed span result materialization"
+  runAsync mixedConn.close
+  match mixedServerTask.get with
   | .ok () => pure ()
   | .error e => throw e
 
@@ -721,6 +808,8 @@ def main : IO Unit := do
   match serverTask3.get with
   | .ok () => pure ()
   | .error e => throw e
+
+  mixedSpanChecks
 
   -- COPY IN / COPY OUT through the shell
   let (server4, port4) ← mkServer

@@ -87,6 +87,44 @@ def main : IO Unit := do
   expect (s.cancelKey? == some { processId := 7, secret := hex "00 00 00 2a" }) "cancel key"
   expect (s.txStatus == .idle) "tx status"
 
+  -- The span feed is an additive representation of the ordinary feed, even
+  -- when every frame is fragmented byte-by-byte. NULL and empty values must
+  -- remain distinct through materialization.
+  let queryState ← okSubmit s (.simpleQuery "SELECT span") "submit span equivalence query"
+  let response := rowDescription #[col "a" 25, col "b" 25, col "c" 25] ++
+    dataRow #[some (ascii "span"), none, some ByteArray.empty] ++
+    commandComplete "SELECT 1" ++ readyForQuery 'I'
+  let mut ordinaryState := queryState
+  let mut spanState := queryState
+  let mut ordinaryEvents : Array Event := #[]
+  let mut spanEvents : Array SpanEvent := #[]
+  for i in [0:response.size] do
+    let chunk := response.extract i (i + 1)
+    match Machine.feed ordinaryState chunk with
+    | .error e => throw (IO.userError s!"ordinary fragmented feed: {repr e}")
+    | .ok (next, events, out) =>
+      expect out.isEmpty "ordinary fragmented feed emitted bytes"
+      ordinaryState := next
+      ordinaryEvents := ordinaryEvents ++ events
+    match Machine.feedSpans spanState chunk with
+    | .error e => throw (IO.userError s!"span fragmented feed: {repr e}")
+    | .ok (next, events, out) =>
+      expect out.isEmpty "span fragmented feed emitted bytes"
+      spanState := next
+      spanEvents := spanEvents ++ events
+  expect (spanEvents.map SpanEvent.materialize == ordinaryEvents)
+    "span fragmented events materialize to ordinary events"
+  expect (ordinaryState.isQuiescent && spanState.isQuiescent)
+    "span fragmented feed reaches the same boundary"
+  let arityMismatch := rowDescription #[col "only" 25] ++
+    dataRow #[some (ascii "one"), some (ascii "extra")]
+  match Machine.feed queryState arityMismatch,
+      Machine.feedSpans queryState arityMismatch with
+  | .error ordinaryError, .error spanError =>
+    expect (ordinaryError == spanError) "span DataRow arity error differs from ordinary feed"
+  | .ok _, _ => throw (IO.userError "ordinary feed accepted a mismatched DataRow arity")
+  | _, .ok _ => throw (IO.userError "span feed accepted a mismatched DataRow arity")
+
   -- copy gating: no COPY in progress
   expectSubmitError s (.copyData (ascii "x")) .rejectedInvalid "copyData without COPY"
   expectSubmitError s .copyDone .rejectedInvalid "copyDone without COPY"

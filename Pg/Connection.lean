@@ -65,6 +65,26 @@ def getByName (rs : Rows) (row : Nat) (name : String) [PgDecode α] : Except Str
 
 end Rows
 
+/-- One statement's results while each DataRow still owns its backend payload.
+This representation is used by checked prepared decoders that can consume
+fixed-width cells by span.  The ordinary `Rows` API materializes it before
+returning to callers. -/
+structure SpanRows where
+  columns : Array ColumnDesc := #[]
+  rows : Array Protocol.DataRowSpans := #[]
+  tag : String := ""
+  deriving Repr, Inhabited
+
+namespace SpanRows
+
+def materialize (rs : @& SpanRows) : Rows := {
+  columns := rs.columns
+  rows := rs.rows.map (fun row => row.materialize)
+  tag := rs.tag
+}
+
+end SpanRows
+
 /-!
 Awaiting a call's plain `IO.Promise` through the generic `MonadAwait` instance
 schedules a task solely to wrap its PostgreSQL result in `Except.ok`.
@@ -75,6 +95,12 @@ or user continuation runs inline.
 -/
 private abbrev CallResult := Except Error (Array Machine.Event)
 
+structure SpanCallPayload where
+  events : Array Machine.Event := #[]
+  rows : Array Protocol.DataRowSpans := #[]
+
+abbrev SpanCallResult := Except Error SpanCallPayload
+
 inductive Life where
   | open
   | closing
@@ -84,6 +110,7 @@ inductive Life where
 structure PendingCall where
   owner : Machine.OwnerId
   completion : IO.Promise (Except Error (Array Machine.Event))
+  spanCompletion : Option (IO.Promise SpanCallResult) := none
   copyStarted : Option (IO.Promise (Except Error Machine.CopyInfo)) := none
   copyData : Option (Std.CloseableChannel ByteArray) := none
 
@@ -99,6 +126,8 @@ structure ConnState where
   Queued callers have no events yet, so keeping the accumulator here avoids
   rewriting the queue's front element for every backend message. -/
   activeEvents : Array Machine.Event := #[]
+  /-- Row-owned DataRows accumulated only for an opt-in span call. -/
+  activeSpanRows : Array Protocol.DataRowSpans := #[]
   nextOwner : Machine.OwnerId := 0
   life : Life := .open
   /-- COPY reverses or streams the wire direction.  No later batch is admitted
@@ -372,6 +401,10 @@ private structure CompletionAction where
   promise : IO.Promise (Except Error (Array Machine.Event))
   result : Except Error (Array Machine.Event)
 
+private structure SpanCompletionAction where
+  promise : IO.Promise SpanCallResult
+  result : SpanCallResult
+
 private structure CopyStartAction where
   promise : IO.Promise (Except Error Machine.CopyInfo)
   result : Except Error Machine.CopyInfo
@@ -383,6 +416,7 @@ private structure CopyDataAction where
 private structure RouteActions where
   firstCompletion : Option CompletionAction := none
   moreCompletions : Array CompletionAction := #[]
+  spanCompletions : Array SpanCompletionAction := #[]
   copyStarts : Array CopyStartAction := #[]
   copyData : Array CopyDataAction := #[]
   closeCopyData : Array (Std.CloseableChannel ByteArray) := #[]
@@ -396,6 +430,10 @@ private def RouteActions.pushCompletion (actions : RouteActions)
   | none => { actions with firstCompletion := some completion }
   | some _ => { actions with
       moreCompletions := actions.moreCompletions.push completion }
+
+private def RouteActions.pushSpanCompletion (actions : RouteActions)
+    (completion : SpanCompletionAction) : RouteActions :=
+  { actions with spanCompletions := actions.spanCompletions.push completion }
 
 @[inline] private def appendRouting (routing : CursorQueue Machine.TaggedOp)
     (tagged : List Machine.TaggedOp) : CursorQueue Machine.TaggedOp :=
@@ -446,71 +484,104 @@ private def eventOwner? (routing : CursorQueue Machine.TaggedOp) :
     Option Machine.OwnerId :=
   routing.front?.map (·.owner)
 
-/-- Route one decoded event batch without effects.  The reader applies the
-returned callbacks/channel operations only after releasing the coordinator. -/
+/-- Route one ordinary event without effects. -/
+private def routeEvent (initial : ConnState) (initialActions : RouteActions)
+    (ev : Machine.Event) : ConnState × RouteActions := Id.run do
+  let mut st := initial
+  let mut actions := initialActions
+  let before := eventOwner? st.routing
+  -- NoticeResponse and NotificationResponse are connection-global.  They are
+  -- valid while the pipeline is idle and never depend on a pending caller.
+  match ev with
+  | .notice fields =>
+    actions := { actions with notices := actions.notices.push fields }
+  | .notification pid channel payload =>
+    actions := { actions with notifications :=
+      actions.notifications.push ⟨pid, channel, payload⟩ }
+  | .parameterStatus .. => pure ()
+  | _ =>
+    if let some call := st.pending.front? then
+      match ev with
+      | .copyInStarted info | .copyOutStarted info =>
+        st := { st with activeEvents := st.activeEvents.push ev }
+        if let some promise := call.copyStarted then
+          let copyStartAction : CopyStartAction := { promise, result := .ok info }
+          actions := { actions with copyStarts :=
+            (actions.copyStarts.push copyStartAction) }
+      | .copyData data =>
+        match call.copyData with
+        | some channel =>
+          let copyDataAction : CopyDataAction := { channel, data }
+          actions := { actions with copyData := (actions.copyData.push copyDataAction) }
+        | none => st := { st with activeEvents := st.activeEvents.push ev }
+      | _ => st := { st with activeEvents := st.activeEvents.push ev }
+  st := { st with routing := routingStep st.routing ev }
+  let after := eventOwner? st.routing
+  if before != after then
+    if let some call := st.pending.front? then
+      match call.spanCompletion with
+      | none =>
+        let completionAction : CompletionAction := {
+          promise := call.completion, result := .ok st.activeEvents }
+        actions := actions.pushCompletion completionAction
+      | some promise =>
+        let completionAction : SpanCompletionAction := {
+          promise
+          result := .ok { events := st.activeEvents, rows := st.activeSpanRows } }
+        actions := actions.pushSpanCompletion completionAction
+      if let some promise := call.copyStarted then
+        let copyStartAction : CopyStartAction := { promise, result :=
+          (Except.error (.rejected (.rejectedInvalid
+            "statement did not enter the requested COPY mode"))) }
+        actions := { actions with copyStarts := actions.copyStarts.push copyStartAction }
+      if let some channel := call.copyData then
+        actions := { actions with closeCopyData := actions.closeCopyData.push channel }
+      st := { st with
+        pending := st.pending.popFrontClearing st.clearedCall
+        activeEvents := #[]
+        activeSpanRows := #[]
+        exclusiveOwner :=
+          if st.exclusiveOwner == some call.owner then none else st.exclusiveOwner }
+  return (st, actions)
+
+private def finishRouting (st : ConnState) (actions : RouteActions) :
+    ConnState × RouteActions :=
+  if st.life == .closing && st.pending.isEmpty then
+    (st, { actions with resolveDrained := true })
+  else
+    (st, actions)
+
+/-- Route one decoded materialized event batch without effects. -/
 private def routeEvents (initial : ConnState) (events : Array Machine.Event) :
     ConnState × RouteActions := Id.run do
   let mut st := initial
   let mut actions : RouteActions := {}
   for ev in events do
-    let before := eventOwner? st.routing
-    -- NoticeResponse and NotificationResponse are connection-global.  They
-    -- are valid while the pipeline is idle and must never depend on a caller
-    -- being present at the head of the request queue.
-    match ev with
-    | .notice fields =>
-      actions := { actions with notices := actions.notices.push fields }
-    | .notification pid channel payload =>
-      actions := { actions with notifications :=
-        actions.notifications.push ⟨pid, channel, payload⟩ }
-    | .parameterStatus .. => pure ()
-    | _ =>
+    let routed := routeEvent st actions ev
+    st := routed.1
+    actions := routed.2
+  return finishRouting st actions
+
+/-- Route the additive span stream.  Ordinary events use the exact existing
+transition; a DataRow either remains owned for its opted-in caller or is
+materialized immediately for an ordinary caller. -/
+private def routeSpanEvents (initial : ConnState) (events : Array Machine.SpanEvent) :
+    ConnState × RouteActions := Id.run do
+  let mut st := initial
+  let mut actions : RouteActions := {}
+  for spanEvent in events do
+    match spanEvent with
+    | .event ev =>
+      let routed := routeEvent st actions ev
+      st := routed.1
+      actions := routed.2
+    | .dataRow row =>
       if let some call := st.pending.front? then
-        match ev with
-        | .copyInStarted info | .copyOutStarted info =>
-          st := { st with activeEvents := st.activeEvents.push ev }
-          if let some promise := call.copyStarted then
-            let copyStartAction : CopyStartAction := { promise, result := .ok info }
-            actions := { actions with copyStarts :=
-              (actions.copyStarts.push copyStartAction) }
-        | .copyData data =>
-          -- A call with a streaming sink receives payloads through its
-          -- channel only; also retaining them in the completion events would
-          -- buffer the whole COPY TO STDOUT payload until the call completes,
-          -- defeating the sink.  Calls without a channel keep the events.
-          match call.copyData with
-          | some channel =>
-            let copyDataAction : CopyDataAction := { channel, data }
-            actions := { actions with copyData :=
-              (actions.copyData.push copyDataAction) }
-          | none =>
-            st := { st with activeEvents := st.activeEvents.push ev }
-        | _ =>
-          st := { st with activeEvents := st.activeEvents.push ev }
-    st := { st with routing := routingStep st.routing ev }
-    let after := eventOwner? st.routing
-    if before != after then
-      if let some call := st.pending.front? then
-        let completionAction : CompletionAction := {
-          promise := call.completion, result := .ok st.activeEvents }
-        actions := actions.pushCompletion completionAction
-        if let some promise := call.copyStarted then
-          let copyStartAction : CopyStartAction := { promise, result :=
-            (Except.error (.rejected (.rejectedInvalid
-              "statement did not enter the requested COPY mode"))) }
-          actions := { actions with copyStarts :=
-            (actions.copyStarts.push copyStartAction) }
-        if let some channel := call.copyData then
-          actions := { actions with closeCopyData :=
-            (actions.closeCopyData.push channel) }
-        st := { st with
-          pending := st.pending.popFrontClearing st.clearedCall
-          activeEvents := #[]
-          exclusiveOwner :=
-            if st.exclusiveOwner == some call.owner then none else st.exclusiveOwner }
-  if st.life == .closing && st.pending.isEmpty then
-    actions := { actions with resolveDrained := true }
-  return (st, actions)
+        match call.spanCompletion with
+        | some _ => st := { st with activeSpanRows := st.activeSpanRows.push row }
+        | none => st := { st with
+            activeEvents := st.activeEvents.push (.dataRow row.materialize) }
+  return finishRouting st actions
 
 /-!
 The opt-in connection-queue benchmark needs to time these private production
@@ -567,7 +638,8 @@ from `Mutex.modifyGet`; retained external snapshots use copy-on-write. -/
   { st with
     routing := CursorQueue.ofArray (copyArray st.routing.toArray)
     pending := CursorQueue.ofArray (copyArray st.pending.toArray)
-    activeEvents := copyArray st.activeEvents }
+    activeEvents := copyArray st.activeEvents
+    activeSpanRows := copyArray st.activeSpanRows }
 
 /-- Time exactly the private reader transition. Result projection and action
 summarization occur only after the closing timestamp. -/
@@ -598,6 +670,8 @@ private def applyRouteActions (conn : Connection) (actions : RouteActions) : IO 
     discard <| action.promise.resolve action.result
   for action in actions.moreCompletions do
     discard <| action.promise.resolve action.result
+  for action in actions.spanCompletions do
+    discard <| action.promise.resolve action.result
   for action in actions.copyStarts do
     discard <| action.promise.resolve action.result
   for action in actions.copyData do
@@ -617,6 +691,7 @@ private def failedState (st : ConnState) : ConnState :=
     routing := {}
     pending := {}
     activeEvents := #[]
+    activeSpanRows := #[]
     exclusiveOwner := none }
 
 /-- Atomically detach only the live caller suffix and restore the canonical
@@ -642,6 +717,8 @@ private def finishFailure (conn : Connection) (error : Error)
     (calls : Array PendingCall) : IO Unit := do
   for call in calls do
     discard <| call.completion.resolve (.error error)
+    if let some promise := call.spanCompletion then
+      discard <| promise.resolve (.error error)
     if let some promise := call.copyStarted then
       discard <| promise.resolve (.error error)
     if let some channel := call.copyData then
@@ -735,7 +812,7 @@ private partial def readerLoop (conn : Connection)
                 if chunk.isEmpty then
                   pure (.continued none)
                 else
-                  match Machine.feed st.machine chunk with
+                  match Machine.feedSpans st.machine chunk with
                   | .error e =>
                     let calls ← modifyGet detachFailure
                     pure (.failed (.fatal e) calls)
@@ -747,7 +824,7 @@ private partial def readerLoop (conn : Connection)
                     | .ok () =>
                       let actions ← modifyGet fun current =>
                         let (next, actions) :=
-                          routeEvents { current with machine } events
+                          routeSpanEvents { current with machine } events
                         (actions, next)
                       pure (.continued (some actions))
       match outcome with
@@ -974,7 +1051,8 @@ private def connectAttempt (cfg : ConnectConfig) (onNotice : ErrorFields → IO 
             | _ => pure ()
     let clearedCall : PendingCall := {
       owner := 0
-      completion := ← IO.Promise.new }
+      completion := ← IO.Promise.new
+      spanCompletion := none }
     let state ← Std.Mutex.new { machine := m, clearedCall }
     let conn : Connection := {
       socket, tls, state, onNotice, host := cfg.host, port := cfg.port
@@ -1147,12 +1225,15 @@ private inductive CoordinatorResult (α : Type) where
 private def submitBatch (conn : Connection) (reqs : Array Machine.Request)
     (exclusive : Bool := false)
     (copyStarted : Option (IO.Promise (Except Error Machine.CopyInfo)) := none)
-    (copyData : Option (Std.CloseableChannel ByteArray) := none) :
+    (copyData : Option (Std.CloseableChannel ByteArray) := none)
+    (retainSpans : Bool := false) :
     IO (Except Error PendingCall) := do
   let kinds ← match validateRun reqs with
     | .ok kinds => pure kinds
     | .error e => return .error e
   let completion ← IO.Promise.new
+  let spanCompletion : Option (IO.Promise SpanCallResult) ←
+    if retainSpans then some <$> IO.Promise.new else pure none
   let submitted : CoordinatorResult PendingCall ← conn.state.atomically do
     let st ← get
     match st.life with
@@ -1167,7 +1248,7 @@ private def submitBatch (conn : Connection) (reqs : Array Machine.Request)
           let owner := st.nextOwner
           let tagged := kinds.map fun kind => ({ owner, kind } : Machine.TaggedOp)
           let call : PendingCall := {
-            owner, completion, copyStarted, copyData }
+            owner, completion, spanCompletion, copyStarted, copyData }
           -- Admission order, owner order, and writer-queue order are one
           -- transaction.  `trySend` is nonblocking, so no peer wait occurs
           -- while the coordinator is held.
@@ -1292,10 +1373,42 @@ private def foldExecute (events : Array Machine.Event) : Except Error Rows := Id
     | _ => pure ()
   return .ok result
 
+private def foldExecuteSpans (payload : SpanCallPayload) : Except Error SpanRows := Id.run do
+  let mut result : SpanRows := { rows := payload.rows }
+  for ev in payload.events do
+    match ev with
+    | .rowDescription columns => result := { result with columns }
+    | .commandComplete tag => result := { result with tag }
+    | .emptyQuery => result := { result with tag := "EMPTY" }
+    | .errorResponse fields => return .error (.server fields)
+    | _ => pure ()
+  return .ok result
+
 def prepare (conn : Connection) (name sql : String) (paramTypeOids : Array UInt32 := #[]) :
     Async (Except Error Statement) := do
   pure ((← conn.run #[.parse name sql paramTypeOids, .describeStatement name, .sync]).bind
     (foldPrepare name))
+
+/-- Execute a prepared statement while retaining one payload owner per DataRow.
+The ordinary `execute` API remains materialized. -/
+def executeSpans (conn : Connection) (statement : String)
+    (params : Array (Option ByteArray) := #[])
+    (paramFormats : Array UInt16 := #[])
+    (resultFormats : Array UInt16 := #[]) : Async (Except Error SpanRows) := do
+  let call ← match ← submitBatch conn #[
+    .bind "" statement paramFormats params resultFormats,
+    .describePortal "",
+    .execute "" 0,
+    .sync] (retainSpans := true) with
+    | .error error => return .error error
+    | .ok call => pure call
+  let some completion := call.spanCompletion
+    | return .error (rejected "span completion was not installed")
+  let result ← Async.ofAsyncTask <| completion.result?.map (sync := true) fun
+    | some result => (Except.ok result : Except IO.Error SpanCallResult)
+    | none => Except.error (IO.userError
+        "PostgreSQL span call completion promise was dropped")
+  pure (result.bind foldExecuteSpans)
 
 def execute (conn : Connection) (statement : String)
     (params : Array (Option ByteArray) := #[])
@@ -1479,7 +1592,8 @@ def quiescentTransactionStatus? (conn : Connection) :
   conn.state.atomically do
     let st ← get
     if st.life != .open || !st.pending.isEmpty || !st.routing.isEmpty ||
-        !st.activeEvents.isEmpty || st.exclusiveOwner.isSome then
+        !st.activeEvents.isEmpty || !st.activeSpanRows.isEmpty ||
+        st.exclusiveOwner.isSome then
       pure none
     else
       match st.machine.phase with

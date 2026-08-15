@@ -184,6 +184,16 @@ def main : IO Unit := do
     "decode commandComplete"
   expectDecode (dataRow #[some (ascii "42"), none, some ByteArray.empty])
     (.dataRow #[some (ascii "42"), none, some ByteArray.empty]) "decode dataRow"
+  let spanRaw ← parseAll
+    (dataRow #[some (ascii "42"), none, some ByteArray.empty]) 1 "decode span dataRow"
+  let spanRow ← IO.ofExcept (Backend.decodeDataRowSpans spanRaw[0]!)
+  expect (spanRow.size == 3) "span dataRow arity"
+  expectEq spanRow.materialize #[some (ascii "42"), none, some ByteArray.empty]
+    "span dataRow materializes to legacy row"
+  expectEq (spanRow.cell? 0) (some (some (ascii "42"))) "span dataRow value"
+  expectEq (spanRow.cell? 1) (some none) "span dataRow NULL"
+  expectEq (spanRow.cell? 2) (some (some ByteArray.empty)) "span dataRow empty value"
+  expectEq (spanRow.cell? 3) none "span dataRow missing column"
   expectDecode (rowDescription #[col "a" 23, col "b" 25])
     (.rowDescription #[col "a" 23, col "b" 25]) "decode rowDescription"
   expectDecode (errorResponse "ERROR" "42P01" "boom")

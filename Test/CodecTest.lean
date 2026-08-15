@@ -50,6 +50,18 @@ borrowed payload exercises the increment required at an escape point. -/
 @[noinline] def decodeOwnedBytea (value : Option ByteArray) : Except String ByteArray :=
   decodeValue Oid.bytea 1 value
 
+/-- A downstream-style positional `PgDecode.mk` declaration. Its continued
+compilation pins the established three-field constructor shape, while the
+generic `PgDecodeSpan` instance supplies exact-cell fallback automatically. -/
+structure LegacyBinary where
+  bytes : ByteArray
+  deriving Repr, BEq
+
+instance : PgDecode LegacyBinary := PgDecode.mk
+  (fun _ text => pure ⟨text.toUTF8⟩)
+  (fun _ bytes => pure ⟨bytes⟩)
+  (throw "legacy binary does not accept NULL")
+
 def encText (α : Type) [PgEncode α] (x : α) : String :=
   match PgEncode.encode x with
   | some bytes => (String.fromUTF8? bytes).getD "<bad utf8>"
@@ -158,6 +170,33 @@ def main : IO Unit := do
   expectOk (dBin ByteArray 0 (hex "00 ff")) (hex "00 ff") "bytea binary"
   expectOk (decodeOwnedBytea (some (hex "de ad be ef"))) (hex "de ad be ef")
     "borrowed bytea escape"
+
+  -- Span decoding reads nonzero-offset cells from one retained DataRow owner.
+  -- The bytea result must be the exact cell, never the surrounding payload.
+  let spanValues := Protocol.DataRowSpans.ofCells #[
+    some (ascii "guard"),
+    some (hex "ff ff ff ff ff ff ff f6"),
+    some (hex "80 00 00 00"),
+    some (hex "ff fe"),
+    some (hex "de ad be ef"),
+    none,
+    some ByteArray.empty]
+  expectOk (decodeDataRowValue (α := Int64) Oid.int8 1 spanValues 1) (-10)
+    "span int8 at nonzero offset"
+  expectOk (decodeDataRowValue (α := Int32) Oid.int4 1 spanValues 2)
+    (-2147483648) "span int4 at nonzero offset"
+  expectOk (decodeDataRowValue (α := Int16) Oid.int2 1 spanValues 3) (-2)
+    "span int2 at nonzero offset"
+  expectOk (decodeDataRowValue (α := ByteArray) Oid.bytea 1 spanValues 4)
+    (hex "de ad be ef") "span bytea exact slice"
+  expectOk (decodeDataRowValue (α := LegacyBinary) Oid.bytea 1 spanValues 4)
+    ⟨hex "de ad be ef"⟩ "generic span fallback exact slice"
+  expectOk (decodeDataRowValue (α := Option Int) Oid.int8 1 spanValues 5) none
+    "span NULL option"
+  expectOk (decodeDataRowValue (α := String) Oid.text 0 spanValues 6) ""
+    "span empty text is not NULL"
+  expectErr (decodeDataRowValue (α := Int) Oid.int8 1 spanValues 7)
+    "span missing column"
 
   -- ── NULL and Option ─────────────────────────────────────────────────────
   expectOk (decodeValue (α := Option Int) 0 0 none) none "null option"
