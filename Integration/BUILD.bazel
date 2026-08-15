@@ -35,3 +35,10 @@ lean_binary(
     srcs = ["PipelineQueueBench.lean"],
     deps = ["//Pg/Protocol:protocol"],
 )
+
+# Focused, opt-in benchmark for the exact connection routing/admission queues.
+lean_binary(
+    name = "connection_queue_bench",
+    srcs = ["ConnectionQueueBench.lean"],
+    deps = ["//Pg:connection"],
+)

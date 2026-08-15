@@ -390,6 +390,10 @@ private def RouteActions.pushCompletion (actions : RouteActions)
   | some _ => { actions with
       moreCompletions := actions.moreCompletions.push completion }
 
+@[inline] private def appendRouting (routing tagged : List Machine.TaggedOp) :
+    List Machine.TaggedOp :=
+  routing ++ tagged
+
 private def eventOwner? (routing : List Machine.TaggedOp) : Option Machine.OwnerId :=
   routing.head?.map (·.owner)
 
@@ -462,6 +466,76 @@ private def routeEvents (initial : ConnState) (events : Array Machine.Event) :
   if st.life == .closing && st.pending.isEmpty then
     actions := { actions with resolveDrained := true }
   return (st, actions)
+
+/-!
+The opt-in connection-queue benchmark needs to time these private production
+transitions without copying them into a synthetic model.  Keep only this
+narrow timing and result-projection seam in the library; fixture construction,
+validation, repetition, and reporting live in `Integration`.
+-/
+
+namespace ConnectionQueueBenchmark
+
+structure RouteActionsSummary where
+  completions : Array (Except Error (Array Machine.Event))
+  copyStarts : Nat
+  copyData : Nat
+  closeCopyData : Nat
+  notices : Nat
+  notifications : Nat
+  resolveDrained : Bool
+
+structure RouteSample where
+  elapsedNs : Nat
+  next : ConnState
+  /-- The reader's pre-route pending array is returned after the timestamp so
+  its alias remains live across the exact production transition. -/
+  readerPending : Array PendingCall
+  actions : RouteActionsSummary
+
+structure AdmissionSample where
+  elapsedNs : Nat
+  routing : List Machine.TaggedOp
+
+private def summarizeActions (actions : RouteActions) : RouteActionsSummary := Id.run do
+  let mut completions := #[]
+  if let some action := actions.firstCompletion then
+    completions := completions.push action.result
+  for action in actions.moreCompletions do
+    completions := completions.push action.result
+  return {
+    completions
+    copyStarts := actions.copyStarts.size
+    copyData := actions.copyData.size
+    closeCopyData := actions.closeCopyData.size
+    notices := actions.notices.size
+    notifications := actions.notifications.size
+    resolveDrained := actions.resolveDrained }
+
+/-- Time exactly the private reader transition. Result projection and action
+summarization occur only after the closing timestamp. -/
+@[noinline] def measureRoute (readerState : ConnState) (routedMachine : Machine.State)
+    (events : Array Machine.Event) : IO RouteSample := do
+  let input := { readerState with machine := routedMachine }
+  let started ← IO.monoNanosNow
+  let (next, actions) := routeEvents input events
+  let elapsedNs := (← IO.monoNanosNow) - started
+  pure {
+    elapsedNs
+    next
+    readerPending := readerState.pending
+    actions := summarizeActions actions }
+
+/-- Time exactly the private admission append fold. The resulting logical
+routing list is returned and consumed by the integration harness afterward. -/
+@[noinline] def measureAdmission (batches : Array (List Machine.TaggedOp)) :
+    IO AdmissionSample := do
+  let started ← IO.monoNanosNow
+  let routing := batches.foldl appendRouting []
+  let elapsedNs := (← IO.monoNanosNow) - started
+  pure { elapsedNs, routing }
+
+end ConnectionQueueBenchmark
 
 private def applyRouteActions (conn : Connection) (actions : RouteActions) : IO Unit := do
   if let some action := actions.firstCompletion then
@@ -1022,7 +1096,7 @@ private def submitBatch (conn : Connection) (reqs : Array Machine.Request)
           | .ok () =>
             set { st with
               machine
-              routing := st.routing ++ tagged
+              routing := appendRouting st.routing tagged
               pending := st.pending.push call
               nextOwner := owner + 1
               exclusiveOwner := if exclusive then some owner else none }
