@@ -26,6 +26,19 @@ def expectErr (got : Except String α) (label : String) : IO Unit := do
   | .ok _ => throw (IO.userError s!"{label}: expected error, got ok")
   | .error _ => pure ()
 
+def expectSame [BEq α] [Repr α] (got want : Except String α) (label : String) : IO Unit := do
+  match got, want with
+  | .ok actual, .ok expected =>
+      unless actual == expected do
+        throw (IO.userError s!"{label}: got {repr actual}, want {repr expected}")
+  | .error actual, .error expected =>
+      unless actual == expected do
+        throw (IO.userError s!"{label}: got error {actual}, want error {expected}")
+  | .ok actual, .error expected =>
+      throw (IO.userError s!"{label}: got {repr actual}, want error {expected}")
+  | .error actual, .ok expected =>
+      throw (IO.userError s!"{label}: got error {actual}, want {repr expected}")
+
 def dText (α : Type) [PgDecode α] (oid : UInt32) (s : String) : Except String α :=
   PgDecode.decodeText oid s
 
@@ -36,6 +49,18 @@ def encText (α : Type) [PgEncode α] (x : α) : String :=
   match PgEncode.encode x with
   | some bytes => (String.fromUTF8? bytes).getD "<bad utf8>"
   | none => "<null>"
+
+/-- Reference implementations retained in the test so the exact-width fast
+paths are checked against the former width-polymorphic semantics, including
+the complete error value. -/
+def legacyInt64Binary (b : ByteArray) : Except String Int64 := do
+  pure (Int64.ofInt (← rdIntAny b))
+
+def legacyInt32Binary (b : ByteArray) : Except String Int32 := do
+  pure (Int32.ofInt (← intInRange (← rdIntAny b) (-2147483648) 2147483647 "int4"))
+
+def legacyInt16Binary (b : ByteArray) : Except String Int16 := do
+  pure (Int16.ofInt (← intInRange (← rdIntAny b) (-32768) 32767 "int2"))
 
 def expectParam (α : Type) [PgEncode α] (x : α) (oid : UInt32)
     (bytes : ByteArray) (label : String) : IO Unit := do
@@ -55,11 +80,28 @@ def main : IO Unit := do
   expectErr (dText Int 0 "4x2") "int text junk"
   expectOk (dBin Int 0 (hex "00 2a")) 42 "int2 binary widen"
   expectOk (dBin Int 0 (hex "ff ff ff ff ff ff ff f6")) (-10) "int8 binary negative"
+  expectOk (dBin Int64 0 (hex "00 2a")) 42 "int2 binary widen to int64"
+  expectOk (dBin Int32 0 (hex "00 2a")) 42 "int2 binary widen to int32"
   expectOk (dBin Int64 0 (hex "7f ff ff ff ff ff ff ff")) 9223372036854775807 "int8 max"
   expectOk (dBin Int32 0 (hex "80 00 00 00")) (-2147483648) "int4 min"
   expectErr (dText Int32 0 "2147483648") "int4 range"
   expectErr (dText Int16 0 "40000") "int2 range"
   expectErr (dBin Int 0 (hex "01 02 03")) "int bad width"
+  let integerBinaryCorpus := #[
+    hex "", hex "80", hex "00 00", hex "80 00", hex "ff ff", hex "7f ff",
+    hex "01 02 03", hex "00 00 00 00", hex "80 00 00 00", hex "ff ff ff ff",
+    hex "7f ff ff ff", hex "00 00 80 00", hex "00 00 00 80 00 00 00",
+    hex "00 00 00 00 00 00 00 00", hex "80 00 00 00 00 00 00 00",
+    hex "ff ff ff ff ff ff ff ff", hex "7f ff ff ff ff ff ff ff",
+    hex "00 00 00 00 80 00 00 00", hex "00 00 00 00 00 00 00 00 00"]
+  for bytes in integerBinaryCorpus do
+    let suffix := hexDump bytes
+    expectSame (dBin Int64 0 bytes) (legacyInt64Binary bytes)
+      s!"int64 binary differential [{suffix}]"
+    expectSame (dBin Int32 0 bytes) (legacyInt32Binary bytes)
+      s!"int32 binary differential [{suffix}]"
+    expectSame (dBin Int16 0 bytes) (legacyInt16Binary bytes)
+      s!"int16 binary differential [{suffix}]"
   expect (encText Int (-7) == "-7") "int encode"
 
   -- Binary integer parameters are explicit wrappers.  The ordinary
