@@ -38,7 +38,7 @@ def pgEpochDays : Int := 10957
 
 class PgDecode (α : Type) where
   decodeText : UInt32 → String → Except String α
-  decodeBinary : UInt32 → ByteArray → Except String α :=
+  decodeBinary : UInt32 → @& ByteArray → Except String α :=
     fun oid _ => throw s!"no binary decoder for oid {oid}"
   decodeNull : Except String α := throw "unexpected NULL"
 
@@ -51,7 +51,7 @@ class PgEncode (α : Type) where
 
 /-- Decode one wire value given its column metadata. -/
 def decodeValue [PgDecode α] (oid : UInt32) (format : UInt16) :
-    Option ByteArray → Except String α
+    @& Option ByteArray → Except String α
   | none => PgDecode.decodeNull
   | some bytes =>
     if format == 1 then

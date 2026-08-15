@@ -45,6 +45,11 @@ def dText (α : Type) [PgDecode α] (oid : UInt32) (s : String) : Except String 
 def dBin (α : Type) [PgDecode α] (oid : UInt32) (b : ByteArray) : Except String α :=
   PgDecode.decodeBinary oid b
 
+/-- Keep the ownership boundary out of the test caller so returning the exact
+borrowed payload exercises the increment required at an escape point. -/
+@[noinline] def decodeOwnedBytea (value : Option ByteArray) : Except String ByteArray :=
+  decodeValue Oid.bytea 1 value
+
 def encText (α : Type) [PgEncode α] (x : α) : String :=
   match PgEncode.encode x with
   | some bytes => (String.fromUTF8? bytes).getD "<bad utf8>"
@@ -151,6 +156,8 @@ def main : IO Unit := do
   expectOk (dText ByteArray 0 "\\xdeadbeef") (hex "de ad be ef") "bytea text"
   expectErr (dText ByteArray 0 "deadbeef") "bytea missing prefix"
   expectOk (dBin ByteArray 0 (hex "00 ff")) (hex "00 ff") "bytea binary"
+  expectOk (decodeOwnedBytea (some (hex "de ad be ef"))) (hex "de ad be ef")
+    "borrowed bytea escape"
 
   -- ── NULL and Option ─────────────────────────────────────────────────────
   expectOk (decodeValue (α := Option Int) 0 0 none) none "null option"
