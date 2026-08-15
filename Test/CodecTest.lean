@@ -37,6 +37,18 @@ def encText (α : Type) [PgEncode α] (x : α) : String :=
   | some bytes => (String.fromUTF8? bytes).getD "<bad utf8>"
   | none => "<null>"
 
+def expectParam (α : Type) [PgEncode α] (x : α) (oid : UInt32)
+    (bytes : ByteArray) (label : String) : IO Unit := do
+  expect (PgEncode.format α == 1) s!"{label}: format code"
+  expect (PgEncode.typeOid α == oid) s!"{label}: type OID"
+  match PgEncode.encode x with
+  | none => throw (IO.userError s!"{label}: unexpectedly encoded NULL")
+  | some got =>
+    expect (got.size == bytes.size)
+      s!"{label}: width {got.size}, want {bytes.size}"
+    expect (got == bytes)
+      s!"{label}: got {hexDump got}, want {hexDump bytes}"
+
 def main : IO Unit := do
   -- ── integers ────────────────────────────────────────────────────────────
   expectOk (dText Int 0 "-42") (-42) "int text"
@@ -49,6 +61,24 @@ def main : IO Unit := do
   expectErr (dText Int16 0 "40000") "int2 range"
   expectErr (dBin Int 0 (hex "01 02 03")) "int bad width"
   expect (encText Int (-7) == "-7") "int encode"
+
+  -- Binary integer parameters are explicit wrappers.  The ordinary
+  -- instances remain text so container/domain renderers do not change.
+  expect (PgEncode.format Int16 == 0) "int2 default remains text"
+  expect (PgEncode.format Int32 == 0) "int4 default remains text"
+  expect (PgEncode.format Int64 == 0) "int8 default remains text"
+  expect (encText Int16 (-2) == "-2") "int2 text preserved"
+  expect (encText Int32 (-2) == "-2") "int4 text preserved"
+  expect (encText Int64 (-2) == "-2") "int8 text preserved"
+  expectParam BinaryInt16 (binaryInt16 (-2)) 21 (hex "ff fe") "binary int2 -2"
+  expectParam BinaryInt32 (binaryInt32 (-2)) 23 (hex "ff ff ff fe") "binary int4 -2"
+  expectParam BinaryInt64 (binaryInt64 (-2)) 20
+    (hex "ff ff ff ff ff ff ff fe") "binary int8 -2"
+  expectParam BinaryInt16 (binaryInt16 Int16.minValue) 21 (hex "80 00") "binary int2 min"
+  expectParam BinaryInt32 (binaryInt32 Int32.minValue) 23
+    (hex "80 00 00 00") "binary int4 min"
+  expectParam BinaryInt64 (binaryInt64 Int64.minValue) 20
+    (hex "80 00 00 00 00 00 00 00") "binary int8 min"
 
   -- ── floats ──────────────────────────────────────────────────────────────
   expectOk (dBin Float 0 (hex "3f f8 00 00 00 00 00 00")) 1.5 "float8 binary"

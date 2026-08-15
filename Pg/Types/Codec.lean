@@ -66,6 +66,39 @@ calls: `param (42 : Int)`. -/
 def param (α : Type) [PgEncode α] (x : α) : UInt16 × Option ByteArray :=
   (PgEncode.format α, PgEncode.encode x)
 
+/-!
+### Opt-in binary integer parameters
+
+The ordinary `PgEncode Int16`/`Int32`/`Int64` instances intentionally remain
+text encoders: generated container and domain codecs use those instances when
+they need PostgreSQL's text representation.  Generated scalar queries can
+wrap only the values sent directly through Bind with `binaryInt16`,
+`binaryInt32`, or `binaryInt64`.  The wrapper instances below then select the
+matching built-in OID and PostgreSQL's fixed-width binary format without
+changing the result type or any nested encoding path.
+-/
+
+/-- An `int2` parameter explicitly encoded in PostgreSQL's binary format. -/
+structure BinaryInt16 where
+  value : Int16
+
+/-- An `int4` parameter explicitly encoded in PostgreSQL's binary format. -/
+structure BinaryInt32 where
+  value : Int32
+
+/-- An `int8` parameter explicitly encoded in PostgreSQL's binary format. -/
+structure BinaryInt64 where
+  value : Int64
+
+/-- Opt an `Int16` scalar parameter into PostgreSQL binary `int2` encoding. -/
+@[inline] def binaryInt16 (value : Int16) : BinaryInt16 := ⟨value⟩
+
+/-- Opt an `Int32` scalar parameter into PostgreSQL binary `int4` encoding. -/
+@[inline] def binaryInt32 (value : Int32) : BinaryInt32 := ⟨value⟩
+
+/-- Opt an `Int64` scalar parameter into PostgreSQL binary `int8` encoding. -/
+@[inline] def binaryInt64 (value : Int64) : BinaryInt64 := ⟨value⟩
+
 instance [PgDecode α] : PgDecode (Option α) where
   decodeText oid s := some <$> PgDecode.decodeText oid s
   decodeBinary oid b := some <$> PgDecode.decodeBinary oid b
@@ -109,6 +142,21 @@ def rdIntAny (b : ByteArray) : Except String Int := do
 def putInt64BE (v : Int64) : ByteArray :=
   Protocol.putUInt32 (Protocol.putUInt32 ByteArray.empty (v.toUInt64 >>> 32).toUInt32)
     v.toUInt64.toUInt32
+
+instance : PgEncode BinaryInt16 where
+  format := 1
+  typeOid := Oid.int2
+  encode value := some (Protocol.putUInt16 ByteArray.empty value.value.toUInt16)
+
+instance : PgEncode BinaryInt32 where
+  format := 1
+  typeOid := Oid.int4
+  encode value := some (Protocol.putInt32 ByteArray.empty value.value)
+
+instance : PgEncode BinaryInt64 where
+  format := 1
+  typeOid := Oid.int8
+  encode value := some (putInt64BE value.value)
 
 -- ── numbers ────────────────────────────────────────────────────────────────
 
@@ -921,6 +969,64 @@ theorem rdIntAny_putInt32 (x : Int32) :
   unfold rdIntAny
   rw [Protocol.size_putInt32, ByteArray.size_empty, Nat.zero_add, rdInt32_putInt32]
   rfl
+
+/-- The opt-in binary `int2` parameter decodes to the scalar it wraps. -/
+theorem decode_encode_binaryInt2 (x : Int16) :
+    decodeValue (α := Int16) (PgEncode.typeOid BinaryInt16)
+      (PgEncode.format BinaryInt16) (PgEncode.encode (binaryInt16 x)) = .ok x := by
+  have h1 := Int16.le_toInt x
+  have h2 := Int16.toInt_le x
+  have h3 : Int16.maxValue.toInt = 32767 := by decide
+  show decodeValue Oid.int2 1
+    (some (Protocol.putUInt16 ByteArray.empty x.toUInt16)) = .ok x
+  rw [decodeValue, if_pos (by decide)]
+  simp only [PgDecode.decodeBinary, rdIntAny_putUInt16]
+  change (do
+    let value ← intInRange x.toInt (-32768) 32767 "int2"
+    pure (Int16.ofInt value)) = .ok x
+  have hrange : intInRange x.toInt (-32768) 32767 "int2" = .ok x.toInt := by
+    unfold intInRange
+    rw [if_pos (by
+      simp only [Bool.and_eq_true, decide_eq_true_eq]
+      exact ⟨by omega, by omega⟩)]
+    rfl
+  rw [hrange]
+  change Except.ok (Int16.ofInt x.toInt) = Except.ok x
+  rw [Int16.ofInt_toInt]
+
+/-- The opt-in binary `int4` parameter decodes to the scalar it wraps. -/
+theorem decode_encode_binaryInt4 (x : Int32) :
+    decodeValue (α := Int32) (PgEncode.typeOid BinaryInt32)
+      (PgEncode.format BinaryInt32) (PgEncode.encode (binaryInt32 x)) = .ok x := by
+  have h1 := Int32.le_toInt x
+  have h2 := Int32.toInt_le x
+  have h3 : Int32.maxValue.toInt = 2147483647 := by decide
+  show decodeValue Oid.int4 1
+    (some (Protocol.putInt32 ByteArray.empty x)) = .ok x
+  rw [decodeValue, if_pos (by decide)]
+  simp only [PgDecode.decodeBinary, rdIntAny_putInt32]
+  change (do
+    let value ← intInRange x.toInt (-2147483648) 2147483647 "int4"
+    pure (Int32.ofInt value)) = .ok x
+  have hrange : intInRange x.toInt (-2147483648) 2147483647 "int4" = .ok x.toInt := by
+    unfold intInRange
+    rw [if_pos (by
+      simp only [Bool.and_eq_true, decide_eq_true_eq]
+      exact ⟨by omega, by omega⟩)]
+    rfl
+  rw [hrange]
+  change Except.ok (Int32.ofInt x.toInt) = Except.ok x
+  rw [Int32.ofInt_toInt]
+
+/-- The opt-in binary `int8` parameter decodes to the scalar it wraps. -/
+theorem decode_encode_binaryInt8 (x : Int64) :
+    decodeValue (α := Int64) (PgEncode.typeOid BinaryInt64)
+      (PgEncode.format BinaryInt64) (PgEncode.encode (binaryInt64 x)) = .ok x := by
+  show decodeValue Oid.int8 1 (some (putInt64BE x)) = .ok x
+  rw [decodeValue, if_pos (by decide)]
+  simp only [PgDecode.decodeBinary, rdIntAny_putInt64BE]
+  change Except.ok (Int64.ofInt x.toInt) = Except.ok x
+  rw [Int64.ofInt_toInt]
 
 /-- Every representable `interval` (fields within int32/int64 wire range)
 roundtrips through its 16-byte binary form. -/

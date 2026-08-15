@@ -48,6 +48,9 @@ lean_assurance_test(
         "Pg.rdIntAny_putUInt16",
         "Pg.rdIntAny_putInt32",
         "Pg.rdIntAny_putInt64BE",
+        "Pg.decode_encode_binaryInt2",
+        "Pg.decode_encode_binaryInt4",
+        "Pg.decode_encode_binaryInt8",
         "Pg.PgInterval.fromBinary_toBinary",
         # numeric: no precision is lost in the base-10000 binary form.
         "Pg.PgNumeric.fromBinary_toBinary",

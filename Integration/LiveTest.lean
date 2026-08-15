@@ -191,8 +191,26 @@ def codecParamRoundtrip (ctx : Ctx) : Async (Option String) := do
           let hy := (PgEncode.encode y).map Crypto.toHexLower
           unless hx == hy do
             record s!"sent {hx.getD "-"} got back {hy.getD "-"}"
+  let roundtripBinary (encoded decoded : Type) [PgEncode encoded] [PgDecode decoded]
+      [BEq decoded] [Repr decoded] (cast : String) (x : encoded) (want : decoded) : Async Unit := do
+    let record (why : String) : IO Unit := bad.modify (·.push s!"binary {cast}: {why}")
+    match ← conn.prepare "" s!"SELECT $1::{cast} AS v"
+        #[PgEncode.typeOid encoded] with
+    | .error e => record (toString e)
+    | .ok _ =>
+      match ← conn.execute "" #[PgEncode.encode x] #[PgEncode.format encoded] #[1] with
+      | .error e => record (toString e)
+      | .ok rows =>
+        match rows.get (α := decoded) 0 0 with
+        | .error e => record s!"decode: {e}"
+        | .ok got =>
+          unless got == want do
+            record s!"got {repr got}, want {repr want}"
   roundtrip Int "int8" 9007199254740993
   roundtrip Int "int4" (-42)
+  roundtripBinary BinaryInt16 Int16 "int2" (binaryInt16 (-2)) (-2)
+  roundtripBinary BinaryInt32 Int32 "int4" (binaryInt32 (-2)) (-2)
+  roundtripBinary BinaryInt64 Int64 "int8" (binaryInt64 (-2)) (-2)
   roundtrip Float "float8" 1.5
   roundtrip Bool "bool" true
   roundtrip String "text" "héllo — 世界"
