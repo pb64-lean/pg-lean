@@ -83,15 +83,22 @@ inductive Life where
 
 structure PendingCall where
   owner : Machine.OwnerId
-  events : Array Machine.Event := #[]
   completion : IO.Promise (Except Error (Array Machine.Event))
   copyStarted : Option (IO.Promise (Except Error Machine.CopyInfo)) := none
   copyData : Option (Std.CloseableChannel ByteArray) := none
 
 structure ConnState where
   machine : Machine.State
-  routing : List Machine.TaggedOp := []
-  pending : Array PendingCall := #[]
+  routing : CursorQueue Machine.TaggedOp := {}
+  pending : CursorQueue PendingCall := {}
+  /-- Unresolved, payload-free replacement for consumed physical queue slots.
+  Clearing a slot before advancing the pending cursor lets completed calls and
+  their resolved result payloads be reclaimed without copying the live suffix. -/
+  clearedCall : PendingCall
+  /-- Events accumulated for the caller at the logical head of `pending`.
+  Queued callers have no events yet, so keeping the accumulator here avoids
+  rewriting the queue's front element for every backend message. -/
+  activeEvents : Array Machine.Event := #[]
   nextOwner : Machine.OwnerId := 0
   life : Life := .open
   /-- COPY reverses or streams the wire direction.  No later batch is admitted
@@ -390,12 +397,54 @@ private def RouteActions.pushCompletion (actions : RouteActions)
   | some _ => { actions with
       moreCompletions := actions.moreCompletions.push completion }
 
-@[inline] private def appendRouting (routing tagged : List Machine.TaggedOp) :
-    List Machine.TaggedOp :=
-  routing ++ tagged
+@[inline] private def appendRouting (routing : CursorQueue Machine.TaggedOp)
+    (tagged : List Machine.TaggedOp) : CursorQueue Machine.TaggedOp :=
+  routing.pushList tagged
 
-private def eventOwner? (routing : List Machine.TaggedOp) : Option Machine.OwnerId :=
-  routing.head?.map (·.owner)
+private def routingStep (routing : CursorQueue Machine.TaggedOp)
+    (ev : Machine.Event) : CursorQueue Machine.TaggedOp :=
+  match routing.front? with
+  | none => routing
+  | some op =>
+    if Machine.isTerminal op.kind ev then
+      routing.popFront
+    else if Machine.isRecoverableError ev &&
+        !(op.kind == Machine.OpKind.sync) &&
+        !(op.kind == Machine.OpKind.simpleQuery) then
+      CursorQueue.ofArray
+        (Machine.taggedDropUntilSync routing.popFront.toList).toArray
+    else
+      routing
+
+/-- The cursor-backed routing transition is exactly the verified logical
+tagged transition. Ordinary terminal replies only advance the cursor; the
+rare error-recovery branch may materialize its retained logical suffix. -/
+private theorem routingStep_toList (routing : CursorQueue Machine.TaggedOp)
+    (ev : Machine.Event) :
+    (routingStep routing ev).toList = Machine.taggedStep routing.toList ev := by
+  unfold routingStep
+  cases hfront : routing.front? with
+  | none =>
+    have hempty : routing = {} := CursorQueue.front?_eq_none_iff.mp hfront
+    subst routing
+    rfl
+  | some op =>
+    obtain ⟨rest, hlist⟩ := CursorQueue.front?_eq_some_iff.mp hfront
+    have hpop : routing.popFront.toList = rest := by
+      have hcons := CursorQueue.cons_toList_popFront hfront
+      rw [hlist] at hcons
+      simpa using hcons
+    rw [hlist]
+    simp only [Machine.taggedStep]
+    split <;> rename_i hterminal
+    · exact hpop
+    · split <;> rename_i hrecovery
+      · simp [hpop]
+      · exact hlist
+
+private def eventOwner? (routing : CursorQueue Machine.TaggedOp) :
+    Option Machine.OwnerId :=
+  routing.front?.map (·.owner)
 
 /-- Route one decoded event batch without effects.  The reader applies the
 returned callbacks/channel operations only after releasing the coordinator. -/
@@ -416,12 +465,10 @@ private def routeEvents (initial : ConnState) (events : Array Machine.Event) :
         actions.notifications.push ⟨pid, channel, payload⟩ }
     | .parameterStatus .. => pure ()
     | _ =>
-      if h : st.pending.size > 0 then
-        let call := st.pending[0]
+      if let some call := st.pending.front? then
         match ev with
         | .copyInStarted info | .copyOutStarted info =>
-          let call := { call with events := call.events.push ev }
-          st := { st with pending := st.pending.set 0 call }
+          st := { st with activeEvents := st.activeEvents.push ev }
           if let some promise := call.copyStarted then
             let copyStartAction : CopyStartAction := { promise, result := .ok info }
             actions := { actions with copyStarts :=
@@ -437,18 +484,15 @@ private def routeEvents (initial : ConnState) (events : Array Machine.Event) :
             actions := { actions with copyData :=
               (actions.copyData.push copyDataAction) }
           | none =>
-            let call := { call with events := call.events.push ev }
-            st := { st with pending := st.pending.set 0 call }
+            st := { st with activeEvents := st.activeEvents.push ev }
         | _ =>
-          let call := { call with events := call.events.push ev }
-          st := { st with pending := st.pending.set 0 call }
-    st := { st with routing := Machine.taggedStep st.routing ev }
+          st := { st with activeEvents := st.activeEvents.push ev }
+    st := { st with routing := routingStep st.routing ev }
     let after := eventOwner? st.routing
     if before != after then
-      if h : st.pending.size > 0 then
-        let call := st.pending[0]
+      if let some call := st.pending.front? then
         let completionAction : CompletionAction := {
-          promise := call.completion, result := .ok call.events }
+          promise := call.completion, result := .ok st.activeEvents }
         actions := actions.pushCompletion completionAction
         if let some promise := call.copyStarted then
           let copyStartAction : CopyStartAction := { promise, result :=
@@ -460,7 +504,8 @@ private def routeEvents (initial : ConnState) (events : Array Machine.Event) :
           actions := { actions with closeCopyData :=
             (actions.closeCopyData.push channel) }
         st := { st with
-          pending := st.pending.extract 1 st.pending.size
+          pending := st.pending.popFrontClearing st.clearedCall
+          activeEvents := #[]
           exclusiveOwner :=
             if st.exclusiveOwner == some call.owner then none else st.exclusiveOwner }
   if st.life == .closing && st.pending.isEmpty then
@@ -488,14 +533,15 @@ structure RouteActionsSummary where
 structure RouteSample where
   elapsedNs : Nat
   next : ConnState
-  /-- The reader's pre-route pending array is returned after the timestamp so
-  its alias remains live across the exact production transition. -/
-  readerPending : Array PendingCall
   actions : RouteActionsSummary
 
 structure AdmissionSample where
   elapsedNs : Nat
   routing : List Machine.TaggedOp
+
+structure FailureSnapshot where
+  calls : Array PendingCall
+  next : ConnState
 
 private def summarizeActions (actions : RouteActions) : RouteActionsSummary := Id.run do
   let mut completions := #[]
@@ -512,18 +558,28 @@ private def summarizeActions (actions : RouteActions) : RouteActionsSummary := I
     notifications := actions.notifications.size
     resolveDrained := actions.resolveDrained }
 
+private def copyArray (xs : Array α) : Array α :=
+  xs.foldl (fun copy x => copy.push x) #[]
+
+/-- Give the benchmark the exclusive queue ownership the library reader obtains
+from `Mutex.modifyGet`; retained external snapshots use copy-on-write. -/
+@[noinline] def ownRouteState (st : ConnState) : ConnState :=
+  { st with
+    routing := CursorQueue.ofArray (copyArray st.routing.toArray)
+    pending := CursorQueue.ofArray (copyArray st.pending.toArray)
+    activeEvents := copyArray st.activeEvents }
+
 /-- Time exactly the private reader transition. Result projection and action
 summarization occur only after the closing timestamp. -/
-@[noinline] def measureRoute (readerState : ConnState) (routedMachine : Machine.State)
+@[noinline] def measureRoute (ownedState : ConnState) (routedMachine : Machine.State)
     (events : Array Machine.Event) : IO RouteSample := do
-  let input := { readerState with machine := routedMachine }
+  let input := { ownedState with machine := routedMachine }
   let started ← IO.monoNanosNow
   let (next, actions) := routeEvents input events
   let elapsedNs := (← IO.monoNanosNow) - started
   pure {
     elapsedNs
     next
-    readerPending := readerState.pending
     actions := summarizeActions actions }
 
 /-- Time exactly the private admission append fold. The resulting logical
@@ -531,9 +587,9 @@ routing list is returned and consumed by the integration harness afterward. -/
 @[noinline] def measureAdmission (batches : Array (List Machine.TaggedOp)) :
     IO AdmissionSample := do
   let started ← IO.monoNanosNow
-  let routing := batches.foldl appendRouting []
+  let routing := batches.foldl appendRouting {}
   let elapsedNs := (← IO.monoNanosNow) - started
-  pure { elapsedNs, routing }
+  pure { elapsedNs, routing := routing.toList }
 
 end ConnectionQueueBenchmark
 
@@ -556,7 +612,29 @@ private def applyRouteActions (conn : Connection) (actions : RouteActions) : IO 
     discard <| conn.drained.resolve ()
 
 private def failedState (st : ConnState) : ConnState :=
-  { st with life := .closed, routing := [], pending := #[], exclusiveOwner := none }
+  { st with
+    life := .closed
+    routing := {}
+    pending := {}
+    activeEvents := #[]
+    exclusiveOwner := none }
+
+/-- Atomically detach only the live caller suffix and restore the canonical
+closed queue state.  Every fatal path uses this transition so consumed cursor
+prefixes can neither be completed twice nor retained after shutdown. -/
+@[inline] private def detachFailure (st : ConnState) :
+    Array PendingCall × ConnState :=
+  (st.pending.toArray, failedState st)
+
+namespace ConnectionQueueBenchmark
+
+/-- Exercise the exact logical detachment used by fatal connection paths.
+Consumed cursor prefixes must not escape into the returned caller array. -/
+def detachPending (st : ConnState) : FailureSnapshot :=
+  let (calls, next) := detachFailure st
+  { calls, next }
+
+end ConnectionQueueBenchmark
 
 /-- Apply failure effects after the coordinator has atomically detached every
 pending caller. -/
@@ -575,12 +653,11 @@ private def finishFailure (conn : Connection) (error : Error)
 
 private def failConnection (conn : Connection) (error : Error) : IO Unit := do
   let calls ← conn.state.atomically do
-    let st ← get
-    if st.life == .closed then
-      pure (#[] : Array PendingCall)
-    else
-      set (failedState st)
-      pure st.pending
+    modifyGet fun st =>
+      if st.life == .closed then
+        (#[], st)
+      else
+        detachFailure st
   finishFailure conn error calls
 
 private partial def writerLoop (conn : Connection) : Async Unit := do
@@ -629,12 +706,12 @@ private partial def readerLoop (conn : Connection)
           match opened with
           | .error error alert =>
             unless alert.isEmpty do discard <| conn.outbound.trySend (.wire alert)
-            set (failedState st)
-            pure (.failed (.transport (toString error)) st.pending)
+            let calls ← modifyGet detachFailure
+            pure (.failed (.transport (toString error)) calls)
           | .ok plaintext tlsReply =>
             if !tlsReply.isEmpty && !(← conn.outbound.trySend (.wire tlsReply)) then
-              set (failedState st)
-              pure (.failed .closed st.pending)
+              let calls ← modifyGet detachFailure
+              pure (.failed .closed calls)
             else
               match plaintext with
               | none =>
@@ -652,24 +729,26 @@ private partial def readerLoop (conn : Connection)
                       pure output.wireBytes
                 unless closeWire.isEmpty do
                   discard <| conn.outbound.trySend (.wire closeWire)
-                set (failedState st)
-                pure (.failed .disconnected st.pending)
+                let calls ← modifyGet detachFailure
+                pure (.failed .disconnected calls)
               | some chunk =>
                 if chunk.isEmpty then
                   pure (.continued none)
                 else
                   match Machine.feed st.machine chunk with
                   | .error e =>
-                    set (failedState st)
-                    pure (.failed (.fatal e) st.pending)
+                    let calls ← modifyGet detachFailure
+                    pure (.failed (.fatal e) calls)
                   | .ok (machine, events, out) =>
-                    let (next, actions) := routeEvents { st with machine } events
                     match ← enqueueApplicationLocked conn out with
                     | .error error =>
-                      set (failedState st)
-                      pure (.failed error st.pending)
+                      let calls ← modifyGet detachFailure
+                      pure (.failed error calls)
                     | .ok () =>
-                      set next
+                      let actions ← modifyGet fun current =>
+                        let (next, actions) :=
+                          routeEvents { current with machine } events
+                        (actions, next)
                       pure (.continued (some actions))
       match outcome with
       | .stop => pure ()
@@ -893,7 +972,10 @@ private def connectAttempt (cfg : ConnectConfig) (onNotice : ErrorFields → IO 
             | .notification pid channel payload =>
               notifications := notifications.push ⟨pid, channel, payload⟩
             | _ => pure ()
-    let state ← Std.Mutex.new { machine := m }
+    let clearedCall : PendingCall := {
+      owner := 0
+      completion := ← IO.Promise.new }
+    let state ← Std.Mutex.new { machine := m, clearedCall }
     let conn : Connection := {
       socket, tls, state, onNotice, host := cfg.host, port := cfg.port
       tlsLock := ← Std.Mutex.new ()
@@ -1091,16 +1173,16 @@ private def submitBatch (conn : Connection) (reqs : Array Machine.Request)
           -- while the coordinator is held.
           match ← enqueueApplicationLocked conn bytes with
           | .error error =>
-            set (failedState st)
-            pure (.failed error st.pending)
+            let calls ← modifyGet detachFailure
+            pure (.failed error calls)
           | .ok () =>
-            set { st with
-              machine
-              routing := appendRouting st.routing tagged
-              pending := st.pending.push call
-              nextOwner := owner + 1
-              exclusiveOwner := if exclusive then some owner else none }
-            pure (.ok call)
+            modifyGet fun current =>
+              (.ok call, { current with
+                machine
+                routing := appendRouting current.routing tagged
+                pending := current.pending.push call
+                nextOwner := owner + 1
+                exclusiveOwner := if exclusive then some owner else none })
   match submitted with
   | .rejected e => pure (.error e)
   | .failed e calls =>
@@ -1122,11 +1204,10 @@ private def submitCopyControl (conn : Connection) (owner : Machine.OwnerId)
       | .ok (machine, bytes) =>
         match ← enqueueApplicationLocked conn bytes with
         | .error error =>
-          set (failedState st)
-          pure (.failed error st.pending)
+          let calls ← modifyGet detachFailure
+          pure (.failed error calls)
         | .ok () =>
-          set { st with machine }
-          pure (.ok ())
+          modifyGet fun current => (.ok (), { current with machine })
   match submitted with
   | .rejected e => pure (.error e)
   | .failed e calls =>
@@ -1398,7 +1479,7 @@ def quiescentTransactionStatus? (conn : Connection) :
   conn.state.atomically do
     let st ← get
     if st.life != .open || !st.pending.isEmpty || !st.routing.isEmpty ||
-        st.exclusiveOwner.isSome then
+        !st.activeEvents.isEmpty || st.exclusiveOwner.isSome then
       pure none
     else
       match st.machine.phase with
@@ -1444,8 +1525,8 @@ def close (conn : Connection) : Async Unit := do
         | .ok result => result
       match ← enqueueApplicationLocked conn terminateBytes with
       | .error error =>
-        set (failedState st)
-        pure (some (error, st.pending))
+        let calls ← modifyGet detachFailure
+        pure (some (error, calls))
       | .ok () =>
         -- Every earlier application item is already sealed and ahead of
         -- Terminate in the writer FIFO.  Advancing TLS to close_notify here
@@ -1458,11 +1539,10 @@ def close (conn : Connection) : Async Unit := do
             | .error _ => pure ByteArray.empty
             | .ok output => ref.set output.state; pure output.wireBytes
         if !closeWire.isEmpty && !(← conn.outbound.trySend (.wire closeWire)) then
-          set (failedState st)
-          pure (some (Error.closed, st.pending))
+          let calls ← modifyGet detachFailure
+          pure (some (Error.closed, calls))
         else
-          set { st with machine }
-          pure none
+          modifyGet fun current => (none, { current with machine })
   if let some (error, calls) := closeFailure? then
     finishFailure conn error calls
   discard <| conn.outbound.close.toBaseIO

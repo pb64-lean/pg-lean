@@ -391,7 +391,108 @@ def errorRecoveryChecks : IO Unit := do
   | .ok () => pure ()
   | .error e => throw e
 
+/-- Exact connection-shell queue regressions: ordered coalesced completion,
+cursor-prefix exclusion on fatal detachment, and the closing final-drain edge. -/
+def connectionQueueChecks : IO Unit := do
+  let depth := 6
+  let machine := (Machine.start { user := "connection-queue-test" }).1
+  let routedMachine := { machine with txStatus := .idle }
+  let clearedCall : PendingCall := {
+    owner := depth
+    completion := ← IO.Promise.new }
+  let ownerTag (owner : Machine.OwnerId) : String := s!"queue-owner-{owner}"
+  let ownerEvents (owner : Machine.OwnerId) : Array Machine.Event :=
+    #[.commandComplete (ownerTag owner), .ready .idle]
+  let mut routing : CursorQueue Machine.TaggedOp := {}
+  let mut pending : CursorQueue PendingCall := {}
+  let mut allEvents : Array Machine.Event := #[]
+  for owner in [0:depth] do
+    routing := routing.push { owner, kind := .simpleQuery }
+    pending := pending.push { owner, completion := ← IO.Promise.new }
+    for event in ownerEvents owner do
+      allEvents := allEvents.push event
+  let state : ConnState := {
+    machine, routing, pending, clearedCall, nextOwner := depth }
+  let coalesced ← ConnectionQueueBenchmark.measureRoute
+    (ConnectionQueueBenchmark.ownRouteState state) routedMachine allEvents
+  expect (coalesced.actions.completions.size == depth)
+    "connection queue coalesced completion count"
+  for owner in [0:depth] do
+    let some completion := coalesced.actions.completions[owner]?
+      | throw (IO.userError s!"connection queue missing owner {owner}")
+    let tag? := completion.toOption.bind fun events =>
+      events.findSome? fun
+        | .commandComplete tag => some tag
+        | _ => none
+    expect (tag? == some (ownerTag owner))
+      s!"connection queue completion order for owner {owner}"
+  expect (coalesced.next.routing.isEmpty && coalesced.next.pending.isEmpty &&
+      coalesced.next.activeEvents.isEmpty && coalesced.next.routing.data.isEmpty &&
+      coalesced.next.routing.head == 0 && coalesced.next.pending.data.isEmpty &&
+      coalesced.next.pending.head == 0)
+    "connection queue coalesced canonical empty"
+
+  -- Keep the original state live deliberately: clearing must remain
+  -- semantically correct even when Array.set has to take its COW path.
+  let sharedFirst ← ConnectionQueueBenchmark.measureRoute state routedMachine
+    (ownerEvents 0)
+  expect (sharedFirst.next.pending.head == 1 &&
+      sharedFirst.next.pending.data[0]?.map (·.owner) == some depth &&
+      state.pending.data[0]?.map (·.owner) == some 0)
+    "connection queue shared-state clearing semantics"
+
+  let splitFirst ← ConnectionQueueBenchmark.measureRoute
+    (ConnectionQueueBenchmark.ownRouteState state) routedMachine
+    #[.commandComplete (ownerTag 0)]
+  expect (splitFirst.actions.completions.isEmpty &&
+      splitFirst.next.activeEvents.size == 1)
+    "connection queue retained events across reader chunks"
+  let splitDone ← ConnectionQueueBenchmark.measureRoute splitFirst.next routedMachine
+    #[.ready .idle]
+  let splitEvents? := splitDone.actions.completions[0]?.bind Except.toOption
+  expect (splitEvents?.map (fun events => events.size) == some 2 &&
+      splitEvents?.bind (fun events => events.findSome? fun
+        | .commandComplete tag => some tag
+        | _ => none) == some (ownerTag 0) &&
+      splitDone.next.activeEvents.isEmpty && splitDone.next.pending.size == depth - 1)
+    "connection queue completed the split reader chunk exactly once"
+
+  let mut partiallyDrained := ConnectionQueueBenchmark.ownRouteState state
+  for owner in [0:2] do
+    let sample ← ConnectionQueueBenchmark.measureRoute partiallyDrained routedMachine
+      (ownerEvents owner)
+    partiallyDrained := sample.next
+  expect (partiallyDrained.pending.head == 2 && partiallyDrained.pending.size == 4)
+    "connection queue established consumed prefix"
+  for index in [0:2] do
+    expect (partiallyDrained.pending.data[index]?.map (·.owner) == some depth)
+      s!"connection queue cleared consumed caller {index}"
+  let active ← ConnectionQueueBenchmark.measureRoute partiallyDrained routedMachine
+    #[.commandComplete (ownerTag 2)]
+  expect (active.actions.completions.isEmpty && active.next.activeEvents.size == 1)
+    "connection queue retained partial active events"
+  let detached := ConnectionQueueBenchmark.detachPending active.next
+  expect (detached.calls.size == 4) "connection queue detached live suffix size"
+  for offset in [0:4] do
+    let some call := detached.calls[offset]?
+      | throw (IO.userError s!"connection queue missing detached caller {offset}")
+    expect (call.owner == offset + 2)
+      s!"connection queue detached live caller {offset}"
+  expect (detached.next.life == .closed && detached.next.routing.isEmpty &&
+      detached.next.pending.isEmpty && detached.next.activeEvents.isEmpty &&
+      detached.next.exclusiveOwner.isNone && detached.next.routing.data.isEmpty &&
+      detached.next.pending.data.isEmpty)
+    "connection queue failure canonical reset"
+
+  let closing := ConnectionQueueBenchmark.ownRouteState
+    { state with life := Life.closing }
+  let drained ← ConnectionQueueBenchmark.measureRoute closing routedMachine allEvents
+  expect (drained.actions.resolveDrained && drained.next.pending.isEmpty &&
+      drained.next.routing.isEmpty && drained.next.activeEvents.isEmpty)
+    "connection queue closing final drain"
+
 def main : IO Unit := do
+  connectionQueueChecks
   -- Stable, actionable TLS identity failures for callers and the live matrix.
   expect ((toString (Pg.Error.tlsChainVerification
     (.unknownIssuer 7))).contains "unknown issuer")

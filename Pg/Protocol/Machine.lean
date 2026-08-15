@@ -2067,7 +2067,7 @@ def taggedDropUntilSync : List TaggedOp → List TaggedOp
 
 /-- One caller-tagged routing transition.  Its guards are deliberately the
 same guards as `shellStep`; only the retained payload is richer. -/
-def taggedStep (fifo : List TaggedOp) (ev : Event) : List TaggedOp :=
+@[expose] def taggedStep (fifo : List TaggedOp) (ev : Event) : List TaggedOp :=
   match fifo with
   | [] => []
   | op :: rest =>

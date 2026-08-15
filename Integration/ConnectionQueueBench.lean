@@ -63,19 +63,22 @@ private def admissionBatches (depth width : Nat) : Array (List Machine.TaggedOp)
 private def makeFixture (depth width : Nat) : IO Fixture := do
   let machine := (Machine.start { user := "connection-queue-benchmark" }).1
   let routedMachine := { machine with txStatus := .idle }
-  let mut routing : List Machine.TaggedOp := []
-  let mut pending : Array PendingCall := #[]
+  let clearedCall : PendingCall := {
+    owner := depth
+    completion := ← IO.Promise.new }
+  let mut routing : CursorQueue Machine.TaggedOp := {}
+  let mut pending : CursorQueue PendingCall := {}
   let mut ownerEvents : Array (Array Machine.Event) := #[]
   let mut coalescedEvents : Array Machine.Event := #[]
   for owner in [0:depth] do
-    routing := routing ++ taggedBatch owner width
+    routing := routing.pushList (taggedBatch owner width)
     pending := pending.push { owner, completion := ← IO.Promise.new }
     let events := eventsForOwner owner width
     ownerEvents := ownerEvents.push events
     for event in events do
       coalescedEvents := coalescedEvents.push event
   pure {
-    state := { machine, routing, pending, nextOwner := depth }
+    state := { machine, routing, pending, clearedCall, nextOwner := depth }
     routedMachine
     ownerEvents
     coalescedEvents }
@@ -96,15 +99,18 @@ private def validateActionCounters
 private def validateAdmission (fixture : Fixture)
     (batches : Array (List Machine.TaggedOp)) : IO Unit := do
   let sample ← ConnectionQueueBenchmark.measureAdmission batches
-  unless sample.routing == fixture.state.routing do
+  unless sample.routing == fixture.state.routing.toList do
     throw (IO.userError "timed admission changed logical routing order")
 
 private def validateCoalesced (fixture : Fixture) (depth : Nat) : IO Unit := do
-  let sample ← ConnectionQueueBenchmark.measureRoute fixture.state
+  let sample ← ConnectionQueueBenchmark.measureRoute
+    (ConnectionQueueBenchmark.ownRouteState fixture.state)
     fixture.routedMachine fixture.coalescedEvents
-  unless sample.readerPending.size == depth && fixture.state.pending.size == depth do
-    throw (IO.userError "coalesced route did not retain the reader pending alias")
-  unless sample.next.routing.isEmpty && sample.next.pending.isEmpty do
+  unless fixture.state.pending.size == depth do
+    throw (IO.userError "coalesced fixture has the wrong pending depth")
+  unless sample.next.routing.isEmpty && sample.next.pending.isEmpty &&
+      sample.next.routing.data.isEmpty && sample.next.routing.head == 0 &&
+      sample.next.pending.data.isEmpty && sample.next.pending.head == 0 do
     throw (IO.userError "coalesced routing did not drain to canonical empty")
   unless sample.actions.completions.size == depth do
     throw (IO.userError "coalesced routing completion count changed")
@@ -116,12 +122,12 @@ private def validateCoalesced (fixture : Fixture) (depth : Nat) : IO Unit := do
       throw (IO.userError s!"completion attribution changed for owner {owner}")
 
 private def validatePerOwner (fixture : Fixture) (depth : Nat) : IO Unit := do
-  let mut state := fixture.state
+  let mut state := ConnectionQueueBenchmark.ownRouteState fixture.state
   for owner in [0:depth] do
+    unless state.pending.size == depth - owner do
+      throw (IO.userError "per-owner route started with the wrong pending depth")
     let sample ← ConnectionQueueBenchmark.measureRoute state
       fixture.routedMachine fixture.ownerEvents[owner]!
-    unless sample.readerPending.size == depth - owner do
-      throw (IO.userError "per-owner route lost the reader pending alias")
     unless sample.actions.completions.size == 1 do
       throw (IO.userError s!"owner {owner} did not complete exactly once")
     validateActionCounters sample.actions
@@ -130,8 +136,54 @@ private def validatePerOwner (fixture : Fixture) (depth : Nat) : IO Unit := do
     unless commandTag? result == some (ownerTag owner) do
       throw (IO.userError s!"per-owner attribution changed for owner {owner}")
     state := sample.next
-  unless state.routing.isEmpty && state.pending.isEmpty do
+  unless state.routing.isEmpty && state.pending.isEmpty &&
+      state.routing.data.isEmpty && state.routing.head == 0 &&
+      state.pending.data.isEmpty && state.pending.head == 0 do
     throw (IO.userError "per-owner routing did not drain to canonical empty")
+
+private def validateFailureSuffix (fixture : Fixture) (depth : Nat) : IO Unit := do
+  let consumed := depth / 2
+  let mut state := ConnectionQueueBenchmark.ownRouteState fixture.state
+  for owner in [0:consumed] do
+    let sample ← ConnectionQueueBenchmark.measureRoute state
+      fixture.routedMachine fixture.ownerEvents[owner]!
+    state := sample.next
+  unless state.pending.head == consumed && state.pending.size == depth - consumed do
+    throw (IO.userError "partial drain did not establish the expected dead prefix")
+  for index in [0:consumed] do
+    unless (state.pending.data[index]?.map (·.owner)) == some state.clearedCall.owner do
+      throw (IO.userError s!"consumed pending slot {index} retained its caller")
+  let partialSample ← ConnectionQueueBenchmark.measureRoute state fixture.routedMachine
+    #[.commandComplete (ownerTag consumed)]
+  unless partialSample.actions.completions.isEmpty &&
+      partialSample.next.activeEvents.size == 1 do
+    throw (IO.userError "partial owner event did not remain active")
+  let snapshot := ConnectionQueueBenchmark.detachPending partialSample.next
+  unless snapshot.calls.size == depth - consumed do
+    throw (IO.userError "failure detachment returned the wrong live suffix size")
+  for offset in [0:snapshot.calls.size] do
+    let some call := snapshot.calls[offset]?
+      | throw (IO.userError s!"failure detachment omitted caller {offset}")
+    unless call.owner == consumed + offset do
+      throw (IO.userError s!"failure detachment included a stale caller at {offset}")
+  unless snapshot.next.life == .closed && snapshot.next.routing.isEmpty &&
+      snapshot.next.pending.isEmpty && snapshot.next.activeEvents.isEmpty &&
+      snapshot.next.routing.data.isEmpty && snapshot.next.routing.head == 0 &&
+      snapshot.next.pending.data.isEmpty && snapshot.next.pending.head == 0 &&
+      snapshot.next.exclusiveOwner.isNone do
+    throw (IO.userError "failure detachment did not restore canonical closed state")
+
+private def validateClosingDrain (fixture : Fixture) (depth : Nat) : IO Unit := do
+  let closing := ConnectionQueueBenchmark.ownRouteState
+    { fixture.state with life := Life.closing }
+  let sample ← ConnectionQueueBenchmark.measureRoute closing fixture.routedMachine
+    fixture.coalescedEvents
+  unless sample.actions.completions.size == depth && sample.actions.resolveDrained &&
+      sample.next.pending.isEmpty && sample.next.routing.isEmpty &&
+      sample.next.activeEvents.isEmpty && sample.next.pending.data.isEmpty &&
+      sample.next.pending.head == 0 && sample.next.routing.data.isEmpty &&
+      sample.next.routing.head == 0 do
+    throw (IO.userError "closing route did not resolve the exact final drain")
 
 /-- Constant-time consumption of a timed route result. Full owner-tag
 attribution is validated separately, outside measured repetitions. -/
@@ -140,10 +192,10 @@ private def routeChecksum (sample : ConnectionQueueBenchmark.RouteSample) : Nat 
     (fun events => events.size) |>.getD 0
   let lastEvents := (sample.actions.completions.back?.bind Except.toOption).map
     (fun events => events.size) |>.getD 0
-  let routingHead := (sample.next.routing.head?.map (·.owner + 1)).getD 0
-  let pendingHead := (sample.next.pending[0]?.map (·.owner + 1)).getD 0
-  sample.readerPending.size * 23 + sample.actions.completions.size * 29 +
-    firstEvents * 31 + lastEvents * 37 + sample.actions.copyStarts * 41 +
+  let routingHead := (sample.next.routing.front?.map (·.owner + 1)).getD 0
+  let pendingHead := (sample.next.pending.front?.map (·.owner + 1)).getD 0
+  sample.actions.completions.size * 29 + firstEvents * 31 +
+    lastEvents * 37 + sample.actions.copyStarts * 41 +
     sample.actions.copyData * 43 + sample.actions.closeCopyData * 47 +
     sample.actions.notices * 53 + sample.actions.notifications * 59 +
     routingHead * 61 + pendingHead * 67 + sample.next.pending.size * 71 +
@@ -168,7 +220,8 @@ private def repeatAdmissions (batches : Array (List Machine.TaggedOp))
 private def repeatCoalesced (fixture : Fixture) (iterations : Nat) : IO Aggregate := do
   let mut result : Aggregate := {}
   for _ in [0:iterations] do
-    let sample ← ConnectionQueueBenchmark.measureRoute fixture.state
+    let sample ← ConnectionQueueBenchmark.measureRoute
+      (ConnectionQueueBenchmark.ownRouteState fixture.state)
       fixture.routedMachine fixture.coalescedEvents
     result := {
       elapsedNs := result.elapsedNs + sample.elapsedNs
@@ -178,7 +231,7 @@ private def repeatCoalesced (fixture : Fixture) (iterations : Nat) : IO Aggregat
 private def repeatPerOwner (fixture : Fixture) (iterations : Nat) : IO Aggregate := do
   let mut result : Aggregate := {}
   for _ in [0:iterations] do
-    let mut state := fixture.state
+    let mut state := ConnectionQueueBenchmark.ownRouteState fixture.state
     for owner in [0:fixture.ownerEvents.size] do
       let sample ← ConnectionQueueBenchmark.measureRoute state
         fixture.routedMachine fixture.ownerEvents[owner]!
@@ -205,9 +258,15 @@ private def runBenchmark (rounds targetOwners : Nat) : IO Unit := do
       validateAdmission fixture batches
       validateCoalesced fixture depth
       validatePerOwner fixture depth
+      validateFailureSuffix fixture depth
+      validateClosingDrain fixture depth
       let iterations := Nat.max 1 ((targetOwners + depth - 1) / depth)
       let owners := iterations * depth
-      let warmupIterations := Nat.min iterations 2
+      -- Warm a comparable number of owners at every depth. Two fixtures barely
+      -- exercise the shallow queues and leaves their allocation-heavy route
+      -- measurements sensitive to CPU frequency and allocator startup.
+      let warmupOwners := Nat.min owners 4096
+      let warmupIterations := Nat.max 1 ((warmupOwners + depth - 1) / depth)
       discard <| repeatAdmissions batches warmupIterations
       discard <| repeatCoalesced fixture warmupIterations
       discard <| repeatPerOwner fixture warmupIterations
@@ -219,7 +278,8 @@ private def runBenchmark (rounds targetOwners : Nat) : IO Unit := do
         printMeasurement "connection_queue_route_per_owner" width depth round owners
           (← repeatPerOwner fixture iterations)
   IO.println ("connection_queue_validation=pass widths=1,4 depths=4,48,192,1024 " ++
-    "attribution=pass canonical_empty=pass reader_alias=pass action_counts=pass")
+    "attribution=pass canonical_empty=pass owned_reader_queue=pass action_counts=pass " ++
+    "failure_suffix=pass closing_drain=pass consumed_slots_cleared=pass")
 
 def main : IO Unit := do
   let rounds ← envNat "PG_CONNECTION_QUEUE_BENCH_ROUNDS" 3

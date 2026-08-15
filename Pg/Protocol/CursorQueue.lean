@@ -78,7 +78,7 @@ def toList (q : CursorQueue α) : List α := q.toArray.toList
   64 ≤ q.head && q.size ≤ q.head
 
 /-- Append at the newest end. Compaction is amortized over prior removals. -/
-def push (q : CursorQueue α) (x : α) : CursorQueue α :=
+@[inline] def push (q : CursorQueue α) (x : α) : CursorQueue α :=
   if q.shouldCompact then
     ofArray (q.toArray.push x)
   else
@@ -90,6 +90,21 @@ def push (q : CursorQueue α) (x : α) : CursorQueue α :=
         simp only [Array.size_push]
         omega }
 
+/-- Append a list in order. `List.foldl` keeps the intermediate backing array
+uniquely owned, so its `Array.push` operations are amortized O(1); the queue's
+usual push-side compaction rule still applies. -/
+def pushList (q : CursorQueue α) (xs : List α) : CursorQueue α :=
+  xs.foldl push q
+
+@[simp] theorem pushList_nil (q : CursorQueue α) : q.pushList [] = q := rfl
+
+@[simp] theorem pushList_cons (q : CursorQueue α) (x : α) (xs : List α) :
+    q.pushList (x :: xs) = (q.push x).pushList xs := rfl
+
+@[simp] theorem pushList_append (q : CursorQueue α) (xs ys : List α) :
+    q.pushList (xs ++ ys) = (q.pushList xs).pushList ys := by
+  simp [pushList, List.foldl_append]
+
 /-- Remove the oldest live element, if any. -/
 def popFront (q : CursorQueue α) : CursorQueue α :=
   if h : q.head + 1 < q.data.size then
@@ -99,6 +114,27 @@ def popFront (q : CursorQueue α) : CursorQueue α :=
       empty_head := by omega }
   else
     empty
+
+/-- Remove the oldest live element while replacing its consumed physical slot.
+This releases references held by the dead prefix without changing the queue's
+logical contents. Empty queues and final removals return canonical `empty`. -/
+def popFrontClearing (q : CursorQueue α) (cleared : α) : CursorQueue α :=
+  if h : q.head + 1 < q.data.size then
+    { data := q.data.set q.head cleared (by omega)
+      head := q.head + 1
+      head_le_size := by simp only [Array.size_set]; omega
+      empty_head := by simp only [Array.size_set]; omega }
+  else
+    empty
+
+/-- On a non-final removal, the consumed backing-array slot is overwritten. -/
+theorem data_getElem?_popFrontClearing (q : CursorQueue α) (cleared : α)
+    (h : q.head + 1 < q.data.size) :
+    (q.popFrontClearing cleared).data[q.head]? = some cleared := by
+  unfold popFrontClearing
+  simp only [h, dite_true]
+  rw [Array.getElem?_set]
+  simp
 
 /-- Remove the first `n` live elements (or all of them when fewer remain). -/
 def drop (q : CursorQueue α) (n : Nat) : CursorQueue α :=
@@ -252,9 +288,28 @@ theorem all_eq_toArray_all (q : CursorQueue α) (p : α → Bool) :
     (q.push x).toList = q.toList ++ [x] := by
   simp [toList]
 
+@[simp] theorem toList_pushList (q : CursorQueue α) (xs : List α) :
+    (q.pushList xs).toList = q.toList ++ xs := by
+  induction xs generalizing q with
+  | nil => simp
+  | cons x xs ih =>
+    rw [pushList_cons, ih, toList_push, List.append_assoc]
+    rfl
+
+@[simp] theorem toArray_pushList (q : CursorQueue α) (xs : List α) :
+    (q.pushList xs).toArray = q.toArray ++ xs.toArray := by
+  apply Array.ext'
+  rw [Array.toList_append]
+  change (q.pushList xs).toList = q.toList ++ xs.toArray.toList
+  rw [toList_pushList, List.toList_toArray]
+
 @[simp] theorem size_push (q : CursorQueue α) (x : α) :
     (q.push x).size = q.size + 1 := by
   rw [← toArray_size, toArray_push, Array.size_push, toArray_size]
+
+@[simp] theorem size_pushList (q : CursorQueue α) (xs : List α) :
+    (q.pushList xs).size = q.size + xs.length := by
+  rw [← toList_length, toList_pushList, List.length_append, toList_length]
 
 @[simp] theorem isEmpty_push (q : CursorQueue α) (x : α) :
     (q.push x).isEmpty = false := by
@@ -280,6 +335,15 @@ theorem all_eq_toArray_all (q : CursorQueue α) (p : α → Bool) :
       omega
     exact toArray_empty.trans hright.symm
 
+@[simp] theorem toArray_popFrontClearing (q : CursorQueue α) (cleared : α) :
+    (q.popFrontClearing cleared).toArray = q.popFront.toArray := by
+  unfold popFrontClearing popFront
+  split <;> rename_i h
+  · simp only [toArray, Array.size_set]
+    rw [Array.extract_set]
+    simp
+  · rfl
+
 private theorem extract_toList_size (xs : Array α) (n : Nat) :
     (xs.extract n xs.size).toList = xs.toList.drop n := by
   rw [Array.toList_extract, List.extract_eq_take_drop, ← Array.length_toList,
@@ -290,7 +354,15 @@ private theorem extract_toList_size (xs : Array α) (n : Nat) :
     q.popFront.toList = q.toList.drop 1 := by
   rw [toList, toArray_popFront, extract_toList_size, toList]
 
+@[simp] theorem toList_popFrontClearing (q : CursorQueue α) (cleared : α) :
+    (q.popFrontClearing cleared).toList = q.popFront.toList := by
+  simp only [toList, toArray_popFrontClearing]
+
 @[simp] theorem popFront_empty : (empty : CursorQueue α).popFront = empty := by
+  rfl
+
+@[simp] theorem popFrontClearing_empty (cleared : α) :
+    (empty : CursorQueue α).popFrontClearing cleared = empty := by
   rfl
 
 /-- A successful front lookup decomposes the FIFO into that front followed by
@@ -304,6 +376,15 @@ theorem cons_toList_popFront {q : CursorQueue α} {x : α}
 @[simp] theorem size_popFront (q : CursorQueue α) :
     q.popFront.size = q.size - 1 := by
   rw [← toList_length, toList_popFront, List.length_drop, toList_length]
+
+@[simp] theorem size_popFrontClearing (q : CursorQueue α) (cleared : α) :
+    (q.popFrontClearing cleared).size = q.popFront.size := by
+  rw [← toArray_size, toArray_popFrontClearing, toArray_size]
+
+@[simp] theorem popFrontClearing_eq_empty_iff (q : CursorQueue α) (cleared : α) :
+    q.popFrontClearing cleared = empty ↔ q.size ≤ 1 := by
+  rw [← size_eq_zero_iff, size_popFrontClearing, size_popFront]
+  omega
 
 @[simp] theorem toArray_drop (q : CursorQueue α) (n : Nat) :
     (q.drop n).toArray = q.toArray.extract n q.toArray.size := by
