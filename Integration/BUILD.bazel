@@ -28,3 +28,10 @@ lean_binary(
         "//Pg/Types:types",
     ],
 )
+
+# Focused, opt-in benchmark for the exact sans-IO pipeline head transition.
+lean_binary(
+    name = "pipeline_queue_bench",
+    srcs = ["PipelineQueueBench.lean"],
+    deps = ["//Pg/Protocol:protocol"],
+)
