@@ -123,6 +123,39 @@ def main : IO Unit := do
   let (rest2, found2) := dropAborted (· == OpKind.sync) #[OpKind.bind, OpKind.execute]
   expect (!found2 && rest2 == #[]) "dropAborted without sync"
 
+  -- Cursor-backed pipeline queues preserve the logical suffix across
+  -- partial consumption, append compaction, and final canonical reset.
+  let original := (Array.range 96).map fun i =>
+    if i % 2 == 0 then OpKind.parse else OpKind.bind
+  let mut queue := CursorQueue.ofArray original
+  for _ in [0:65] do
+    queue := queue.popFront
+  queue := queue.push .sync
+  expect (queue.toArray == (original.extract 65 original.size).push .sync)
+    "cursor queue append after partial drain"
+  expect (queue.head == 0 && queue.data.size == 32)
+    "cursor queue compacts a sufficiently consumed prefix on append"
+  for _ in [0:32] do
+    queue := queue.popFront
+  expect (queue.isEmpty && queue.head == 0 && queue.data.isEmpty)
+    "cursor queue canonical empty reset"
+
+  -- Error recovery scans only the live suffix. The consumed Sync remains in
+  -- physical storage here and must not terminate the recovery search.
+  let recoveryPipe : Pipeline := {
+    current := some { kind := .parse }
+    queued := CursorQueue.ofArray #[.sync, .bind, .execute, .sync, .parse]
+  }
+  let recoveryPipe := advance (advance recoveryPipe)
+  let recoveryPipe := abortToSync recoveryPipe
+  expect (recoveryPipe.pending == [OpKind.sync, OpKind.parse])
+    "error recovery ignored a consumed Sync"
+  expect (!recoveryPipe.aborted) "live Sync recovery unexpectedly set the abort gate"
+
+  let copyGateQueue := (CursorQueue.ofArray #[OpKind.parse, OpKind.sync]).popFront
+  expect (copyGateQueue.all (· == OpKind.sync) && copyGateQueue.size == 1)
+    "COPY gate inspected a consumed queue prefix"
+
   -- fatal taxonomy
   expectStepError s (errorResponse "FATAL" "57P01" "shutting down") .serverFatal
     "unsolicited error while quiescent"

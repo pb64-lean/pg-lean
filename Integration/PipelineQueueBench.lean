@@ -6,9 +6,9 @@ import Pg.Protocol.Machine
 Measures the exact `Machine.advance` transition that promotes the next
 outstanding PostgreSQL operation. The live connection may have many request
 batches in flight, so the benchmark covers one extended batch and queues of
-48, 192, and 1024 operations. A two-list FIFO, a cursor-array state machine,
-and cursor arrays with amortized compaction report the bounded opportunity;
-they are informative rather than production candidates.
+48, 192, and 1024 operations. It measures the production cursor queue beside
+a two-list FIFO, an uncompacted cursor, and alternate compaction thresholds;
+the comparison models are informative rather than production candidates.
 -/
 
 open Pg.Protocol.Machine
@@ -34,7 +34,8 @@ private def pipeline (pendingDepth : Nat) : Pipeline :=
   let depth := Nat.max 1 pendingDepth
   {
     current := some { kind := kindAt 0 }
-    queued := (Array.range (depth - 1)).map fun index => kindAt (index + 1)
+    queued := Pg.Protocol.CursorQueue.ofArray <|
+      (Array.range (depth - 1)).map fun index => kindAt (index + 1)
   }
 
 private def validateDrain (pendingDepth : Nat) : IO Unit := do
@@ -69,7 +70,7 @@ private structure QueuePipeline where
 private def queuePipeline (initial : Pipeline) : QueuePipeline :=
   {
     current := initial.current
-    queued := initial.queued.foldl (fun queue kind => queue.enqueue kind) ∅
+    queued := initial.queued.toArray.foldl (fun queue kind => queue.enqueue kind) ∅
   }
 
 private def advanceQueue (pipe : QueuePipeline) : QueuePipeline :=
@@ -95,7 +96,7 @@ private structure CursorPipeline where
   head : Nat := 0
 
 private def cursorPipeline (initial : Pipeline) : CursorPipeline :=
-  { current := initial.current, queued := initial.queued }
+  { current := initial.current, queued := initial.queued.toArray }
 
 private def advanceCursor (pipe : CursorPipeline) : CursorPipeline :=
   match pipe.queued[pipe.head]? with
@@ -193,6 +194,129 @@ private def validateModels (pendingDepth : Nat) : IO Unit := do
       compact64.head == 0 do
     throw (IO.userError "compact64 queue did not return to its canonical empty state")
 
+private def steadyQueue (depth : Nat) : Pg.Protocol.CursorQueue OpKind :=
+  Pg.Protocol.CursorQueue.ofArray <|
+    (Array.range depth).map fun index => kindAt index
+
+private structure SteadyCursor where
+  data : Array OpKind := #[]
+  head : Nat := 0
+
+private def steadyCursor (depth : Nat) : SteadyCursor :=
+  { data := (Array.range depth).map fun index => kindAt index }
+
+@[inline] private def SteadyCursor.size (q : SteadyCursor) : Nat :=
+  q.data.size - q.head
+
+@[inline] private def SteadyCursor.front? (q : SteadyCursor) : Option OpKind :=
+  q.data[q.head]?
+
+@[inline] private def SteadyCursor.popFront (q : SteadyCursor) : SteadyCursor :=
+  if q.head + 1 < q.data.size then
+    { q with head := q.head + 1 }
+  else
+    {}
+
+@[inline] private def SteadyCursor.push (threshold : Nat) (q : SteadyCursor)
+    (kind : OpKind) : SteadyCursor :=
+  if threshold ≤ q.head && q.size ≤ q.head then
+    { data := (q.data.extract q.head q.data.size).push kind }
+  else
+    { q with data := q.data.push kind }
+
+@[inline] private def SteadyCursor.popPush (threshold : Nat) (q : SteadyCursor)
+    (kind : OpKind) : SteadyCursor :=
+  (q.popFront).push threshold kind
+
+private def runSteadyProduction (initial : Pg.Protocol.CursorQueue OpKind)
+    (depth operations : Nat) : Nat := Id.run do
+  let mut queue := initial
+  let mut checksum := 0
+  for index in [0:operations] do
+    if let some kind := queue.front? then
+      checksum := checksum + kindCode kind
+    queue := queue.popFront.push (kindAt (index + depth))
+  return checksum
+
+private def runSteadyCompact32 (initial : SteadyCursor)
+    (depth operations : Nat) : Nat := Id.run do
+  let mut queue := initial
+  let mut checksum := 0
+  for index in [0:operations] do
+    if let some kind := queue.front? then
+      checksum := checksum + kindCode kind
+    queue := queue.popPush 32 (kindAt (index + depth))
+  return checksum
+
+private def runSteadyCompact64 (initial : SteadyCursor)
+    (depth operations : Nat) : Nat := Id.run do
+  let mut queue := initial
+  let mut checksum := 0
+  for index in [0:operations] do
+    if let some kind := queue.front? then
+      checksum := checksum + kindCode kind
+    queue := queue.popPush 64 (kindAt (index + depth))
+  return checksum
+
+private def steadyChecksum (operations : Nat) : Nat := Id.run do
+  let mut checksum := 0
+  for index in [0:operations] do
+    checksum := checksum + kindCode (kindAt index)
+  return checksum
+
+private def validateSteadyBound (label : String) (threshold depth dataSize head : Nat) :
+    IO Unit := do
+  unless dataSize == head + depth do
+    throw (IO.userError s!"{label} physical size disagrees with logical depth")
+  unless head < Nat.max threshold depth do
+    throw (IO.userError s!"{label} retained an unbounded consumed prefix")
+
+private def validateSteady (depth operations : Nat) : IO Unit := do
+  let mut production := steadyQueue depth
+  let mut compact32 := steadyCursor depth
+  let mut compact64 := steadyCursor depth
+  let mut productionChecksum := 0
+  let mut compact32Checksum := 0
+  let mut compact64Checksum := 0
+  for index in [0:operations] do
+    let expected := kindAt index
+    match production.front?, compact32.front?, compact64.front? with
+    | some productionKind, some compact32Kind, some compact64Kind =>
+        unless productionKind == expected && compact32Kind == expected &&
+            compact64Kind == expected do
+          throw (IO.userError s!"steady queue reordered operation {index}")
+        productionChecksum := productionChecksum + kindCode productionKind
+        compact32Checksum := compact32Checksum + kindCode compact32Kind
+        compact64Checksum := compact64Checksum + kindCode compact64Kind
+    | _, _, _ =>
+        throw (IO.userError s!"steady queue became empty at operation {index}")
+    let appended := kindAt (index + depth)
+    production := production.popFront.push appended
+    compact32 := compact32.popPush 32 appended
+    compact64 := compact64.popPush 64 appended
+    unless production.size == depth && compact32.size == depth &&
+        compact64.size == depth do
+      throw (IO.userError s!"steady queue changed logical depth at operation {index}")
+    validateSteadyBound "production" 64 depth production.data.size production.head
+    validateSteadyBound "compact32" 32 depth compact32.data.size compact32.head
+    validateSteadyBound "compact64" 64 depth compact64.data.size compact64.head
+    unless production.data == compact64.data && production.head == compact64.head do
+      throw (IO.userError s!"compact64 diverged from production at operation {index}")
+  let expectedChecksum := steadyChecksum operations
+  unless productionChecksum == expectedChecksum &&
+      compact32Checksum == expectedChecksum && compact64Checksum == expectedChecksum do
+    throw (IO.userError "steady queue checksum mismatch")
+  for _ in [0:depth] do
+    production := production.popFront
+    compact32 := compact32.popFront
+    compact64 := compact64.popFront
+  unless production.isEmpty && production.data.isEmpty && production.head == 0 do
+    throw (IO.userError "production queue did not drain to canonical empty")
+  unless compact32.size == 0 && compact32.data.isEmpty && compact32.head == 0 do
+    throw (IO.userError "compact32 queue did not drain to canonical empty")
+  unless compact64.size == 0 && compact64.data.isEmpty && compact64.head == 0 do
+    throw (IO.userError "compact64 queue did not drain to canonical empty")
+
 private def repeated {State : Type} (run : State → Nat) (initial : State)
     (iterations : Nat) : Nat := Id.run do
   let mut checksum := 0
@@ -211,6 +335,49 @@ private def measureDrain {State : Type} (sink : IO.Ref Nat) (run : State → Nat
   unless (← sink.get) == expected * iterations do
     throw (IO.userError "pipeline queue checksum mismatch")
   pure elapsed
+
+private def measureSteady {State : Type} (sink : IO.Ref Nat)
+    (run : State → Nat → Nat → Nat) (initial : State) (depth operations : Nat)
+    (expected : Nat) : IO Nat := do
+  let warmupOperations := Nat.min operations 4096
+  unless run initial depth warmupOperations == steadyChecksum warmupOperations do
+    throw (IO.userError "steady queue warmup checksum mismatch")
+  let started ← IO.monoNanosNow
+  sink.set (run initial depth operations)
+  let elapsed := (← IO.monoNanosNow) - started
+  unless (← sink.get) == expected do
+    throw (IO.userError "steady queue timed checksum mismatch")
+  pure elapsed
+
+private def measureSteadyTriplet (sink : IO.Ref Nat) (round depth operations : Nat)
+    (expected : Nat) : IO (Nat × Nat × Nat) := do
+  let production := steadyQueue depth
+  let model := steadyCursor depth
+  match round % 3 with
+  | 0 =>
+      let productionElapsed ← measureSteady sink runSteadyProduction production
+        depth operations expected
+      let compact32Elapsed ← measureSteady sink runSteadyCompact32 model
+        depth operations expected
+      let compact64Elapsed ← measureSteady sink runSteadyCompact64 model
+        depth operations expected
+      pure (productionElapsed, compact32Elapsed, compact64Elapsed)
+  | 1 =>
+      let compact32Elapsed ← measureSteady sink runSteadyCompact32 model
+        depth operations expected
+      let compact64Elapsed ← measureSteady sink runSteadyCompact64 model
+        depth operations expected
+      let productionElapsed ← measureSteady sink runSteadyProduction production
+        depth operations expected
+      pure (productionElapsed, compact32Elapsed, compact64Elapsed)
+  | _ =>
+      let compact64Elapsed ← measureSteady sink runSteadyCompact64 model
+        depth operations expected
+      let productionElapsed ← measureSteady sink runSteadyProduction production
+        depth operations expected
+      let compact32Elapsed ← measureSteady sink runSteadyCompact32 model
+        depth operations expected
+      pure (productionElapsed, compact32Elapsed, compact64Elapsed)
 
 private def insertSorted (value : Nat) : List Nat → List Nat
   | [] => [value]
@@ -237,6 +404,13 @@ private def printSamples (label : String) (samples : Array Nat)
   IO.println s!"{label}_samples_ns={formatSamples samples}"
   IO.println s!"{label}_median_ns_per_pop={formatHundredths perOperation}"
 
+private def printSteadySamples (label : String) (samples : Array Nat)
+    (operations : Nat) : IO Unit := do
+  let elapsed := median samples
+  let perOperation := if operations == 0 then 0 else elapsed * 100 / operations
+  IO.println s!"{label}_samples_ns={formatSamples samples}"
+  IO.println s!"{label}_median_ns_per_pop_push={formatHundredths perOperation}"
+
 private def parseNatArg (args : List String) (index fallback : Nat) : Nat :=
   match args[index]? >>= String.toNat? with
   | some value => Nat.max 1 value
@@ -245,10 +419,13 @@ private def parseNatArg (args : List String) (index fallback : Nat) : Nat :=
 unsafe def main (args : List String) : IO Unit := do
   let targetPops := parseNatArg args 0 1000000
   let rounds := parseNatArg args 1 9
+  let steadyOperations := Nat.max targetPops 4096
+  let depth1 := pipeline 1
   let depth4 := pipeline 4
   let depth48 := pipeline 48
   let depth192 := pipeline 192
   let depth1024 := pipeline 1024
+  validateDrain 1
   validateDrain 4
   validateDrain 48
   validateDrain 192
@@ -257,6 +434,10 @@ unsafe def main (args : List String) : IO Unit := do
   validateModels 48
   validateModels 192
   validateModels 1024
+  validateSteady 4 1024
+  validateSteady 48 1024
+  validateSteady 192 1024
+  let checksum1 := drainProduction depth1
   let checksum4 := drainProduction depth4
   let checksum48 := drainProduction depth48
   let checksum192 := drainProduction depth192
@@ -288,11 +469,13 @@ unsafe def main (args : List String) : IO Unit := do
     throw (IO.userError "candidate model changed pipeline operation order")
   IO.println "pipeline_queue_validation=pass depths=4,48,192,1024 models=production,two_list,cursor,compact32,compact64 canonical_empty=pass"
 
+  let iterations1 := targetPops
   let iterations4 := Nat.max 1 (targetPops / 4)
   let iterations48 := Nat.max 1 (targetPops / 48)
   let iterations192 := Nat.max 1 (targetPops / 192)
   let iterations1024 := Nat.max 1 (targetPops / 1024)
   let sink ← IO.mkRef 0
+  let mut production1 := #[]
   let mut production4 := #[]
   let mut queue4Samples := #[]
   let mut cursor4 := #[]
@@ -314,6 +497,8 @@ unsafe def main (args : List String) : IO Unit := do
   let mut compact321024 := #[]
   let mut compact641024 := #[]
   for _ in [0:rounds] do
+    production1 := production1.push
+      (← measureDrain sink drainProduction depth1 checksum1 iterations1)
     production4 := production4.push
       (← measureDrain sink drainProduction depth4 checksum4 iterations4)
     queue4Samples := queue4Samples.push
@@ -355,6 +540,7 @@ unsafe def main (args : List String) : IO Unit := do
     compact641024 := compact641024.push
       (← measureDrain sink drainCursorCompact64 cursor1024State checksum1024 iterations1024)
   IO.println s!"pipeline queue: {rounds} rounds, target {targetPops} pops per path"
+  printSamples "pipeline_production_depth1" production1 iterations1
   printSamples "pipeline_production_depth4" production4 (iterations4 * 4)
   printSamples "pipeline_two_list_depth4" queue4Samples (iterations4 * 4)
   printSamples "pipeline_cursor_depth4" cursor4 (iterations4 * 4)
@@ -375,4 +561,50 @@ unsafe def main (args : List String) : IO Unit := do
   printSamples "pipeline_cursor_depth1024" cursor1024 (iterations1024 * 1024)
   printSamples "pipeline_compact32_depth1024" compact321024 (iterations1024 * 1024)
   printSamples "pipeline_compact64_depth1024" compact641024 (iterations1024 * 1024)
+  IO.println "pipeline_steady_validation=pass depths=4,48,192 models=production,compact32,compact64 fifo=pass logical_size=pass bounded=pass canonical_empty=pass"
+  let steadyExpected := steadyChecksum steadyOperations
+  let mut steadyProduction4 := #[]
+  let mut steadyCompact324 := #[]
+  let mut steadyCompact644 := #[]
+  let mut steadyProduction48 := #[]
+  let mut steadyCompact3248 := #[]
+  let mut steadyCompact6448 := #[]
+  let mut steadyProduction192 := #[]
+  let mut steadyCompact32192 := #[]
+  let mut steadyCompact64192 := #[]
+  for round in [0:rounds] do
+    let (production4Elapsed, compact324Elapsed, compact644Elapsed) ←
+      measureSteadyTriplet sink round 4 steadyOperations steadyExpected
+    steadyProduction4 := steadyProduction4.push production4Elapsed
+    steadyCompact324 := steadyCompact324.push compact324Elapsed
+    steadyCompact644 := steadyCompact644.push compact644Elapsed
+    let (production48Elapsed, compact3248Elapsed, compact6448Elapsed) ←
+      measureSteadyTriplet sink round 48 steadyOperations steadyExpected
+    steadyProduction48 := steadyProduction48.push production48Elapsed
+    steadyCompact3248 := steadyCompact3248.push compact3248Elapsed
+    steadyCompact6448 := steadyCompact6448.push compact6448Elapsed
+    let (production192Elapsed, compact32192Elapsed, compact64192Elapsed) ←
+      measureSteadyTriplet sink round 192 steadyOperations steadyExpected
+    steadyProduction192 := steadyProduction192.push production192Elapsed
+    steadyCompact32192 := steadyCompact32192.push compact32192Elapsed
+    steadyCompact64192 := steadyCompact64192.push compact64192Elapsed
+  IO.println s!"pipeline steady queue: {rounds} rounds, {steadyOperations} pop+push operations per path"
+  printSteadySamples "pipeline_steady_production_depth4" steadyProduction4
+    steadyOperations
+  printSteadySamples "pipeline_steady_compact32_depth4" steadyCompact324
+    steadyOperations
+  printSteadySamples "pipeline_steady_compact64_depth4" steadyCompact644
+    steadyOperations
+  printSteadySamples "pipeline_steady_production_depth48" steadyProduction48
+    steadyOperations
+  printSteadySamples "pipeline_steady_compact32_depth48" steadyCompact3248
+    steadyOperations
+  printSteadySamples "pipeline_steady_compact64_depth48" steadyCompact6448
+    steadyOperations
+  printSteadySamples "pipeline_steady_production_depth192" steadyProduction192
+    steadyOperations
+  printSteadySamples "pipeline_steady_compact32_depth192" steadyCompact32192
+    steadyOperations
+  printSteadySamples "pipeline_steady_compact64_depth192" steadyCompact64192
+    steadyOperations
   IO.println "pipeline_queue_checks=pass benchmark_kind=informative thresholds=none"

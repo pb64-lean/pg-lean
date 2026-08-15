@@ -3,6 +3,7 @@ module
 public import Pg.Protocol.Message
 public import Pg.Protocol.Backend
 public import Pg.Protocol.Frontend
+public import Pg.Protocol.CursorQueue
 public import Pg.Sasl.Scram
 public import Pg.Crypto.Md5
 public import Pg.ChannelBinding
@@ -125,12 +126,19 @@ structure CurrentOp where
 
 structure Pipeline where
   current : Option CurrentOp := none
-  queued : Array OpKind := #[]
+  queued : CursorQueue OpKind := {}
   /-- Extended-protocol error seen with no Sync in flight (Flush-driven use):
   the backend discards messages until a Sync arrives, so submits are gated
   (`rejectedAborted`) until the user supplies one. -/
   aborted : Bool := false
   deriving Repr, Inhabited
+
+/-- The correlation FIFO as the machine sees it: the ops still awaiting
+replies, in submission order (head first). -/
+def Pipeline.pending (pipe : Pipeline) : List OpKind :=
+  match pipe.current with
+  | some op => op.kind :: pipe.queued.toList
+  | none => pipe.queued.toList
 
 inductive Phase where
   | startup (auth : AuthState)
@@ -424,9 +432,9 @@ private def stepStartup (s : State) (auth : AuthState) (m : BackendMsg) :
 /-- Pop the current op, promoting the next queued kind. Public so the
 recovery/alignment theorems can characterize the post-`ReadyForQuery` state. -/
 def advance (pipe : Pipeline) : Pipeline :=
-  match pipe.queued[0]? with
-  | some kind => { pipe with current := some { kind }, queued := pipe.queued.extract 1 pipe.queued.size }
-  | none => { pipe with current := none }
+  match pipe.queued.front? with
+  | some kind => { pipe with current := some { kind }, queued := pipe.queued.popFront }
+  | none => { pipe with current := none, queued := {} }
 
 private def withPipe (s : State) (pipe : Pipeline) : State :=
   { s with phase := .running pipe }
@@ -446,12 +454,12 @@ If one is queued it becomes the current (draining) op; otherwise the pipeline
 is aborted until the user submits a Sync. Public so the error-recovery
 theorems can characterize the post-error state. -/
 def abortToSync (pipe : Pipeline) : Pipeline :=
-  match dropAborted (· == OpKind.sync) pipe.queued with
+  match dropAborted (· == OpKind.sync) pipe.queued.toArray with
   | (rest, true) =>
     { pipe with
       current := some { kind := .sync, progress := .drainError }
-      queued := rest.extract 1 rest.size }
-  | (_, false) => { pipe with current := none, queued := #[], aborted := true }
+      queued := CursorQueue.ofArray (rest.extract 1 rest.size) }
+  | (_, false) => { pipe with current := none, queued := {}, aborted := true }
 
 /-- Ops answered by the simple-query statement cycle vs the extended protocol
 — determines which error-recovery path an ErrorResponse takes. -/
@@ -684,7 +692,7 @@ def feed (s : State) (chunk : ByteArray) : Except PgError (State × Array Event 
 /-- Queue an op behind the pipeline. -/
 private def enqueue (pipe : Pipeline) (kind : OpKind) : Pipeline :=
   match pipe.current with
-  | none => { pipe with current := some { kind } }
+  | none => { pipe with current := some { kind }, queued := {} }
   | some _ => { pipe with queued := pipe.queued.push kind }
 
 /-- Post-COPY-gate submission: the pipeline is not receiving COPY IN data. -/
@@ -772,11 +780,11 @@ def submitAll (s : State) (reqs : Array Request) : Except PgError (State × Byte
 - **Phase coherence**: during startup the transaction status is still `idle`,
   and once SCRAM has started a negotiated mechanism is recorded.
 - **Pending-queue coherence**: replies are only ever expected for the op at
-  the head of the pipeline (`current = none → queued = #[]`), and the head
+  the head of the pipeline (`current = none → queued = {}`), and the head
   op's reply progress matches its kind (a `descParams` head is a
   describeStatement, a counted `rows` head is a simple query, ...).
 - **Error-drain/Sync-boundary coherence**: an aborted pipeline is fully
-  drained (`aborted → current = none ∧ queued = #[]`), and a `drainError`
+  drained (`aborted → current = none ∧ queued = {}`), and a `drainError`
   head is exactly a Sync (extended protocol) or simple query — the two ops
   whose ReadyForQuery ends recovery.
 - **COPY coherence**: while COPY IN is receiving data (`copyIn _ false`)
@@ -800,8 +808,8 @@ def CurrentOp.Coherent (op : CurrentOp) : Prop :=
   | .drainError => op.kind = .sync ∨ op.kind = .simpleQuery
 
 def Pipeline.WellFormed (pipe : Pipeline) : Prop :=
-  (pipe.aborted = true → pipe.current = none ∧ pipe.queued = #[]) ∧
-  (pipe.current = none → pipe.queued = #[]) ∧
+  (pipe.aborted = true → pipe.current = none ∧ pipe.queued = {}) ∧
+  (pipe.current = none → pipe.queued = {}) ∧
   (match pipe.current with
    | none => True
    | some op =>
@@ -837,13 +845,10 @@ private theorem advance_wf {pipe : Pipeline} (hab : pipe.aborted = false) :
   · unfold Pipeline.WellFormed
     dsimp only
     exact ⟨(fun h => absurd h (by simp [hab])), (fun h => nomatch h), True.intro, True.intro⟩
-  · next hq =>
-    have hqe : pipe.queued = #[] := by
-      have hle := Array.getElem?_eq_none_iff.mp hq
-      exact Array.eq_empty_of_size_eq_zero (by omega)
+  ·
     unfold Pipeline.WellFormed
     dsimp only
-    exact ⟨(fun _ => ⟨rfl, hqe⟩), (fun _ => hqe), True.intro⟩
+    exact ⟨(fun _ => ⟨rfl, rfl⟩), (fun _ => rfl), True.intro⟩
 
 private theorem abortToSync_wf {pipe : Pipeline} (hab : pipe.aborted = false) :
     (abortToSync pipe).WellFormed := by
@@ -1819,20 +1824,23 @@ theorem error_enters_drain_until_sync {s : State} {pipe : Pipeline} {op : Curren
 /-- The post-error pipeline when a Sync was queued at index `i`: everything
 before it is dropped (none of it a Sync), the Sync becomes the draining head,
 and the queue resumes right after it. -/
-theorem abortToSync_found {pipe : Pipeline} {i : Nat} (hi : i < pipe.queued.size)
-    (hsync : pipe.queued[i]'hi = .sync)
-    (hbefore : ∀ j (hj : j < i), pipe.queued[j]'(Nat.lt_trans hj hi) ≠ .sync) :
+theorem abortToSync_found {pipe : Pipeline} {i : Nat}
+    (hi : i < pipe.queued.toArray.size)
+    (hsync : pipe.queued.toArray[i]'hi = .sync)
+    (hbefore : ∀ j (hj : j < i),
+      pipe.queued.toArray[j]'(Nat.lt_trans hj hi) ≠ .sync) :
     abortToSync pipe =
       { pipe with
         current := some { kind := .sync, progress := .drainError }
-        queued := pipe.queued.extract (i + 1) pipe.queued.size } := by
+        queued := CursorQueue.ofArray
+          (pipe.queued.toArray.extract (i + 1) pipe.queued.toArray.size) } := by
   unfold abortToSync
-  cases hd : dropAborted (· == OpKind.sync) pipe.queued with
+  cases hd : dropAborted (· == OpKind.sync) pipe.queued.toArray with
   | mk rest found =>
     cases found with
     | false =>
       obtain ⟨-, hall⟩ := dropAborted_none hd
-      have := hall (pipe.queued[i]'hi) (Array.getElem_mem hi)
+      have := hall (pipe.queued.toArray[i]'hi) (Array.getElem_mem hi)
       rw [hsync] at this
       cases this
     | true =>
@@ -1849,20 +1857,22 @@ theorem abortToSync_found {pipe : Pipeline} {i : Nat} (hi : i < pipe.queued.size
       congr 1
       rw [Array.extract_extract]
       congr 1
-      have hsz : (pipe.queued.extract i' pipe.queued.size).size =
-          pipe.queued.size - i' := by
+      have hsz : (pipe.queued.toArray.extract i' pipe.queued.toArray.size).size =
+          pipe.queued.toArray.size - i' := by
         rw [Array.size_extract, Nat.min_eq_right (Nat.le_refl _)]
       rw [hsz]
-      omega
+      have hsum : i' + (pipe.queued.toArray.size - i') = pipe.queued.toArray.size :=
+        Nat.add_sub_of_le (Nat.le_of_lt hi')
+      rw [hsum, Nat.min_self]
 
 /-- The post-error pipeline when no Sync was queued: every queued expectation
 is dropped and the pipeline is gated (`aborted`) until the user submits a
 Sync. -/
 theorem abortToSync_none {pipe : Pipeline}
-    (hnone : ∀ k, k ∈ pipe.queued → k ≠ OpKind.sync) :
-    abortToSync pipe = { pipe with current := none, queued := #[], aborted := true } := by
+    (hnone : ∀ k, k ∈ pipe.queued.toArray → k ≠ OpKind.sync) :
+    abortToSync pipe = { pipe with current := none, queued := {}, aborted := true } := by
   unfold abortToSync
-  cases hd : dropAborted (· == OpKind.sync) pipe.queued with
+  cases hd : dropAborted (· == OpKind.sync) pipe.queued.toArray with
   | mk rest found =>
     cases found with
     | false => rfl
@@ -1928,24 +1938,17 @@ theorem readyForQuery_restores_pipeline_alignment {s : State} {pipe : Pipeline}
     (h : step s msg = .ok (s', evs, out)) :
     s'.phase = .running (advance pipe) ∧
     (advance pipe).aborted = pipe.aborted ∧
-    ((∃ (h0 : 0 < pipe.queued.size),
-        (advance pipe).current = some { kind := pipe.queued[0]'h0 } ∧
-        (advance pipe).queued = pipe.queued.extract 1 pipe.queued.size) ∨
-      (pipe.queued = #[] ∧ (advance pipe).current = none ∧
-        (advance pipe).queued = #[])) := by
+    (advance pipe).pending = pipe.queued.toList := by
   refine ⟨(readyForQuery_clears_recovery_state hph hcur hkind hdec h).1, ?_, ?_⟩
   · unfold advance
-    cases hq : pipe.queued[0]? <;> rfl
+    cases hq : pipe.queued.front? <;> rfl
   · unfold advance
-    cases hq : pipe.queued[0]? with
+    cases hq : pipe.queued.front? with
     | none =>
-      have hqe : pipe.queued = #[] := by
-        have := Array.getElem?_eq_none_iff.mp hq
-        exact Array.eq_empty_of_size_eq_zero (by omega)
-      exact Or.inr ⟨hqe, rfl, hqe⟩
+      have hqe : pipe.queued = {} := CursorQueue.front?_eq_none_iff.mp hq
+      simp [Pipeline.pending, hqe]
     | some k =>
-      obtain ⟨h0, hk⟩ := Array.getElem?_eq_some_iff.mp hq
-      exact Or.inl ⟨h0, by rw [hk], rfl⟩
+      exact CursorQueue.cons_toList_popFront hq
 
 /-- Submitting Sync on a fully aborted pipeline is accepted: the gate clears,
 exactly that Sync becomes the pending head, and the Sync bytes are written. -/
@@ -1954,7 +1957,7 @@ theorem sync_clears_aborted {s : State} {pipe : Pipeline} {s' : State}
     (hph : s.phase = .running pipe) (hab : pipe.aborted = true) (hwf : s.WellFormed)
     (h : submit s .sync = .ok (s', out)) :
     s'.phase = .running
-      { current := some { kind := .sync }, queued := #[], aborted := false } ∧
+      { current := some { kind := .sync }, queued := {}, aborted := false } ∧
     out = Frontend.sync := by
   obtain ⟨hc, hq⟩ := (pipe_wf_of_running hph hwf).1 hab
   unfold submit submitRunning submitIdle enqueue at h
@@ -1963,7 +1966,6 @@ theorem sync_clears_aborted {s : State} {pipe : Pipeline} {s' : State}
   refine ⟨?_, rfl⟩
   show Phase.running _ = _
   congr 1
-  simp only [hq]
 
 /-!
 ### Trace-level FIFO attribution
@@ -1983,13 +1985,6 @@ pending-op queue, so no reply can be attributed to the wrong request.
 the terminal reply of the op at the FIFO head and pops exactly that one op —
 with `nonterminal_preserves_fifo` and `error_drops_to_sync` its complements.
 -/
-
-/-- The correlation FIFO as the machine sees it: the ops still awaiting
-replies, in submission order (head first). -/
-def Pipeline.pending (pipe : Pipeline) : List OpKind :=
-  match pipe.current with
-  | some op => op.kind :: pipe.queued.toList
-  | none => pipe.queued.toList
 
 /-- The user-visible terminal reply of an op kind: the event on which the
 shell completes that op and pops it from its FIFO. Every other event either
@@ -2279,9 +2274,10 @@ private theorem pending_cons {pipe : Pipeline} {op : CurrentOp}
   rw [hcur]
 
 private theorem pending_nil {pipe : Pipeline} (hcur : pipe.current = none)
-    (hq : pipe.queued = #[]) : pipe.pending = [] := by
+    (hq : pipe.queued = {}) : pipe.pending = [] := by
   unfold Pipeline.pending
   rw [hcur, hq]
+  exact CursorQueue.toList_empty
 
 private theorem progressTo_pending {pipe : Pipeline} {op : CurrentOp} {p : Progress} :
     ({ pipe with current := some { op with progress := p } } : Pipeline).pending
@@ -2294,16 +2290,10 @@ theorem advance_pending (pipe : Pipeline) :
   unfold advance
   split
   · next k hq =>
-    show k :: (pipe.queued.extract 1 pipe.queued.size).toList = pipe.queued.toList
-    rw [toList_extract_size]
-    exact cons_drop_one (by rw [Array.getElem?_toList]; exact hq)
+    exact CursorQueue.cons_toList_popFront hq
   · next hq =>
-    have hqe : pipe.queued = #[] :=
-      Array.eq_empty_of_size_eq_zero (by
-        have := Array.getElem?_eq_none_iff.mp hq
-        omega)
-    show (pipe.queued.toList : List OpKind) = pipe.queued.toList
-    rfl
+    have hqe : pipe.queued = {} := CursorQueue.front?_eq_none_iff.mp hq
+    simp [Pipeline.pending, hqe]
 
 private theorem dropUntilSync_none {l : List OpKind} (h : ∀ k ∈ l, k ≠ OpKind.sync) :
     dropUntilSync l = [] := by
@@ -2348,7 +2338,7 @@ the queue: everything up to the next pipelined Sync is cancelled. -/
 theorem abortToSync_pending (pipe : Pipeline) :
     (abortToSync pipe).pending = dropUntilSync pipe.queued.toList := by
   unfold abortToSync
-  cases hd : dropAborted (· == OpKind.sync) pipe.queued with
+  cases hd : dropAborted (· == OpKind.sync) pipe.queued.toArray with
   | mk rest found =>
     cases found with
     | false =>
@@ -2357,27 +2347,35 @@ theorem abortToSync_pending (pipe : Pipeline) :
       refine (dropUntilSync_none ?_).symm
       intro k hk
       intro hks
-      have := hall k (Array.mem_def.mpr hk)
+      have := hall k (Array.mem_def.mpr (by
+        simpa [CursorQueue.toList] using hk))
       rw [hks] at this
       cases this
     | true =>
       obtain ⟨i, hi, hp, hmin, hrest, -⟩ := dropAborted_found hd
-      have hli : pipe.queued.toList[i]'(by simpa using hi) = OpKind.sync := by
+      have hliArray : pipe.queued.toArray.toList[i]'(by simpa using hi) =
+          OpKind.sync := by
         rw [Array.getElem_toList]
         exact opKind_eq_of_beq hp
+      have hli : pipe.queued.toList[i]'(by simpa using hi) = OpKind.sync := by
+        change pipe.queued.toArray.toList[i]'_ = OpKind.sync
+        exact hliArray
       have hlmin : ∀ j (hj : j < i),
           pipe.queued.toList[j]'(Nat.lt_trans hj (by simpa using hi)) ≠ OpKind.sync := by
         intro j hj hks
+        change pipe.queued.toArray.toList[j]'_ = OpKind.sync at hks
         rw [Array.getElem_toList] at hks
         have := hmin j hj
-        rw [hks] at this
+        have hks' : pipe.queued.toArray[j]'(Nat.lt_trans hj hi) = OpKind.sync := hks
+        rw [hks'] at this
         cases this
       rw [dropUntilSync_index (by simpa using hi) hli hlmin]
+      simp only [Pipeline.pending, CursorQueue.toList_ofArray]
       show OpKind.sync :: (rest.extract 1 rest.size).toList = _
       rw [toList_extract_size, hrest, toList_extract_size]
       refine cons_drop_one ?_
       rw [List.getElem?_drop, Nat.add_zero,
-        List.getElem?_eq_getElem (by simpa using hi), hli]
+        List.getElem?_eq_getElem (by simpa using hi), hliArray]
 
 private theorem stepRunning_fifo {s : State} {pipe : Pipeline} {m : BackendMsg}
     (hph : s.phase = .running pipe) (hwf : pipe.WellFormed) :
@@ -2723,13 +2721,13 @@ private theorem enqueue_pending {pipe : Pipeline} (hwf : pipe.WellFormed)
   unfold enqueue
   split
   · next hc =>
-    have hq : pipe.queued = #[] := hwf.2.1 hc
-    show kind :: pipe.queued.toList = pipe.pending ++ [kind]
-    rw [pending_nil hc hq, hq]
-    rfl
+    have hq : pipe.queued = {} := hwf.2.1 hc
+    rw [pending_nil hc hq]
+    change kind :: CursorQueue.toList (CursorQueue.empty (α := OpKind)) = [] ++ [kind]
+    simp only [CursorQueue.toList_empty, List.nil_append]
   · next op hc =>
     rw [pending_cons (pipe := { pipe with queued := pipe.queued.push kind }) hc,
-      pending_cons hc, Array.toList_push]
+      pending_cons hc, CursorQueue.toList_push]
     rfl
 
 private theorem submitIdle_fifo {s : State} {pipe : Pipeline} {req : Request}
