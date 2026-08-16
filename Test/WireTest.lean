@@ -284,6 +284,8 @@ def main : IO Unit := do
     "dataRow second length short"
   expectDataRowError (hex "01 00 ff ff ff ff") "truncated column length"
     "dataRow big-endian count"
+  expectDataRowError (hex "00 00 aa") "Pg.Protocol.BackendTag.dataRow: 1 trailing bytes"
+    "dataRow trailing byte"
   expectDecodeError 75 (hex "00 00 00 01") "key empty secret"
   expectDecodeError 75 (hex "00 00 00 01" ++ ByteArray.mk (Array.replicate 300 0)) "key oversized"
   expectDecodeError 69 (hex "53" ++ ascii "ERROR") "error fields unterminated"

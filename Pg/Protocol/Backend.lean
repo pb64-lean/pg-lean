@@ -337,40 +337,49 @@ private def column : DecodeM ColumnDesc := do
     (bytes[off + 2]'(by omega)).toUInt32 <<< 8 |||
     (bytes[off + 3]'(by omega)).toUInt32
 
-/-- Parse DataRow's counted cells with one cursor.  The generic Reader
-combinators remain useful for heterogeneous messages, but constructing an
-`Option (value × Reader)` twice per DataRow cell would replace much of the
-allocation removed by retaining spans. -/
-private def dataRowSpans : DecodeM DataRowSpans := do
-  let reader ← get
-  unless reader.bytes.size + lengthFieldSize ≤ maxMessageLength do
+/-- Parse one complete DataRow payload without the generic Reader/StateT
+scaffolding used by heterogeneous backend messages. -/
+private def parseDataRowSpans (payload : ByteArray) : Except String DataRowSpans := do
+  unless payload.size + lengthFieldSize ≤ maxMessageLength do
     throw s!"DataRow payload exceeds {maxMessageLength - lengthFieldSize} bytes"
-  let count ← if h : reader.off + 2 ≤ reader.bytes.size then
-      pure (readDataRowUInt16 reader.bytes reader.off h)
+  let count ← if h : 2 ≤ payload.size then
+      pure (readDataRowUInt16 payload 0 (by omega))
     else
       throw "truncated column count"
-  let mut offset := reader.off + 2
-  let capacity := min count.toNat (min (reader.bytes.size - offset) 4096)
-  let mut spans := Array.emptyWithCapacity capacity
-  for _ in [0:count.toNat] do
-    let rawLength ← if h : offset + 4 ≤ reader.bytes.size then
-        pure (readDataRowUInt32 reader.bytes offset h)
+  let capacity := min count.toNat (min (payload.size - 2) 4096)
+  let rec loop (remaining offset : Nat) (spans : Array Nat) : Except String DataRowSpans := do
+    match remaining with
+    | 0 =>
+      unless offset ≥ payload.size do
+        throw s!"{repr BackendTag.dataRow}: {payload.size - offset} trailing bytes"
+      pure (.mk payload spans)
+    | remaining + 1 =>
+      let rawLength ← if h : offset + 4 ≤ payload.size then
+          pure (readDataRowUInt32 payload offset h)
+        else
+          throw "truncated column length"
+      let offset := offset + 4
+      let length := rawLength.toInt32
+      if length == -1 then
+        loop remaining offset (spans.push DataRowSpans.nullSpan)
+      else if length < 0 then
+        throw s!"negative column length {length}"
       else
-        throw "truncated column length"
-    offset := offset + 4
-    let length := rawLength.toInt32
-    if length == -1 then
-      spans := spans.push DataRowSpans.nullSpan
-    else if length < 0 then
-      throw s!"negative column length {length}"
-    else
-      let length := length.toInt.toNat
-      unless offset + length ≤ reader.bytes.size do
-        throw "truncated column value"
-      spans := spans.push (DataRowSpans.packSpan offset length)
-      offset := offset + length
-  set { reader with off := offset }
-  pure (.mk reader.bytes spans)
+        let length := length.toInt.toNat
+        unless offset + length ≤ payload.size do
+          throw "truncated column value"
+        loop remaining (offset + length) (spans.push (DataRowSpans.packSpan offset length))
+  loop count.toNat 2 (Array.emptyWithCapacity capacity)
+
+/-- Adapt the direct complete-payload parser to the legacy heterogeneous
+backend decoder.  `body` always enters a DataRow at payload offset zero. -/
+private def dataRowSpans : DecodeM DataRowSpans := do
+  let reader ← get
+  match parseDataRowSpans reader.bytes with
+  | .error error => throw error
+  | .ok row =>
+    set { reader with off := reader.bytes.size }
+    pure row
 
 private def body (tag : BackendTag) : DecodeM BackendMsg := do
   match tag with
@@ -453,10 +462,7 @@ def decodeDataRowSpans (msg : RawMessage) : Except String DataRowSpans := do
   let tag := BackendTag.ofUInt8 msg.tag
   unless tag = .dataRow do
     throw s!"expected DataRow, got {repr tag}"
-  let (row, r) ← dataRowSpans.run (Reader.ofPayload msg.payload)
-  unless r.atEnd do
-    throw s!"{repr tag}: {r.remaining} trailing bytes"
-  pure row
+  parseDataRowSpans msg.payload
 
 end Backend
 
