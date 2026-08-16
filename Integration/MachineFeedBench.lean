@@ -276,25 +276,38 @@ private def parsePositive (name value : String) : IO Nat := do
   unless parsed > 0 do throw (IO.userError s!"{name} must be positive")
   pure parsed
 
-private def parseArgs (args : List String) : IO (Nat × Nat) := do
-  let result ← match args with
-    | [] => pure (2000, 7)
-    | [iterations] => pure (← parsePositive "iterations" iterations, 7)
+private def parseArgs (args : List String) : IO (Nat × Nat × Option String) := do
+  let (iterations, rounds, selection?) ← match args with
+    | [] => pure (2000, 7, none)
+    | [iterations] => pure (← parsePositive "iterations" iterations, 7, none)
     | [iterations, rounds] =>
-      pure (← parsePositive "iterations" iterations, ← parsePositive "rounds" rounds)
-    | _ => throw (IO.userError "usage: machine_feed_bench [iterations] [rounds]")
-  unless result.2 >= 3 && result.2 % 2 == 1 do
+      pure (← parsePositive "iterations" iterations, ← parsePositive "rounds" rounds, none)
+    | [iterations, rounds, selection] =>
+      pure (← parsePositive "iterations" iterations,
+        ← parsePositive "rounds" rounds, some selection)
+    | _ => throw (IO.userError
+      "usage: machine_feed_bench [iterations] [rounds] [span_55|ordinary_55|span_1|ordinary_1]")
+  unless rounds >= 3 && rounds % 2 == 1 do
     throw (IO.userError "rounds must be an odd integer of at least 3")
-  pure result
+  if let some selection := selection? then
+    unless #["span_55", "ordinary_55", "span_1", "ordinary_1"].contains selection do
+      throw (IO.userError s!"unknown benchmark selection: {selection}")
+  pure (iterations, rounds, selection?)
 
 def main (args : List String) : IO Unit := do
-  let (iterations, rounds) ← parseArgs args
+  let (iterations, rounds, selection?) ← parseArgs args
   let state ← submittedState
   let page55 ← makeFixture state "55" 55
   let page1 ← makeFixture state "1" 1
-  IO.println "benchmark=postgres_machine_feed_v1 input=complete_framed_response"
-  measureCase page55 "span" runSpanIterations page55.spanDigest iterations rounds
-  measureCase page55 "ordinary" runOrdinaryIterations page55.ordinaryDigest iterations rounds
-  measureCase page1 "span" runSpanIterations page1.spanDigest iterations rounds
-  measureCase page1 "ordinary" runOrdinaryIterations page1.ordinaryDigest iterations rounds
+  let selection := selection?.getD "all"
+  IO.println <| "benchmark=postgres_machine_feed_v1 input=complete_framed_response " ++
+    s!"selection={selection}"
+  if selection == "all" || selection == "span_55" then
+    measureCase page55 "span" runSpanIterations page55.spanDigest iterations rounds
+  if selection == "all" || selection == "ordinary_55" then
+    measureCase page55 "ordinary" runOrdinaryIterations page55.ordinaryDigest iterations rounds
+  if selection == "all" || selection == "span_1" then
+    measureCase page1 "span" runSpanIterations page1.spanDigest iterations rounds
+  if selection == "all" || selection == "ordinary_1" then
+    measureCase page1 "ordinary" runOrdinaryIterations page1.ordinaryDigest iterations rounds
   IO.println "postgres machine feed benchmark completed"
