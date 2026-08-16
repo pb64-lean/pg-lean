@@ -743,6 +743,34 @@ def runSpanSteps (s : State) (msgs : List RawMessage) (events : Array SpanEvent)
         else out ++ bytes
       runSpanSteps s' rest (events ++ evs) out
 
+/-!
+`DecodeState.take` already returns its completed frames in an `Array`.  The
+public list runners above remain available, while ordinary `runSteps` stays the
+proof-facing API.  Converting the array with `toList` on every socket read
+allocates one list node per backend frame before immediately consuming the
+list.  The production retained-span feed used by `Connection` uses the
+equivalent index runner below, so framing a page of DataRows does not create a
+second temporary container.  Ordinary `feed` deliberately stays on
+`runSteps`: its exact factoring is the statement of the framing,
+well-formedness, FIFO, and startup-order assurance theorems.
+-/
+private def runArraySpanSteps (s : State) (msgs : @& Array RawMessage) (index : Nat)
+    (events : Array SpanEvent) (out : ByteArray) :
+    Except PgError (State × Array SpanEvent × ByteArray) :=
+  if h : index < msgs.size then
+    match stepSpans s msgs[index] with
+    | .error e => .error e
+    | .ok (s', evs, bytes) =>
+      let out :=
+        if bytes.isEmpty then out
+        else if out.isEmpty then bytes
+        else out ++ bytes
+      runArraySpanSteps s' msgs (index + 1) (events ++ evs) out
+  else
+    pure (s, events, out)
+termination_by msgs.size - index
+decreasing_by omega
+
 /-- Shell entry point: buffer a TCP chunk, then `step` each completed frame.
 Feeding byte-at-a-time is semantically identical to feeding whole — the
 fragmentation-torture hook. -/
@@ -760,7 +788,7 @@ def feedSpans (s : State) (chunk : ByteArray) :
   | .error e => throw (.decode e)
   | .ok fed =>
     let (msgs, decode) := fed.take
-    runSpanSteps { s with decode } msgs.toList #[] ByteArray.empty
+    runArraySpanSteps { s with decode } msgs 0 #[] ByteArray.empty
 
 /-- Queue an op behind the pipeline. -/
 private def enqueue (pipe : Pipeline) (kind : OpKind) : Pipeline :=
