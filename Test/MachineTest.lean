@@ -153,6 +153,51 @@ def main : IO Unit := do
     throw (IO.userError s!"whole ordinary span-equivalence feed: {repr error}")
   | _, .error error =>
     throw (IO.userError s!"whole retained span-equivalence feed: {repr error}")
+
+  -- Execute receives DataRows without an in-band RowDescription.  A two-row
+  -- whole response exercises both the `.start` first-row transition and the
+  -- steady `.rows none` transition in the production array runner.  Keep it
+  -- equivalent to the public `runSpanSteps`/`stepSpans` path as well as to the
+  -- ordinary materializing feed.
+  let executeState ← okSubmit s (.execute "" 2) "submit span Execute parity query"
+  let executeResponse :=
+    dataRow #[some (ascii "first"), some (ascii "row")] ++
+    dataRow #[none, some ByteArray.empty] ++
+    commandComplete "SELECT 2"
+  let framedExecute ← match executeState.decode.feed executeResponse with
+    | .ok framed => pure framed
+    | .error error => throw (IO.userError s!"frame span Execute parity response: {error}")
+  let (executeMessages, executeDecode) := framedExecute.take
+  expect (executeMessages.size == 3 && executeDecode.buffered.isEmpty)
+    "span Execute parity response framing shape"
+  match Machine.feed executeState executeResponse,
+      Machine.feedSpans executeState executeResponse,
+      Machine.runSpanSteps { executeState with decode := executeDecode }
+        executeMessages.toList #[] ByteArray.empty with
+  | .ok (ordinaryExecute, ordinaryExecuteEvents, ordinaryExecuteOut),
+      .ok (spanExecute, spanExecuteEvents, spanExecuteOut),
+      .ok (publicSpanExecute, publicSpanExecuteEvents, publicSpanExecuteOut) =>
+    let expected : Array Event := #[
+      .dataRow #[some (ascii "first"), some (ascii "row")],
+      .dataRow #[none, some ByteArray.empty],
+      .commandComplete "SELECT 2"]
+    expect (ordinaryExecuteEvents == expected)
+      "ordinary Execute parity event order"
+    expect (spanExecuteEvents.map SpanEvent.materialize == expected)
+      "array span Execute parity event order"
+    expect (publicSpanExecuteEvents.map SpanEvent.materialize == expected)
+      "public span Execute parity event order"
+    expect (ordinaryExecuteOut.isEmpty && spanExecuteOut.isEmpty &&
+      publicSpanExecuteOut.isEmpty) "span Execute parity emitted bytes"
+    expect (ordinaryExecute.isQuiescent && spanExecute.isQuiescent &&
+      publicSpanExecute.isQuiescent) "span Execute parity did not finish the operation"
+  | .error error, _, _ =>
+    throw (IO.userError s!"ordinary Execute parity feed: {repr error}")
+  | _, .error error, _ =>
+    throw (IO.userError s!"array span Execute parity feed: {repr error}")
+  | _, _, .error error =>
+    throw (IO.userError s!"public span Execute parity runner: {repr error}")
+
   let arityMismatch := rowDescription #[col "only" 25] ++
     dataRow #[some (ascii "one"), some (ascii "extra")]
   match Machine.feed queryState arityMismatch,
