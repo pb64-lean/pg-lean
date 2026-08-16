@@ -33,6 +33,26 @@ def expectStepError (s : State) (bytes : ByteArray) (want : ErrorMatch) (label :
     unless want.accepts e do
       throw (IO.userError s!"{label}: expected {repr want}, got {repr e}")
 
+/-- Reference the public list runner, including the same framing state update
+as `feedSpans`, when checking private array-runner errors. -/
+def referenceSpanFeed (s : State) (bytes : ByteArray) :
+    Except PgError (State × Array SpanEvent × ByteArray) :=
+  match s.decode.feed bytes with
+  | .error error => throw (.decode error)
+  | .ok fed =>
+    let (msgs, decode) := fed.take
+    Machine.runSpanSteps { s with decode } msgs.toList #[] ByteArray.empty
+
+def expectSpanRunnerErrorParity (s : State) (bytes : ByteArray) (want : PgError)
+    (label : String) : IO Unit := do
+  match referenceSpanFeed s bytes, Machine.feedSpans s bytes with
+  | .error reference, .error actual =>
+    expect (reference == want) s!"{label}: public runner got {repr reference}"
+    expect (actual == reference)
+      s!"{label}: array runner got {repr actual}, public runner got {repr reference}"
+  | .ok _, _ => throw (IO.userError s!"{label}: public runner unexpectedly succeeded")
+  | _, .ok _ => throw (IO.userError s!"{label}: array runner unexpectedly succeeded")
+
 def okFeed (s : State) (bytes : ByteArray) (label : String) : IO State := do
   match Machine.feed s bytes with
   | .ok (s', _, _) => pure s'
@@ -197,6 +217,18 @@ def main : IO Unit := do
     throw (IO.userError s!"array span Execute parity feed: {repr error}")
   | _, _, .error error =>
     throw (IO.userError s!"public span Execute parity runner: {repr error}")
+
+  -- The private DataRow fast path must preserve the public wrapper's exact
+  -- decode/context errors, not merely reject the same inputs.
+  expectSpanRunnerErrorParity s (dataRow #[some (ascii "unsolicited")])
+    (.protocol "unsolicited DataRow") "span runner unsolicited DataRow parity"
+  let parseState ← okSubmit s (.parse "span_context" "SELECT 1")
+    "submit span wrong-context Parse"
+  expectSpanRunnerErrorParity parseState (dataRow #[some (ascii "wrong context")])
+    (.protocol "DataRow without a RowDescription/Execute context")
+    "span runner wrong-context DataRow parity"
+  expectSpanRunnerErrorParity queryState (msg 68 (hex "00"))
+    (.decode "truncated column count") "span runner DataRow decode-error parity"
 
   let arityMismatch := rowDescription #[col "only" 25] ++
     dataRow #[some (ascii "one"), some (ascii "extra")]

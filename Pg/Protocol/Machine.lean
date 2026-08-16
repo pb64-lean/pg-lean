@@ -679,6 +679,33 @@ def step (s : State) (msg : RawMessage) : Except PgError (State × Array Event �
         | .running pipe => stepRunning s pipe m
         | .closed => throw (.protocol "unreachable")
 
+/-- Decode and advance the running pipeline for one retained DataRow in the
+private array runner.  This mirrors the public `stepSpans` DataRow arm, whose
+result shape remains unchanged for API and proof-facing callers. -/
+@[inline] private def stepDataRowSpans (s : State) (pipe : Pipeline) (msg : RawMessage) :
+    Except PgError (State × DataRowSpans) := do
+  let row ← match Backend.decodeDataRowSpans msg with
+    | .ok row => pure row
+    | .error error => throw (.decode error)
+  match pipe.current with
+  | none => throw (.protocol "unsolicited DataRow")
+  | some op =>
+    match op.kind, op.progress with
+    | .execute, .start =>
+      let next := withPipe s {
+        pipe with current := some { op with progress := .rows none } }
+      pure (next, row)
+    | .execute, .rows _ => pure (withPipe s pipe, row)
+    | .simpleQuery, .rows cols =>
+      match cols with
+      | some n =>
+        if row.size == n then
+          pure (withPipe s pipe, row)
+        else
+          throw (.protocol s!"DataRow arity {row.size}, RowDescription said {n}")
+      | none => pure (withPipe s pipe, row)
+    | _, _ => throw (.protocol "DataRow without a RowDescription/Execute context")
+
 /-- Advance one framed message while retaining DataRow payload spans.  Only
 DataRow takes a separate decode path; every other message delegates to `step`.
 This avoids a second copy of the state machine. -/
@@ -758,18 +785,26 @@ private def runArraySpanSteps (s : State) (msgs : @& Array RawMessage) (index : 
     (events : Array SpanEvent) (out : ByteArray) :
     Except PgError (State × Array SpanEvent × ByteArray) :=
   if h : index < msgs.size then
-    match stepSpans s msgs[index] with
-    | .error e => .error e
-    | .ok (s', evs, bytes) =>
-      let out :=
-        if bytes.isEmpty then out
-        else if out.isEmpty then bytes
-        else out ++ bytes
-      runArraySpanSteps s' msgs (index + 1) (events ++ evs) out
+    let msg := msgs[index]
+    match s.phase, BackendTag.ofUInt8 msg.tag with
+    | .running pipe, .dataRow =>
+      match stepDataRowSpans s pipe msg with
+      | .error e => .error e
+      | .ok (s', row) =>
+        runArraySpanSteps s' msgs (index + 1) (events.push (.dataRow row)) out
+    | _, _ =>
+      match stepSpans s msg with
+      | .error e => .error e
+      | .ok (s', evs, bytes) =>
+        let out :=
+          if bytes.isEmpty then out
+          else if out.isEmpty then bytes
+          else out ++ bytes
+        runArraySpanSteps s' msgs (index + 1) (events ++ evs) out
   else
     pure (s, events, out)
 termination_by msgs.size - index
-decreasing_by omega
+decreasing_by all_goals omega
 
 /-- Shell entry point: buffer a TCP chunk, then `step` each completed frame.
 Feeding byte-at-a-time is semantically identical to feeding whole — the
