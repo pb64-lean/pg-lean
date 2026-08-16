@@ -48,6 +48,14 @@ def expectDecodeError (payloadTag : UInt8) (payload : ByteArray) (label : String
   | .error _ => pure ()
   | .ok m => throw (IO.userError s!"{label}: expected decode error, got {repr m}")
 
+def expectDataRowError (payload : ByteArray) (want label : String) : IO Unit := do
+  match Backend.decode { tag := 68, payload } with
+  | .error got => expectEq got want s!"{label} legacy"
+  | .ok m => throw (IO.userError s!"{label} legacy: expected {want}, got {repr m}")
+  match Backend.decodeDataRowSpans { tag := 68, payload } with
+  | .error got => expectEq got want s!"{label} spans"
+  | .ok row => throw (IO.userError s!"{label} spans: expected {want}, got {repr row}")
+
 def main : IO Unit := do
   -- ── frontend encoder goldens ────────────────────────────────────────────
   expectBytes Frontend.sync (hex "53 00 00 00 04") "sync"
@@ -194,6 +202,11 @@ def main : IO Unit := do
   expectEq (spanRow.cell? 1) (some none) "span dataRow NULL"
   expectEq (spanRow.cell? 2) (some (some ByteArray.empty)) "span dataRow empty value"
   expectEq (spanRow.cell? 3) none "span dataRow missing column"
+  expect (DataRowSpans.spanOffset spanRow.spans[0]! == 6) "span dataRow first offset"
+  expect (DataRowSpans.spanLength spanRow.spans[0]! == 2) "span dataRow first length"
+  expect (spanRow.spans[1]! == DataRowSpans.nullSpan) "span dataRow NULL descriptor"
+  expect (DataRowSpans.spanOffset spanRow.spans[2]! == 16) "span dataRow empty offset"
+  expect (DataRowSpans.spanLength spanRow.spans[2]! == 0) "span dataRow empty length"
   expectDecode (rowDescription #[col "a" 23, col "b" 25])
     (.rowDescription #[col "a" 23, col "b" 25]) "decode rowDescription"
   expectDecode (errorResponse "ERROR" "42P01" "boom")
@@ -258,8 +271,19 @@ def main : IO Unit := do
   expectDecodeError 90 (hex "49 00") "ready trailing"
   expectDecodeError 82 (hex "00 00 00 05 01 02") "md5 salt short"
   expectDecodeError 82 (hex "00 00 00 0a" ++ ascii "SCRAM") "sasl unterminated"
-  expectDecodeError 68 (hex "00 01 00 00 00 05 61") "dataRow value short"
-  expectDecodeError 68 (hex "00 01 ff ff ff fe") "dataRow negative len"
+  expectDataRowError ByteArray.empty "truncated column count" "dataRow empty count"
+  expectDataRowError (hex "00") "truncated column count" "dataRow partial count"
+  expectDataRowError (hex "00 01") "truncated column length" "dataRow empty length"
+  expectDataRowError (hex "00 01 00 00 00") "truncated column length"
+    "dataRow partial length"
+  expectDataRowError (hex "00 01 00 00 00 05 61") "truncated column value"
+    "dataRow value short"
+  expectDataRowError (hex "00 01 ff ff ff fe") "negative column length -2"
+    "dataRow negative len"
+  expectDataRowError (hex "00 02 00 00 00 01 61 00 00 00") "truncated column length"
+    "dataRow second length short"
+  expectDataRowError (hex "01 00 ff ff ff ff") "truncated column length"
+    "dataRow big-endian count"
   expectDecodeError 75 (hex "00 00 00 01") "key empty secret"
   expectDecodeError 75 (hex "00 00 00 01" ++ ByteArray.mk (Array.replicate 300 0)) "key oversized"
   expectDecodeError 69 (hex "53" ++ ascii "ERROR") "error fields unterminated"

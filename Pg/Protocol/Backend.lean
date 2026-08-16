@@ -325,6 +325,18 @@ private def column : DecodeM ColumnDesc := do
   let format ← ru16 "format code"
   pure { name, tableOid, attnum, typeOid, typeSize, typeMod, format }
 
+@[inline] private def readDataRowUInt16 (bytes : ByteArray) (off : Nat)
+    (h : off + 2 ≤ bytes.size) : UInt16 :=
+  (bytes[off]'(by omega)).toUInt16 <<< 8 |||
+    (bytes[off + 1]'(by omega)).toUInt16
+
+@[inline] private def readDataRowUInt32 (bytes : ByteArray) (off : Nat)
+    (h : off + 4 ≤ bytes.size) : UInt32 :=
+  (bytes[off]'(by omega)).toUInt32 <<< 24 |||
+    (bytes[off + 1]'(by omega)).toUInt32 <<< 16 |||
+    (bytes[off + 2]'(by omega)).toUInt32 <<< 8 |||
+    (bytes[off + 3]'(by omega)).toUInt32
+
 /-- Parse DataRow's counted cells with one cursor.  The generic Reader
 combinators remain useful for heterogeneous messages, but constructing an
 `Option (value × Reader)` twice per DataRow cell would replace much of the
@@ -333,14 +345,18 @@ private def dataRowSpans : DecodeM DataRowSpans := do
   let reader ← get
   unless reader.bytes.size + lengthFieldSize ≤ maxMessageLength do
     throw s!"DataRow payload exceeds {maxMessageLength - lengthFieldSize} bytes"
-  let some count := getUInt16? reader.bytes reader.off
-    | throw "truncated column count"
+  let count ← if h : reader.off + 2 ≤ reader.bytes.size then
+      pure (readDataRowUInt16 reader.bytes reader.off h)
+    else
+      throw "truncated column count"
   let mut offset := reader.off + 2
   let capacity := min count.toNat (min (reader.bytes.size - offset) 4096)
   let mut spans := Array.emptyWithCapacity capacity
   for _ in [0:count.toNat] do
-    let some rawLength := getUInt32? reader.bytes offset
-      | throw "truncated column length"
+    let rawLength ← if h : offset + 4 ≤ reader.bytes.size then
+        pure (readDataRowUInt32 reader.bytes offset h)
+      else
+        throw "truncated column length"
     offset := offset + 4
     let length := rawLength.toInt32
     if length == -1 then

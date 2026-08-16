@@ -183,6 +183,23 @@ def main : IO Unit := do
     some ByteArray.empty]
   expectOk (decodeDataRowValue (α := Int64) Oid.int8 1 spanValues 1) (-10)
     "span int8 at nonzero offset"
+  let spanInt64Owner := hex (
+    "aa " ++
+    "7f ff ff ff ff ff ff ff " ++
+    "80 00 00 00 00 00 00 00 " ++
+    "ff ff ff ff ff ff ff ff")
+  expectOk (PgDecodeSpan.decodeBinarySpan (α := Int64) Oid.int8 spanInt64Owner 1 8)
+    9223372036854775807 "span direct int8 max"
+  expectOk (PgDecodeSpan.decodeBinarySpan (α := Int64) Oid.int8 spanInt64Owner 9 8)
+    (-9223372036854775808) "span direct int8 min"
+  expectOk (PgDecodeSpan.decodeBinarySpan (α := Int64) Oid.int8 spanInt64Owner 17 8)
+    (-1) "span direct int8 negative one"
+  expectSame
+    (PgDecodeSpan.decodeBinarySpan (α := Int64) Oid.int8 (hex "aa 00 00 00 00 00 00 00") 1 8)
+    (.error "truncated int64") "span direct int8 truncated owner"
+  expectSame
+    (PgDecodeSpan.decodeBinarySpan (α := Int64) Oid.int8 spanInt64Owner 1 7)
+    (.error "unexpected integer width 7") "span direct int8 unexpected width"
   expectOk (decodeDataRowValue (α := Int32) Oid.int4 1 spanValues 2)
     (-2147483648) "span int4 at nonzero offset"
   expectOk (decodeDataRowValue (α := Int16) Oid.int2 1 spanValues 3) (-2)

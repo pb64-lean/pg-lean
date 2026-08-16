@@ -169,6 +169,24 @@ def rdUInt64 (b : ByteArray) (off : Nat := 0) : Except String UInt64 := do
 def rdInt64 (b : ByteArray) (off : Nat := 0) : Except String Int64 :=
   (·.toInt64) <$> rdUInt64 b off
 
+@[inline] private def readUInt64Span (b : ByteArray) (off : Nat)
+    (h : off + 8 ≤ b.size) : UInt64 :=
+  (b[off]'(by omega)).toUInt64 <<< 56 |||
+    (b[off + 1]'(by omega)).toUInt64 <<< 48 |||
+    (b[off + 2]'(by omega)).toUInt64 <<< 40 |||
+    (b[off + 3]'(by omega)).toUInt64 <<< 32 |||
+    (b[off + 4]'(by omega)).toUInt64 <<< 24 |||
+    (b[off + 5]'(by omega)).toUInt64 <<< 16 |||
+    (b[off + 6]'(by omega)).toUInt64 <<< 8 |||
+    (b[off + 7]'(by omega)).toUInt64
+
+/-- Read one exact-width `int8` from a row-owned payload after one bounds check. -/
+@[inline] def rdInt64Span (b : ByteArray) (off : Nat) : Except String Int64 :=
+  if h : off + 8 ≤ b.size then
+    pure (readUInt64Span b off h).toInt64
+  else
+    throw "truncated int64"
+
 /-- Read a whole-width big-endian integer (2/4/8 bytes) as Int. -/
 def rdIntAny (b : ByteArray) : Except String Int := do
   match b.size with
@@ -182,7 +200,7 @@ def rdIntAnySpan (b : ByteArray) (off len : Nat) : Except String Int := do
   match len with
   | 2 => pure (← rdInt16 b off).toInt
   | 4 => pure (← rdInt32 b off).toInt
-  | 8 => pure (← rdInt64 b off).toInt
+  | 8 => pure (← rdInt64Span b off).toInt
   | n => throw s!"unexpected integer width {n}"
 
 def putInt64BE (v : Int64) : ByteArray :=
@@ -235,7 +253,7 @@ instance : PgDecode Int64 where
 instance : PgDecodeSpan Int64 where
   decodeBinarySpan _ b off len :=
     match len with
-    | 8 => rdInt64 b off
+    | 8 => rdInt64Span b off
     | _ => do pure (Int64.ofInt (← rdIntAnySpan b off len))
 
 instance : PgDecode Int32 where
