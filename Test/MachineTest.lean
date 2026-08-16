@@ -80,6 +80,24 @@ def main : IO Unit := do
   expectSubmitError closed (.simpleQuery "x") .rejectedInvalid "query after terminate"
   expectStepError closed authOk .protocol "message after terminate"
 
+  -- A whole startup batch covers the retained-span runner's nonempty-output
+  -- branch: cleartext authentication emits the password message before later
+  -- frames complete authentication and reach ReadyForQuery.
+  let startupBatch := authCleartext ++ authOk ++ readyForQuery 'I'
+  match Machine.feed s0 startupBatch, Machine.feedSpans s0 startupBatch with
+  | .ok (ordinaryStartup, ordinaryStartupEvents, ordinaryStartupOut),
+      .ok (spanStartup, spanStartupEvents, spanStartupOut) =>
+    expect (!ordinaryStartupOut.isEmpty && spanStartupOut == ordinaryStartupOut)
+      "whole startup span feed changed emitted authentication bytes"
+    expect (spanStartupEvents.map SpanEvent.materialize == ordinaryStartupEvents)
+      "whole startup span feed changed event order"
+    expect (ordinaryStartup.isQuiescent && spanStartup.isQuiescent)
+      "whole startup span feed did not reach ReadyForQuery"
+  | .error error, _ =>
+    throw (IO.userError s!"whole ordinary startup span-equivalence feed: {repr error}")
+  | _, .error error =>
+    throw (IO.userError s!"whole retained startup span-equivalence feed: {repr error}")
+
   -- connected state accessors
   let s ← connected
   expect s.isQuiescent "quiescent after connect"
@@ -116,6 +134,25 @@ def main : IO Unit := do
     "span fragmented events materialize to ordinary events"
   expect (ordinaryState.isQuiescent && spanState.isQuiescent)
     "span fragmented feed reaches the same boundary"
+  -- A whole response exercises the production retained-span array-index
+  -- runner with several completed frames in one DecodeState batch.  It must
+  -- preserve the same event order and terminal state as the fragmentation
+  -- path above.
+  match Machine.feed queryState response, Machine.feedSpans queryState response with
+  | .ok (ordinaryWhole, ordinaryWholeEvents, ordinaryOut),
+      .ok (spanWhole, spanWholeEvents, spanOut) =>
+    expect (ordinaryOut.isEmpty && spanOut.isEmpty)
+      "whole span-equivalence feed emitted bytes"
+    expect (spanWholeEvents.map SpanEvent.materialize == ordinaryWholeEvents)
+      "whole span events materialize to ordinary events"
+    expect (ordinaryWholeEvents == ordinaryEvents)
+      "whole and fragmented ordinary event order differs"
+    expect (ordinaryWhole.isQuiescent && spanWhole.isQuiescent)
+      "whole span-equivalence feed did not reach the same boundary"
+  | .error error, _ =>
+    throw (IO.userError s!"whole ordinary span-equivalence feed: {repr error}")
+  | _, .error error =>
+    throw (IO.userError s!"whole retained span-equivalence feed: {repr error}")
   let arityMismatch := rowDescription #[col "only" 25] ++
     dataRow #[some (ascii "one"), some (ascii "extra")]
   match Machine.feed queryState arityMismatch,
@@ -124,6 +161,22 @@ def main : IO Unit := do
     expect (ordinaryError == spanError) "span DataRow arity error differs from ordinary feed"
   | .ok _, _ => throw (IO.userError "ordinary feed accepted a mismatched DataRow arity")
   | _, .ok _ => throw (IO.userError "span feed accepted a mismatched DataRow arity")
+  let batchedArityMismatch := rowDescription #[col "only" 25] ++
+    dataRow #[some (ascii "valid")] ++
+    dataRow #[some (ascii "one"), some (ascii "extra")] ++
+    readyForQuery 'X'
+  match Machine.feed queryState batchedArityMismatch,
+      Machine.feedSpans queryState batchedArityMismatch with
+  | .error ordinaryError, .error spanError =>
+    expect (ordinaryError == spanError)
+      "batched span DataRow arity error differs from ordinary feed"
+    match spanError with
+    | .protocol message =>
+      expect (message == "DataRow arity 2, RowDescription said 1")
+        "batched span feed did not stop at the first failing frame"
+    | _ => throw (IO.userError "batched span arity mismatch had the wrong error kind")
+  | .ok _, _ => throw (IO.userError "ordinary batched feed accepted a mismatched DataRow")
+  | _, .ok _ => throw (IO.userError "span batched feed accepted a mismatched DataRow")
 
   -- copy gating: no COPY in progress
   expectSubmitError s (.copyData (ascii "x")) .rejectedInvalid "copyData without COPY"

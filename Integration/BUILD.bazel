@@ -42,3 +42,16 @@ lean_binary(
     srcs = ["ConnectionQueueBench.lean"],
     deps = ["//Pg:connection"],
 )
+
+# Focused, opt-in benchmark for stepping a whole completed backend-frame array
+# through the ordinary and retained-span machine feed paths.
+lean_binary(
+    name = "machine_feed_bench",
+    testonly = True,
+    srcs = ["MachineFeedBench.lean"],
+    tags = ["manual"],
+    deps = [
+        "//Pg/Protocol:protocol",
+        "//Test/Support:pg_test_support",
+    ],
+)
