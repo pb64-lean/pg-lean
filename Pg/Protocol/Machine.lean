@@ -823,7 +823,10 @@ def feedSpans (s : State) (chunk : ByteArray) :
   | .error e => throw (.decode e)
   | .ok fed =>
     let (msgs, decode) := fed.take
-    runArraySpanSteps { s with decode } msgs 0 #[] ByteArray.empty
+    let events :=
+      if msgs.isEmpty then #[]
+      else Array.emptyWithCapacity msgs.size
+    runArraySpanSteps { s with decode } msgs 0 events ByteArray.empty
 
 /-- Queue an op behind the pipeline. -/
 private def enqueue (pipe : Pipeline) (kind : OpKind) : Pipeline :=
