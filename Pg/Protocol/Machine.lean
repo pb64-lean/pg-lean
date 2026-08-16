@@ -695,15 +695,15 @@ result shape remains unchanged for API and proof-facing callers. -/
       let next := withPipe s {
         pipe with current := some { op with progress := .rows none } }
       pure (next, row)
-    | .execute, .rows _ => pure (withPipe s pipe, row)
+    | .execute, .rows _ => pure (s, row)
     | .simpleQuery, .rows cols =>
       match cols with
       | some n =>
         if row.size == n then
-          pure (withPipe s pipe, row)
+          pure (s, row)
         else
           throw (.protocol s!"DataRow arity {row.size}, RowDescription said {n}")
-      | none => pure (withPipe s pipe, row)
+      | none => pure (s, row)
     | _, _ => throw (.protocol "DataRow without a RowDescription/Execute context")
 
 /-- Advance one framed message while retaining DataRow payload spans.  Only
