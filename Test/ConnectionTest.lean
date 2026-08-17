@@ -285,6 +285,59 @@ def serveMixedSpans (server : TCP.Socket.Server) : IO Unit := do
   expect (tag == 88) "mixed span server: expected Terminate"
   (client.shutdown).block
 
+private inductive PendingLifecycleMode where
+  | ordinary
+  | spans
+  deriving BEq, Inhabited
+
+private def pendingLifecycleResponse (mode : PendingLifecycleMode) (index : Nat) :
+    ByteArray :=
+  let value := ascii s!"pending-lifecycle-{index}"
+  match mode with
+  | .ordinary =>
+    rowDescription #[col "value" 25] ++ dataRow #[some value] ++
+      commandComplete "SELECT 1" ++ readyForQuery 'I'
+  | .spans =>
+    bindComplete ++ rowDescription #[col "value" 25] ++
+      dataRow #[some value] ++ commandComplete "SELECT 1" ++ readyForQuery 'I'
+
+/-- Admit a fixed mix without replying, complete a prefix, then inject a
+malformed backend frame.  A gate after the prefix lets the client prove its
+completion action ran and cleared the physical queue slot before the fatal
+path detaches the still-live suffix. -/
+def servePendingLifecycleFatal (server : TCP.Socket.Server)
+    (admitted : Std.CloseableChannel PendingLifecycleMode)
+    (releaseFatal : IO.Promise Unit) (modes : Array PendingLifecycleMode)
+    (successfulPrefix : Nat) : IO Unit := do
+  let client ← server.accept.block
+  let _ ← readStartup client
+  let sc ← ServerConn.mk' client
+  send client (authOk ++ readyForQuery 'I')
+  if modes.any (fun mode => mode == .spans) then
+    for expected in #[80, 68, 83] do  -- Parse, Describe(S), Sync
+      let tag ← readTagged sc
+      expect (tag == expected)
+        s!"pending lifecycle prepare: expected tag {expected}, got {tag}"
+    send client (parseComplete ++ parameterDescription #[] ++
+      rowDescription #[col "value" 25] ++ readyForQuery 'I')
+  for expectedMode in modes do
+    let isSpans ← readMixedSpanBatch sc
+    expect (isSpans == (expectedMode == .spans))
+      "pending lifecycle admission mode/order"
+    discard <| admitted.trySend expectedMode
+  for index in [0:successfulPrefix] do
+    let some mode := modes[index]?
+      | throw (IO.userError "pending lifecycle successful prefix out of bounds")
+    send client (pendingLifecycleResponse mode index)
+  match releaseFatal.result?.get with
+  | none => throw (IO.userError "pending lifecycle fatal gate dropped")
+  | some () =>
+    -- Tag 'Z' with a length smaller than PostgreSQL's four-byte length field.
+    -- This reaches Machine.feedSpans' fatal decode path, rather than the
+    -- separate clean-EOF/disconnected path.
+    send client (hex "5a 00 00 00 03")
+    (client.shutdown).block
+
 /-- Owner-local error-recovery server: replies strictly in arrival order, so
 attribution is decided by the client's FIFO alone.  A Sync is answered with an
 error + ReadyForQuery (its extended batch failed at Parse, before any
@@ -477,6 +530,92 @@ def mixedSpanChecks : IO Unit := do
   match mixedServerTask.get with
   | .ok () => pure ()
   | .error e => throw e
+
+private def pendingLifecycleCall (conn : Connection) (mode : PendingLifecycleMode)
+    (index : Nat) : Async (Except Pg.Error Bool) := do
+  let expected := some (ascii s!"pending-lifecycle-{index}")
+  match mode with
+  | .ordinary =>
+    match ← conn.query s!"pending-lifecycle-{index}" with
+    | .error error => pure (.error error)
+    | .ok results =>
+      let cell := results[0]?.bind fun rows =>
+        rows.rows[0]?.bind fun row => row[0]?.bind id
+      pure (.ok (cell == expected))
+  | .spans =>
+    match ← conn.executeSpans "pending_lifecycle" with
+    | .error error => pure (.error error)
+    | .ok rows =>
+      let cell := rows.rows[0]?.bind fun row =>
+        row.materialize[0]?.bind id
+      pure (.ok (cell == expected))
+
+private def receivePendingLifecycleMode
+    (admitted : Std.CloseableChannel PendingLifecycleMode) : IO PendingLifecycleMode :=
+  runAsync do
+    match ← await (← admitted.recv) with
+    | some mode => pure mode
+    | none => throw (IO.userError "pending lifecycle admission channel closed")
+
+private def pendingLifecycleFatalCase (modes : Array PendingLifecycleMode)
+    (successfulPrefix : Nat) (label : String) : IO Unit := do
+  let (server, port) ← mkServer
+  let admitted ← Std.CloseableChannel.new
+  let releaseFatal ← IO.Promise.new
+  let serverTask ← IO.asTask
+    (servePendingLifecycleFatal server admitted releaseFatal modes successfulPrefix)
+  let conn ← runAsync (connect {
+    host := "127.0.0.1", port, user := "pending-lifecycle" })
+  if modes.any (fun mode => mode == .spans) then
+    match ← runAsync (conn.prepare "pending_lifecycle" "SELECT 'value'") with
+    | .error error =>
+      throw (IO.userError s!"{label}: prepare failed: {toString error}")
+    | .ok _ => pure ()
+  let mut tasks : Array (AsyncTask (Except Pg.Error Bool)) := #[]
+  for index in [0:modes.size] do
+    let mode := modes[index]!
+    tasks := tasks.push (← Async.toIO (pendingLifecycleCall conn mode index))
+    expect ((← receivePendingLifecycleMode admitted) == mode)
+      s!"{label}: admitted call {index} out of order"
+  for index in [0:successfulPrefix] do
+    match ← runAsync (Async.ofAsyncTask tasks[index]!) with
+    | .ok true => pure ()
+    | .ok false => throw (IO.userError s!"{label}: prefix payload {index}")
+    | .error error =>
+      throw (IO.userError s!"{label}: prefix call {index}: {toString error}")
+  if successfulPrefix > 0 && successfulPrefix < modes.size then
+    let snapshot ← conn.state.atomically get
+    expect (snapshot.pending.head == successfulPrefix &&
+        snapshot.pending.size == modes.size - successfulPrefix)
+      s!"{label}: completed prefix was not advanced before fatal detach"
+    for index in [0:successfulPrefix] do
+      expect (snapshot.pending.data[index]?.map (fun call => call.owner) ==
+          some snapshot.clearedCall.owner)
+        s!"{label}: consumed slot {index} did not contain the cleared tombstone"
+  discard <| releaseFatal.resolve ()
+  for index in [successfulPrefix:modes.size] do
+    match ← runAsync (Async.ofAsyncTask tasks[index]!) with
+    | .error (.fatal (.decode message)) =>
+      expect (message.contains "invalid message length")
+        s!"{label}: fatal decode diagnostic for call {index}"
+    | .error error =>
+      throw (IO.userError s!"{label}: call {index} got {toString error}")
+    | .ok _ => throw (IO.userError s!"{label}: call {index} unexpectedly succeeded")
+  runAsync conn.close
+  match serverTask.get with
+  | .ok () => pure ()
+  | .error error => throw error
+
+/-- Freeze the fatal completion lifecycle before PendingCall's completion
+representation changes: a lone span call and a mixed four-call suffix must
+all receive the same fatal error, while a completion action already moved out
+of the queue survives clearing and is never failed a second time. -/
+def pendingLifecycleFailureChecks : IO Unit := do
+  pendingLifecycleFatalCase #[.spans] 0 "pending lifecycle depth 1 span"
+  pendingLifecycleFatalCase #[.spans, .ordinary, .spans, .ordinary] 1
+    "pending lifecycle depth 4 span first"
+  pendingLifecycleFatalCase #[.ordinary, .spans, .ordinary, .spans] 1
+    "pending lifecycle depth 4 ordinary first"
 
 private def materializedSpanRows (rows : Array DataRowSpans) :
     Array (Array (Option ByteArray)) :=
@@ -1040,6 +1179,7 @@ def main : IO Unit := do
   | .error e => throw e
 
   mixedSpanChecks
+  pendingLifecycleFailureChecks
 
   -- COPY IN / COPY OUT through the shell
   let (server4, port4) ← mkServer
