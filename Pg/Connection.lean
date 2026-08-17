@@ -640,11 +640,12 @@ benchmark namespace until its differential and counter gates pass.  Production
 continues to call `routeSpanEvents` above.
 
 Only an ordinary event can advance `pending`, so a scalar disposition remains
-valid across consecutive DataRows.  Keep the cache unknown initially and
-invalidate it after every ordinary event, then resolve it lazily at the next
-DataRow.  This avoids adding pending-queue probes to rowless event batches.  Do
-not retain the `PendingCall` or either promise across the consuming state
-update.
+valid across one consecutive DataRow segment.  The proof-bounded native-index
+loop carries state and actions as separate arguments, enters a segment with an
+unknown cache, resolves it at the first DataRow, and resets it after every
+ordinary event.  Thus the ordinary-event path does not allocate or unpack a
+three-field accumulator.  Do not retain the `PendingCall` or either promise
+across the consuming state update.
 -/
 
 private inductive SpanRowDisposition where
@@ -672,42 +673,75 @@ private inductive CachedSpanRowDisposition where
   | .retain =>
     { st with activeSpanRows := st.activeSpanRows.push row }
 
-private structure SpanRouteCandidateState where
-  st : ConnState
-  actions : RouteActions
-  disposition : CachedSpanRowDisposition
-
-@[inline] private def routeSpanEventCandidate (acc : SpanRouteCandidateState)
-    (spanEvent : Machine.SpanEvent) : SpanRouteCandidateState :=
-  match spanEvent with
-  | .event ev =>
-    let routed := routeEvent acc.st acc.actions ev
-    let st := routed.1
-    { st, actions := routed.2, disposition := .unknown }
-  | .dataRow row =>
-    match acc.disposition with
-    | .unknown =>
-      match spanRowDisposition acc.st with
-      | .noCaller => { acc with disposition := .noCaller }
-      | .materialize => { acc with
-          st := routeSpanRowCandidate acc.st .materialize row
-          disposition := .materialize }
-      | .retain => { acc with
-          st := routeSpanRowCandidate acc.st .retain row
-          disposition := .retain }
-    | .noCaller => acc
-    | .materialize =>
-      { acc with st := routeSpanRowCandidate acc.st .materialize row }
-    | .retain =>
-      { acc with st := routeSpanRowCandidate acc.st .retain row }
+private def routeSpanEventsCandidateLoop
+    (events : @& Array Machine.SpanEvent) (limit index : USize)
+    (limitBound : limit.toNat ≤ events.size) (indexBound : index ≤ limit)
+    (st : ConnState) (actions : RouteActions)
+    (disposition : CachedSpanRowDisposition) : ConnState × RouteActions :=
+  if atEnd : index = limit then
+    (st, actions)
+  else
+    have indexLt : index < limit :=
+      USize.lt_iff_le_and_ne.mpr ⟨indexBound, atEnd⟩
+    have arrayBound : index.toNat < events.size :=
+      Nat.lt_of_lt_of_le (USize.lt_iff_toNat_lt.mp indexLt) limitBound
+    let next := index + 1
+    have nextToNat : next.toNat = index.toNat + 1 := by
+      rw [USize.toNat_add, USize.toNat_one, Nat.mod_eq_of_lt]
+      exact Nat.lt_of_le_of_lt
+        (Nat.succ_le_of_lt (USize.lt_iff_toNat_lt.mp indexLt))
+        limit.toNat_lt_size
+    have nextBound : next ≤ limit := by
+      rw [USize.le_iff_toNat_le, nextToNat]
+      exact USize.lt_iff_toNat_lt.mp indexLt
+    match events.uget index arrayBound with
+    | .event ev =>
+      let routed := routeEvent st actions ev
+      routeSpanEventsCandidateLoop events limit next limitBound nextBound
+        routed.1 routed.2 .unknown
+    | .dataRow row =>
+      match disposition with
+      | .unknown =>
+        match spanRowDisposition st with
+        | .noCaller =>
+          routeSpanEventsCandidateLoop events limit next limitBound nextBound
+            st actions .noCaller
+        | .materialize =>
+          routeSpanEventsCandidateLoop events limit next limitBound nextBound
+            (routeSpanRowCandidate st .materialize row) actions .materialize
+        | .retain =>
+          routeSpanEventsCandidateLoop events limit next limitBound nextBound
+            (routeSpanRowCandidate st .retain row) actions .retain
+      | .noCaller =>
+        routeSpanEventsCandidateLoop events limit next limitBound nextBound
+          st actions .noCaller
+      | .materialize =>
+        routeSpanEventsCandidateLoop events limit next limitBound nextBound
+          (routeSpanRowCandidate st .materialize row) actions .materialize
+      | .retain =>
+        routeSpanEventsCandidateLoop events limit next limitBound nextBound
+          (routeSpanRowCandidate st .retain row) actions .retain
+termination_by limit.toNat - index.toNat
+decreasing_by
+  all_goals
+    have stepToNat : (index + 1).toNat = index.toNat + 1 := by
+      simpa only [next] using nextToNat
+    rw [stepToNat]
+    have := USize.lt_iff_toNat_lt.mp indexLt
+    omega
 
 private def routeSpanEventsCandidate (initial : ConnState)
-    (events : Array Machine.SpanEvent) : ConnState × RouteActions := Id.run do
-  let mut acc : SpanRouteCandidateState := {
-    st := initial, actions := {}, disposition := .unknown }
-  for spanEvent in events do
-    acc := routeSpanEventCandidate acc spanEvent
-  return finishRouting acc.st acc.actions
+    (events : Array Machine.SpanEvent) : ConnState × RouteActions :=
+  let limit := events.usize
+  let limitBound : limit.toNat ≤ events.size := by
+    simp only [limit, Array.usize, Nat.toUSize_eq, USize.toNat_ofNat']
+    exact Nat.mod_le _ _
+  let indexBound : (0 : USize) ≤ limit := by
+    rw [USize.le_iff_toNat_le, USize.toNat_zero]
+    exact Nat.zero_le _
+  let (st, actions) := routeSpanEventsCandidateLoop events limit 0
+    limitBound indexBound initial {} .unknown
+  finishRouting st actions
 
 /-- Run the unchanged production span router and project its private actions
 for differential tests and an externally counted manual benchmark. -/
