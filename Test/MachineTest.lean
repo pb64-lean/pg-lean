@@ -99,6 +99,12 @@ def main : IO Unit := do
   let closed ← okSubmit s0 .terminate "terminate during startup"
   expectSubmitError closed (.simpleQuery "x") .rejectedInvalid "query after terminate"
   expectStepError closed authOk .protocol "message after terminate"
+  expectSpanRunnerErrorParity closed (dataRow #[some (ascii "closed")])
+    (.protocol "message received after Terminate") "closed span DataRow parity"
+  expectSpanRunnerErrorParity s0 (dataRow #[some (ascii "startup")])
+    (.protocol
+      "unexpected message during startup: Pg.Protocol.BackendMsg.dataRow #[some bytes\"73746172747570\"]")
+    "startup span DataRow parity"
 
   -- A whole startup batch covers the retained-span runner's nonempty-output
   -- branch: cleartext authentication emits the password message before later
@@ -229,6 +235,10 @@ def main : IO Unit := do
     "span runner wrong-context DataRow parity"
   expectSpanRunnerErrorParity queryState (msg 68 (hex "00"))
     (.decode "truncated column count") "span runner DataRow decode-error parity"
+  expectSpanRunnerErrorParity queryState (msg 90 (ascii "X"))
+    (.decode "unknown transaction status 88") "span runner known non-DataRow parity"
+  expectSpanRunnerErrorParity queryState (msg 33 ByteArray.empty)
+    (.decode "unknown backend message tag 33") "span runner unknown-tag parity"
 
   let arityMismatch := rowDescription #[col "only" 25] ++
     dataRow #[some (ascii "one"), some (ascii "extra")]

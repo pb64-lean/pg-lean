@@ -458,10 +458,13 @@ def decode (msg : RawMessage) : Except String BackendMsg := do
 /-- Decode a DataRow while retaining its single owning payload.  This is the
 opt-in counterpart of `decode`; all other backend messages continue through
 the materializing public decoder. -/
-def decodeDataRowSpans (msg : RawMessage) : Except String DataRowSpans := do
-  let tag := BackendTag.ofUInt8 msg.tag
-  unless tag = .dataRow do
-    throw s!"expected DataRow, got {repr tag}"
+def decodeDataRowSpans (msg : @& RawMessage) : Except String DataRowSpans := do
+  unless msg.tag == BackendTag.dataRow.toUInt8 do
+    -- Preserve the public decoder's exact diagnostic, but classify a tag only
+    -- on this error path.  The retained-row runners already dispatch on the
+    -- raw DataRow byte, so classifying the common tag here would be duplicate
+    -- work for every row.
+    throw s!"expected DataRow, got {repr (BackendTag.ofUInt8 msg.tag)}"
   parseDataRowSpans msg.payload
 
 end Backend

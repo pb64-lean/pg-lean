@@ -682,7 +682,7 @@ def step (s : State) (msg : RawMessage) : Except PgError (State × Array Event �
 /-- Decode and advance the running pipeline for one retained DataRow in the
 private array runner.  This mirrors the public `stepSpans` DataRow arm, whose
 result shape remains unchanged for API and proof-facing callers. -/
-@[inline] private def stepDataRowSpans (s : State) (pipe : Pipeline) (msg : RawMessage) :
+@[inline] private def stepDataRowSpans (s : State) (pipe : Pipeline) (msg : @& RawMessage) :
     Except PgError (State × DataRowSpans) := do
   let row ← match Backend.decodeDataRowSpans msg with
     | .ok row => pure row
@@ -711,8 +711,8 @@ DataRow takes a separate decode path; every other message delegates to `step`.
 This avoids a second copy of the state machine. -/
 def stepSpans (s : State) (msg : RawMessage) :
     Except PgError (State × Array SpanEvent × ByteArray) := do
-  match s.phase, BackendTag.ofUInt8 msg.tag with
-  | .running pipe, .dataRow =>
+  match s.phase, msg.tag == BackendTag.dataRow.toUInt8 with
+  | .running pipe, true =>
     let row ← match Backend.decodeDataRowSpans msg with
       | .ok row => pure row
       | .error error => throw (.decode error)
@@ -786,8 +786,8 @@ private def runArraySpanSteps (s : State) (msgs : @& Array RawMessage) (index : 
     Except PgError (State × Array SpanEvent × ByteArray) :=
   if h : index < msgs.size then
     let msg := msgs[index]
-    match s.phase, BackendTag.ofUInt8 msg.tag with
-    | .running pipe, .dataRow =>
+    match s.phase, msg.tag == BackendTag.dataRow.toUInt8 with
+    | .running pipe, true =>
       match stepDataRowSpans s pipe msg with
       | .error e => .error e
       | .ok (s', row) =>

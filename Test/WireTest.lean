@@ -56,6 +56,19 @@ def expectDataRowError (payload : ByteArray) (want label : String) : IO Unit := 
   | .error got => expectEq got want s!"{label} spans"
   | .ok row => throw (IO.userError s!"{label} spans: expected {want}, got {repr row}")
 
+def expectDataRowTagError (tag : UInt8) (want label : String) : IO Unit := do
+  match Backend.decodeDataRowSpans { tag, payload := hex "00 00" } with
+  | .error got => expectEq got want label
+  | .ok row => throw (IO.userError s!"{label}: expected {want}, got {repr row}")
+
+def expectDataRowTagErrors : IO Unit := do
+  expectDataRowTagError 90
+    "expected DataRow, got Pg.Protocol.BackendTag.readyForQuery"
+    "span dataRow known wrong tag"
+  expectDataRowTagError 33
+    "expected DataRow, got Pg.Protocol.BackendTag.unknown 33"
+    "span dataRow unknown tag"
+
 def main : IO Unit := do
   -- ── frontend encoder goldens ────────────────────────────────────────────
   expectBytes Frontend.sync (hex "53 00 00 00 04") "sync"
@@ -286,6 +299,7 @@ def main : IO Unit := do
     "dataRow big-endian count"
   expectDataRowError (hex "00 00 aa") "Pg.Protocol.BackendTag.dataRow: 1 trailing bytes"
     "dataRow trailing byte"
+  expectDataRowTagErrors
   expectDecodeError 75 (hex "00 00 00 01") "key empty secret"
   expectDecodeError 75 (hex "00 00 00 01" ++ ByteArray.mk (Array.replicate 300 0)) "key oversized"
   expectDecodeError 69 (hex "53" ++ ascii "ERROR") "error fields unterminated"
