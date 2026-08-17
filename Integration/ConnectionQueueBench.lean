@@ -91,7 +91,7 @@ private def commandTag? (result : Except Error (Array Machine.Event)) : Option S
 
 private def validateActionCounters
     (summary : ConnectionQueueBenchmark.RouteActionsSummary) : IO Unit := do
-  unless summary.copyStarts == 0 && summary.copyData == 0 &&
+  unless summary.spanCompletions.isEmpty && summary.copyStarts == 0 && summary.copyData == 0 &&
       summary.closeCopyData == 0 && summary.notices == 0 &&
       summary.notifications == 0 && !summary.resolveDrained do
     throw (IO.userError "ordinary routing emitted unexpected side actions")

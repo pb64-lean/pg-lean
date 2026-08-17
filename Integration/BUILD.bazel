@@ -43,6 +43,16 @@ lean_binary(
     deps = ["//Pg:connection"],
 )
 
+# Focused, opt-in differential/counter harness for retained-row routing from
+# the machine event batch into the current pending connection caller.
+lean_binary(
+    name = "span_route_bench",
+    testonly = True,
+    srcs = ["SpanRouteBench.lean"],
+    tags = ["manual"],
+    deps = ["//Pg:connection"],
+)
+
 # Focused, opt-in benchmark for stepping a whole completed backend-frame array
 # through the ordinary and retained-span machine feed paths.
 lean_binary(

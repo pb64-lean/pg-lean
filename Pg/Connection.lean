@@ -594,6 +594,7 @@ namespace ConnectionQueueBenchmark
 
 structure RouteActionsSummary where
   completions : Array (Except Error (Array Machine.Event))
+  spanCompletions : Array SpanCallResult
   copyStarts : Nat
   copyData : Nat
   closeCopyData : Nat
@@ -620,14 +621,88 @@ private def summarizeActions (actions : RouteActions) : RouteActionsSummary := I
     completions := completions.push action.result
   for action in actions.moreCompletions do
     completions := completions.push action.result
+  let mut spanCompletions := #[]
+  for action in actions.spanCompletions do
+    spanCompletions := spanCompletions.push action.result
   return {
     completions
+    spanCompletions
     copyStarts := actions.copyStarts.size
     copyData := actions.copyData.size
     closeCopyData := actions.closeCopyData.size
     notices := actions.notices.size
     notifications := actions.notifications.size
     resolveDrained := actions.resolveDrained }
+
+/-!
+The next retained-row routing candidate is intentionally kept inside this
+benchmark namespace until its differential and counter gates pass.  Production
+continues to call `routeSpanEvents` above.
+
+Only an ordinary event can advance `pending`, so a scalar disposition remains
+valid across consecutive DataRows.  Recompute it after every ordinary event;
+do not retain the `PendingCall` or either promise across the consuming state
+update.
+-/
+
+private inductive SpanRowDisposition where
+  | noCaller
+  | materialize
+  | retain
+
+@[inline] private def spanRowDisposition (st : @& ConnState) : SpanRowDisposition :=
+  match st.pending.front? with
+  | none => .noCaller
+  | some call => if call.spanCompletion.isSome then .retain else .materialize
+
+@[inline] private def routeSpanRowCandidate (st : ConnState)
+    (disposition : SpanRowDisposition) (row : Protocol.DataRowSpans) : ConnState :=
+  match disposition with
+  | .noCaller => st
+  | .materialize =>
+    { st with activeEvents := st.activeEvents.push (.dataRow row.materialize) }
+  | .retain =>
+    { st with activeSpanRows := st.activeSpanRows.push row }
+
+private structure SpanRouteCandidateState where
+  st : ConnState
+  actions : RouteActions
+  disposition : SpanRowDisposition
+
+@[inline] private def routeSpanEventCandidate (acc : SpanRouteCandidateState)
+    (spanEvent : Machine.SpanEvent) : SpanRouteCandidateState :=
+  match spanEvent with
+  | .event ev =>
+    let routed := routeEvent acc.st acc.actions ev
+    let st := routed.1
+    { st, actions := routed.2, disposition := spanRowDisposition st }
+  | .dataRow row =>
+    { acc with st := routeSpanRowCandidate acc.st acc.disposition row }
+
+private def routeSpanEventsCandidate (initial : ConnState)
+    (events : Array Machine.SpanEvent) : ConnState × RouteActions := Id.run do
+  let disposition := spanRowDisposition initial
+  let mut acc : SpanRouteCandidateState := {
+    st := initial, actions := {}, disposition }
+  for spanEvent in events do
+    acc := routeSpanEventCandidate acc spanEvent
+  return finishRouting acc.st acc.actions
+
+/-- Run the unchanged production span router and project its private actions
+for differential tests and an externally counted manual benchmark. -/
+@[noinline] def routeSpansReference (ownedState : ConnState)
+    (routedMachine : Machine.State) (events : Array Machine.SpanEvent) : RouteSample :=
+  let input := { ownedState with machine := routedMachine }
+  let (next, actions) := routeSpanEvents input events
+  { elapsedNs := 0, next, actions := summarizeActions actions }
+
+/-- Run the scalar-disposition model.  This is test/benchmark code only and is
+not used by the connection reader. -/
+@[noinline] def routeSpansCandidate (ownedState : ConnState)
+    (routedMachine : Machine.State) (events : Array Machine.SpanEvent) : RouteSample :=
+  let input := { ownedState with machine := routedMachine }
+  let (next, actions) := routeSpanEventsCandidate input events
+  { elapsedNs := 0, next, actions := summarizeActions actions }
 
 private def copyArray (xs : Array α) : Array α :=
   xs.foldl (fun copy x => copy.push x) #[]

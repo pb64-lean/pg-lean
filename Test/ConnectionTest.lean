@@ -478,6 +478,191 @@ def mixedSpanChecks : IO Unit := do
   | .ok () => pure ()
   | .error e => throw e
 
+private def materializedSpanRows (rows : Array DataRowSpans) :
+    Array (Array (Option ByteArray)) :=
+  rows.map (fun row => row.materialize)
+
+private def completionEvents
+    (results : Array (Except Pg.Error (Array Machine.Event))) (label : String) :
+    IO (Array (Array Machine.Event)) := do
+  let mut events := #[]
+  for result in results do
+    match result with
+    | .ok value => events := events.push value
+    | .error error =>
+      throw (IO.userError s!"{label}: unexpected completion error {repr error}")
+  pure events
+
+private def spanCompletionValues (results : Array SpanCallResult) (label : String) :
+    IO (Array (Array Machine.Event × Array (Array (Option ByteArray)))) := do
+  let mut values := #[]
+  for result in results do
+    match result with
+    | .ok payload =>
+      values := values.push (payload.events, materializedSpanRows payload.rows)
+    | .error error =>
+      throw (IO.userError s!"{label}: unexpected span completion error {repr error}")
+  pure values
+
+private def pendingOwners (st : @& ConnState) : List Machine.OwnerId :=
+  st.pending.toList.map (fun call => call.owner)
+
+private def expectSpanRouteSamplesEqual
+    (reference candidate : ConnectionQueueBenchmark.RouteSample)
+    (label : String) : IO Unit := do
+  expect (reference.next.routing.toList == candidate.next.routing.toList)
+    s!"{label}: routing differs"
+  expect (pendingOwners reference.next == pendingOwners candidate.next)
+    s!"{label}: pending callers differ"
+  expect (reference.next.activeEvents == candidate.next.activeEvents)
+    s!"{label}: active ordinary events differ"
+  expect (materializedSpanRows reference.next.activeSpanRows ==
+      materializedSpanRows candidate.next.activeSpanRows)
+    s!"{label}: active retained rows differ"
+  expect ((← completionEvents reference.actions.completions s!"{label}/reference") ==
+      (← completionEvents candidate.actions.completions s!"{label}/candidate"))
+    s!"{label}: ordinary completions differ"
+  expect ((← spanCompletionValues reference.actions.spanCompletions
+        s!"{label}/reference") ==
+      (← spanCompletionValues candidate.actions.spanCompletions
+        s!"{label}/candidate"))
+    s!"{label}: span completions differ"
+  expect (reference.actions.copyStarts == candidate.actions.copyStarts &&
+      reference.actions.copyData == candidate.actions.copyData &&
+      reference.actions.closeCopyData == candidate.actions.closeCopyData &&
+      reference.actions.notices == candidate.actions.notices &&
+      reference.actions.notifications == candidate.actions.notifications &&
+      reference.actions.resolveDrained == candidate.actions.resolveDrained)
+    s!"{label}: side actions differ"
+
+private def makePendingCall (owner : Machine.OwnerId) (retainSpans : Bool) :
+    IO PendingCall := do
+  let completion ← IO.Promise.new
+  let spanCompletion ←
+    if retainSpans then
+      some <$> (IO.Promise.new : IO (IO.Promise SpanCallResult))
+    else
+      pure none
+  pure { owner, completion, spanCompletion }
+
+private def spanRouteRows (labelPrefix : String) (count : Nat) : Array Machine.SpanEvent :=
+  Id.run do
+    let mut events := #[]
+    for index in [0:count] do
+      events := events.push (.dataRow <| DataRowSpans.ofCells #[
+        some (ascii s!"{labelPrefix}-{index}"),
+        if index % 3 == 0 then none else some (ascii s!"value-{index}")])
+    return events
+
+private def taggedOps (owner : Machine.OwnerId) (retainSpans : Bool) :
+    List Machine.TaggedOp :=
+  if retainSpans then
+    [{ owner, kind := .parse }, { owner, kind := .bind },
+      { owner, kind := .execute }, { owner, kind := .sync }]
+  else
+    [{ owner, kind := .simpleQuery }]
+
+private def ownerSpanEvents (owner : Machine.OwnerId) (retainSpans : Bool)
+    (rowCount : Nat) : Array Machine.SpanEvent := Id.run do
+  let mut events := #[]
+  if retainSpans then
+    events := events.push (.event .parseComplete)
+    events := events.push (.event .bindComplete)
+  events := events.push (.event (.rowDescription #[col "value" 25, col "extra" 25]))
+  for row in spanRouteRows s!"owner-{owner}" rowCount do
+    events := events.push row
+  events := events.push (.event (.commandComplete s!"SELECT {rowCount}"))
+  events := events.push (.event (.ready .idle))
+  return events
+
+/-- Differential model checks for the proposed scalar row-disposition cache.
+The production router remains the reference implementation. -/
+private def spanRouteModelChecks : IO Unit := do
+  let machine := (Machine.start { user := "span-route-model-test" }).1
+  let routedMachine := { machine with txStatus := .idle }
+  let clearedCall : PendingCall := {
+    owner := 99
+    completion := ← IO.Promise.new }
+  for spanFirst in #[true, false] do
+    let firstOwner := 0
+    let secondOwner := 1
+    let firstRetains := spanFirst
+    let secondRetains := !spanFirst
+    let firstCall ← makePendingCall firstOwner firstRetains
+    let secondCall ← makePendingCall secondOwner secondRetains
+    let routing := ({} : CursorQueue Machine.TaggedOp)
+      |>.pushList (taggedOps firstOwner firstRetains)
+      |>.pushList (taggedOps secondOwner secondRetains)
+    let pending := ({} : CursorQueue PendingCall).push firstCall |>.push secondCall
+    let events := (ownerSpanEvents firstOwner firstRetains 4).append
+      (ownerSpanEvents secondOwner secondRetains 3)
+    let state : ConnState := {
+      machine, routing, pending, clearedCall, nextOwner := 2 }
+    let reference := ConnectionQueueBenchmark.routeSpansReference
+      (ConnectionQueueBenchmark.ownRouteState state) routedMachine events
+    let candidate := ConnectionQueueBenchmark.routeSpansCandidate
+      (ConnectionQueueBenchmark.ownRouteState state) routedMachine events
+    let label := if spanFirst then "span-then-ordinary" else "ordinary-then-span"
+    expectSpanRouteSamplesEqual reference candidate label
+    expect (reference.next.routing.isEmpty && reference.next.pending.isEmpty &&
+        reference.next.activeEvents.isEmpty && reference.next.activeSpanRows.isEmpty)
+      s!"{label}: reference did not drain to an empty active state"
+    expect (reference.actions.completions.size == 1 &&
+        reference.actions.spanCompletions.size == 1)
+      s!"{label}: completion modes were not kept owner-local"
+    let spanValues ← spanCompletionValues reference.actions.spanCompletions label
+    let expectedSpanRows := if spanFirst then 4 else 3
+    expect (spanValues[0]?.map (fun value => value.2.size) == some expectedSpanRows)
+      s!"{label}: retained completion row count changed"
+    let ordinaryValues ← completionEvents reference.actions.completions label
+    let expectedOrdinaryRows := if spanFirst then 3 else 4
+    let ordinaryRows := ordinaryValues[0]?.map (fun ownerEvents =>
+      ownerEvents.foldl (fun count event =>
+        if event matches .dataRow _ then count + 1 else count) 0)
+    expect (ordinaryRows == some expectedOrdinaryRows)
+      s!"{label}: ordinary completion row count changed"
+
+  -- No caller still drops retained-row events. Keeping the original state live
+  -- also exercises the shared/COW path for both models.
+  let emptyState : ConnState := { machine, clearedCall }
+  let noCallerRows := spanRouteRows "no-caller" 3
+  let reference := ConnectionQueueBenchmark.routeSpansReference
+    emptyState routedMachine noCallerRows
+  let candidate := ConnectionQueueBenchmark.routeSpansCandidate
+    emptyState routedMachine noCallerRows
+  expectSpanRouteSamplesEqual reference candidate "no-caller-shared"
+  expect (reference.next.activeEvents.isEmpty && reference.next.activeSpanRows.isEmpty &&
+      emptyState.activeEvents.isEmpty && emptyState.activeSpanRows.isEmpty)
+    "no-caller span routing changed or mutated the shared input"
+
+  -- A retained external snapshot must take the ordinary COW path without
+  -- mutating its active accumulator. Exercise both destinations because the
+  -- candidate's consuming helper has a separate structure-update arm for each.
+  for retainSpans in #[true, false] do
+    let call ← makePendingCall 0 retainSpans
+    let sharedState : ConnState := {
+      machine
+      routing := ({} : CursorQueue Machine.TaggedOp).push {
+        owner := 0, kind := .simpleQuery }
+      pending := ({} : CursorQueue PendingCall).push call
+      clearedCall
+      activeEvents := if retainSpans then #[] else #[.commandComplete "seed"]
+      activeSpanRows := if retainSpans then
+        #[DataRowSpans.ofCells #[some (ascii "seed")]] else #[] }
+    let rows := spanRouteRows "shared" 2
+    let reference := ConnectionQueueBenchmark.routeSpansReference
+      sharedState routedMachine rows
+    let candidate := ConnectionQueueBenchmark.routeSpansCandidate
+      sharedState routedMachine rows
+    let label := if retainSpans then "shared-retained" else "shared-ordinary"
+    expectSpanRouteSamplesEqual reference candidate label
+    expect (sharedState.activeEvents.size == (if retainSpans then 0 else 1) &&
+        sharedState.activeSpanRows.size == (if retainSpans then 1 else 0))
+      s!"{label}: routing mutated the retained input snapshot"
+    expect (reference.next.activeEvents.size == (if retainSpans then 0 else 3) &&
+        reference.next.activeSpanRows.size == (if retainSpans then 3 else 0))
+      s!"{label}: routed rows did not extend the copied accumulator"
+
 /-- Exact connection-shell queue regressions: ordered coalesced completion,
 cursor-prefix exclusion on fatal detachment, and the closing final-drain edge. -/
 def connectionQueueChecks : IO Unit := do
@@ -580,6 +765,7 @@ def connectionQueueChecks : IO Unit := do
 
 def main : IO Unit := do
   connectionQueueChecks
+  spanRouteModelChecks
   -- Stable, actionable TLS identity failures for callers and the live matrix.
   expect ((toString (Pg.Error.tlsChainVerification
     (.unknownIssuer 7))).contains "unknown issuer")
