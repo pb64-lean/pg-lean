@@ -908,13 +908,28 @@ private def submitList (s : State) (reqs : List Request) (out : ByteArray) :
     | .error e => .error e
     | .ok (s', bytes) => submitList s' rest (out ++ bytes)
 
+/-- Reuse the first nonempty encoded output as the batch accumulator. -/
+@[inline] private def appendOutput (out bytes : ByteArray) : ByteArray :=
+  if out.isEmpty then bytes else out ++ bytes
+
+private theorem appendOutput_eq_append (out bytes : ByteArray) :
+    appendOutput out bytes = out ++ bytes := by
+  unfold appendOutput ByteArray.isEmpty
+  split
+  · rename_i h
+    simp only [beq_iff_eq] at h
+    rw [ByteArray.size_eq_zero_iff] at h
+    subst out
+    exact ByteArray.empty_append.symm
+  · rfl
+
 /-- Submit each request directly from its source array. -/
 private def submitArray (s : State) (reqs : @& Array Request) (index : Nat)
     (out : ByteArray) : Except PgError (State × ByteArray) :=
   if h : index < reqs.size then
     match submit s reqs[index] with
     | .error e => .error e
-    | .ok (s', bytes) => submitArray s' reqs (index + 1) (out ++ bytes)
+    | .ok (s', bytes) => submitArray s' reqs (index + 1) (appendOutput out bytes)
   else
     pure (s, out)
 termination_by reqs.size - index
@@ -931,6 +946,7 @@ private theorem submitArray_eq_submitList_drop
   case case2 s index out hlt s' bytes hsubmit ih =>
     rw [List.drop_eq_getElem_cons (by simpa using hlt), Array.getElem_toList]
     simp only [submitList, hsubmit]
+    rw [← appendOutput_eq_append]
     exact ih
   case case3 s index out hge =>
     have : reqs.toList.drop index = [] :=

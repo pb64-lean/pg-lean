@@ -4,9 +4,9 @@ import Pg.Protocol.Machine
 # PostgreSQL machine batch-submission benchmark
 
 Focused differential and counter harness for the `Machine.submitAll` bridge.
-The reference is the former production implementation: convert the request
-array to a list, then submit that list recursively.  The candidate is the
-exact additive production seam over the array-indexed implementation.
+The reference is the PG18 production implementation: submit directly from
+the request array and append every encoded message to the accumulator.  The
+candidate reuses the first nonempty encoded output as that accumulator.
 
 Every invocation first checks exact wire bytes and a complete computational
 snapshot of the resulting running state for empty, one-, two-, three-, and
@@ -28,20 +28,23 @@ open Pg
 open Pg.Protocol
 open Pg.Protocol.Machine
 
-private def submitListReference (s : State) (reqs : List Request)
-    (out : ByteArray) : Except PgError (State × ByteArray) :=
-  match reqs with
-  | [] => pure (s, out)
-  | req :: rest =>
-    match Machine.submit s req with
+private def submitArrayReference (s : State) (reqs : @& Array Request)
+    (index : Nat) (out : ByteArray) : Except PgError (State × ByteArray) :=
+  if h : index < reqs.size then
+    match Machine.submit s reqs[index] with
     | .error error => .error error
-    | .ok (next, bytes) => submitListReference next rest (out ++ bytes)
+    | .ok (next, bytes) =>
+        submitArrayReference next reqs (index + 1) (out ++ bytes)
+  else
+    pure (s, out)
+termination_by reqs.size - index
+decreasing_by omega
 
-/-- The exact implementation of `submitAll` immediately before the
-array-indexed production runner. -/
-@[noinline] private def submitReference (s : State) (reqs : Array Request) :
+/-- The exact PG18 implementation of `submitAll`, immediately before the
+first-output reuse optimization. -/
+@[noinline] private def submitReference (s : State) (reqs : @& Array Request) :
     Except PgError (State × ByteArray) :=
-  submitListReference s reqs.toList ByteArray.empty
+  submitArrayReference s reqs 0 ByteArray.empty
 
 private structure StateSnapshot where
   cfgUser : String
@@ -337,7 +340,7 @@ def main (args : List String) : IO Unit := do
   let expected := digest * UInt64.ofNat iterations
   unless checksum == expected do
     throw (IO.userError s!"checksum {checksum} != expected {expected}")
-  IO.println <| s!"benchmark=postgres_machine_submit_v1 mode={modeName} " ++
+  IO.println <| s!"benchmark=postgres_machine_submit_first_reuse_v2 mode={modeName} " ++
     s!"fixture={fixture.label} requests_per_iteration={fixture.requests.size} " ++
     s!"wire_bytes_per_iteration={fixture.expectedBytes.size} " ++
     s!"iterations={iterations} warmup={warmup} checksum={checksum}"
