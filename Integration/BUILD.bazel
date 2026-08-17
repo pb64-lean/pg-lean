@@ -62,6 +62,16 @@ lean_binary(
     deps = ["//Pg:connection"],
 )
 
+# Focused, opt-in differential/counter harness for the list-to-array bridge in
+# pure machine batch submission.
+lean_binary(
+    name = "machine_submit_bench",
+    testonly = True,
+    srcs = ["MachineSubmitBench.lean"],
+    tags = ["manual"],
+    deps = ["//Pg/Protocol:protocol"],
+)
+
 # Focused, opt-in lifecycle/counter harness for the promises and pending-call
 # representation used by ordinary and retained-span executions.
 lean_binary(

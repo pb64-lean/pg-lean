@@ -908,8 +908,47 @@ private def submitList (s : State) (reqs : List Request) (out : ByteArray) :
     | .error e => .error e
     | .ok (s', bytes) => submitList s' rest (out ++ bytes)
 
-def submitAll (s : State) (reqs : Array Request) : Except PgError (State × ByteArray) :=
-  submitList s reqs.toList ByteArray.empty
+/-- Submit each request directly from its source array. -/
+private def submitArray (s : State) (reqs : @& Array Request) (index : Nat)
+    (out : ByteArray) : Except PgError (State × ByteArray) :=
+  if h : index < reqs.size then
+    match submit s reqs[index] with
+    | .error e => .error e
+    | .ok (s', bytes) => submitArray s' reqs (index + 1) (out ++ bytes)
+  else
+    pure (s, out)
+termination_by reqs.size - index
+decreasing_by omega
+
+private theorem submitArray_eq_submitList_drop
+    (s : State) (reqs : Array Request) (index : Nat) (out : ByteArray) :
+    submitArray s reqs index out =
+      submitList s (reqs.toList.drop index) out := by
+  fun_induction submitArray s reqs index out
+  case case1 s index out hlt error hsubmit =>
+    rw [List.drop_eq_getElem_cons (by simpa using hlt), Array.getElem_toList]
+    simp [submitList, hsubmit]
+  case case2 s index out hlt s' bytes hsubmit ih =>
+    rw [List.drop_eq_getElem_cons (by simpa using hlt), Array.getElem_toList]
+    simp only [submitList, hsubmit]
+    exact ih
+  case case3 s index out hge =>
+    have : reqs.toList.drop index = [] :=
+      List.drop_eq_nil_iff.mpr (by simpa using hge)
+    simp [submitList, this]
+
+def submitAll (s : State) (reqs : @& Array Request) :
+    Except PgError (State × ByteArray) :=
+  submitArray s reqs 0 ByteArray.empty
+
+namespace MachineSubmitBenchmark
+
+/-- Exact production seam for the focused array-submission differential. -/
+@[noinline] def submitCandidate (s : State) (reqs : @& Array Request) :
+    Except PgError (State × ByteArray) :=
+  submitAll s reqs
+
+end MachineSubmitBenchmark
 
 /-!
 ### Machine invariant
@@ -1265,6 +1304,8 @@ theorem submitAll_wellFormed {s : State} {reqs : Array Request} {s' : State}
     {out : ByteArray} (hwf : s.WellFormed) (h : submitAll s reqs = .ok (s', out)) :
     s'.WellFormed := by
   unfold submitAll at h
+  rw [submitArray_eq_submitList_drop] at h
+  simp only [List.drop_zero] at h
   exact submitList_wf hwf h
 
 /-- A failed `submitAll` is the rejection of the first offending request:
@@ -1273,6 +1314,8 @@ theorem submitAll_error_rejection {s : State} {reqs : Array Request} {e : PgErro
     (h : submitAll s reqs = .error e) :
     e = .rejectedAborted ∨ ∃ why, e = .rejectedInvalid why := by
   unfold submitAll at h
+  rw [submitArray_eq_submitList_drop] at h
+  simp only [List.drop_zero] at h
   revert h
   have go : ∀ {l : List Request} {s₀ : State} {out : ByteArray},
       submitList s₀ l out = .error e →
