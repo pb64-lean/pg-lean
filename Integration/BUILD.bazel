@@ -53,6 +53,15 @@ lean_binary(
     deps = ["//Pg:connection"],
 )
 
+# Focused, opt-in differential/counter harness for request-to-routing admission.
+lean_binary(
+    name = "request_admission_bench",
+    testonly = True,
+    srcs = ["RequestAdmissionBench.lean"],
+    tags = ["manual"],
+    deps = ["//Pg:connection"],
+)
+
 # Focused, opt-in lifecycle/counter harness for the promises and pending-call
 # representation used by ordinary and retained-span executions.
 lean_binary(

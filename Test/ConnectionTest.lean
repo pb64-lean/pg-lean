@@ -862,6 +862,32 @@ private def spanRouteModelChecks : IO Unit := do
 /-- Exact connection-shell queue regressions: ordered coalesced completion,
 cursor-prefix exclusion on fatal detachment, and the closing final-drain edge. -/
 def connectionQueueChecks : IO Unit := do
+  let requestKindsFixture : Array Machine.Request := #[
+    .simpleQuery "SELECT 1",
+    .parse "statement" "SELECT $1" #[23],
+    .bind "portal" "statement" #[0] #[none] #[0],
+    .describeStatement "statement",
+    .describePortal "portal",
+    .execute "portal" 0,
+    .closeStatement "statement",
+    .closePortal "portal",
+    .flush,
+    .sync,
+    .copyData "copy".toUTF8,
+    .copyDone,
+    .copyFail "failed",
+    .terminate]
+  let referenceTags := ConnectionQueueBenchmark.routeRequestsReference
+    37 requestKindsFixture
+  let candidateTags := ConnectionQueueBenchmark.routeRequestsCandidate
+    37 requestKindsFixture
+  expect (candidateTags == referenceTags &&
+      candidateTags.all (fun tagged => tagged.owner == 37) &&
+      Machine.eraseOwners candidateTags == [
+        .simpleQuery, .parse, .bind, .describeStatement, .describePortal,
+        .execute, .close, .close, .sync])
+    "direct request routing changed operation tags or owner order"
+
   let depth := 6
   let machine := (Machine.start { user := "connection-queue-test" }).1
   let routedMachine := { machine with txStatus := .idle }

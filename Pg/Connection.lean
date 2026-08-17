@@ -399,6 +399,9 @@ private partial def recvTransport (socket : TCP.Socket.Client)
       if plaintext.isEmpty then recvTransport socket tls else pure (some plaintext)
     | none => pure none
 
+/-- Mirror the response-bearing cases admitted by `Machine.submit`: control
+messages have no routing entry. Keep this exhaustive match and the
+all-constructors differential fixture in sync with `Machine.Request`. -/
 private def requestOpKind? : Machine.Request → Option Machine.OpKind
   | .simpleQuery _ => some .simpleQuery
   | .parse .. => some .parse
@@ -409,6 +412,28 @@ private def requestOpKind? : Machine.Request → Option Machine.OpKind
   | .closeStatement _ | .closePortal _ => some .close
   | .sync => some .sync
   | .flush | .copyData _ | .copyDone | .copyFail _ | .terminate => none
+
+private def appendRequestRoutingLoop (reqs : @& Array Machine.Request)
+    (owner : Machine.OwnerId) (index : Nat)
+    (routing : CursorQueue Machine.TaggedOp) : CursorQueue Machine.TaggedOp :=
+  if indexBound : index < reqs.size then
+    let next := match requestOpKind? reqs[index] with
+      | none => routing
+      | some kind => routing.push { owner, kind }
+    appendRequestRoutingLoop reqs owner (index + 1) next
+  else
+    routing
+termination_by reqs.size - index
+decreasing_by omega
+
+/-- Append the validated request batch directly to the owner-routing queue.
+Keeping the requests in their source array avoids materializing an
+intermediate list of operation kinds and then rewriting that list into tagged
+operations immediately before the queue fold. -/
+@[inline] private def appendRequestRouting (routing : CursorQueue Machine.TaggedOp)
+    (owner : Machine.OwnerId) (reqs : @& Array Machine.Request) :
+    CursorQueue Machine.TaggedOp :=
+  appendRequestRoutingLoop reqs owner 0 routing
 
 private structure CompletionAction where
   promise : IO.Promise (Except Error (Array Machine.Event))
@@ -1582,7 +1607,23 @@ private def isRunControl : Machine.Request → Bool
   | .flush | .copyData _ | .copyDone | .copyFail _ | .terminate => true
   | _ => false
 
-private def validateRun (reqs : Array Machine.Request) : Except Error (List Machine.OpKind) := do
+private def validateRunPrefix (reqs : @& Array Machine.Request)
+    (limit index : Nat) (limitBound : limit ≤ reqs.size) : Except Error Unit :=
+  if indexBound : index < limit then do
+    have requestBound : index < reqs.size :=
+      Nat.lt_of_lt_of_le indexBound limitBound
+    let req := reqs[index]
+    if isBoundary req then
+      throw (rejected "run does not allow requests after a response boundary")
+    if isRunControl req then
+      throw (rejected "run does not accept COPY, Flush, or Terminate control requests")
+    validateRunPrefix reqs limit (index + 1) limitBound
+  else
+    pure ()
+termination_by limit - index
+decreasing_by omega
+
+private def validateRun (reqs : Array Machine.Request) : Except Error Unit := do
   if reqs.isEmpty then
     throw (rejected "run needs a non-empty request batch")
   if reqs.size > 1024 then
@@ -1591,11 +1632,7 @@ private def validateRun (reqs : Array Machine.Request) : Except Error (List Mach
     | throw (rejected "run needs a non-empty request batch")
   unless isBoundary final do
     throw (rejected "run needs a final sync or simpleQuery boundary")
-  for req in reqs.extract 0 (reqs.size - 1) do
-    if isBoundary req then
-      throw (rejected "run does not allow requests after a response boundary")
-    if isRunControl req then
-      throw (rejected "run does not accept COPY, Flush, or Terminate control requests")
+  validateRunPrefix reqs (reqs.size - 1) 0 (Nat.sub_le _ _)
   if isRunControl final then
     throw (rejected "run does not accept COPY, Flush, or Terminate control requests")
   -- A simple query must be the entire batch.  Extended-protocol error
@@ -1608,20 +1645,43 @@ private def validateRun (reqs : Array Machine.Request) : Except Error (List Mach
   if (final matches Machine.Request.simpleQuery _) && reqs.size != 1 then
     throw (rejected
       "run does not allow extended requests before a simpleQuery boundary; end extended batches with sync")
-  pure (reqs.toList.filterMap requestOpKind?)
+  pure ()
+
+end Connection
+
+namespace ConnectionQueueBenchmark
+
+/-- Logical pre-fusion request tagging retained only for differential tests
+and the focused counter harness. -/
+@[noinline] def routeRequestsReference (owner : Machine.OwnerId)
+    (reqs : Array Machine.Request) : List Machine.TaggedOp :=
+  let kinds := reqs.toList.filterMap requestOpKind?
+  let tagged := kinds.map fun kind => ({ owner, kind } : Machine.TaggedOp)
+  (appendRouting {} tagged).toList
+
+/-- Exact production request-to-routing append, projected to a list after the
+measured work so tests can compare logical order. -/
+@[noinline] def routeRequestsCandidate (owner : Machine.OwnerId)
+    (reqs : Array Machine.Request) : List Machine.TaggedOp :=
+  (appendRequestRouting {} owner reqs).toList
+
+end ConnectionQueueBenchmark
+
+namespace Connection
 
 private inductive CoordinatorResult (α : Type) where
   | rejected (error : Error)
   | failed (error : Error) (calls : Array PendingCall)
   | ok (value : α)
 
+set_option compiler.small 11 in
 private def submitBatch (conn : Connection) (reqs : Array Machine.Request)
     (exclusive : Bool := false)
     (copyStarted : Option (IO.Promise (Except Error Machine.CopyInfo)) := none)
     (copyData : Option (Std.CloseableChannel ByteArray) := none) :
     IO (Except Error PendingCall) := do
-  let kinds ← match validateRun reqs with
-    | .ok kinds => pure kinds
+  match validateRun reqs with
+    | .ok () => pure ()
     | .error e => return .error e
   let completion : IO.Promise CallResult ← IO.Promise.new
   let submitted : CoordinatorResult PendingCall ← conn.state.atomically do
@@ -1636,7 +1696,6 @@ private def submitBatch (conn : Connection) (reqs : Array Machine.Request)
         | .error e => pure (.rejected (.rejected e))
         | .ok (machine, bytes) =>
           let owner := st.nextOwner
-          let tagged := kinds.map fun kind => ({ owner, kind } : Machine.TaggedOp)
           let call := PendingCall.ordinary owner completion copyStarted copyData
           -- Admission order, owner order, and writer-queue order are one
           -- transaction.  `trySend` is nonblocking, so no peer wait occurs
@@ -1649,7 +1708,7 @@ private def submitBatch (conn : Connection) (reqs : Array Machine.Request)
             modifyGet fun current =>
               (.ok call, { current with
                 machine
-                routing := appendRouting current.routing tagged
+                routing := appendRequestRouting current.routing owner reqs
                 pending := current.pending.push call
                 nextOwner := owner + 1
                 exclusiveOwner := if exclusive then some owner else none })
@@ -1660,13 +1719,14 @@ private def submitBatch (conn : Connection) (reqs : Array Machine.Request)
     pure (.error e)
   | .ok call => pure (.ok call)
 
+set_option compiler.small 11 in
 /-- Span-retaining admission is separate from ordinary/COPY admission so each
 call allocates exactly its selected completion promise and the queued call is
 the completion-mode tag itself, rather than a wrapper around another sum. -/
 private def submitSpanBatch (conn : Connection) (reqs : Array Machine.Request) :
     IO (Except Error PendingCall) := do
-  let kinds ← match validateRun reqs with
-    | .ok kinds => pure kinds
+  match validateRun reqs with
+    | .ok () => pure ()
     | .error e => return .error e
   let completion : IO.Promise SpanCallResult ← IO.Promise.new
   let submitted : CoordinatorResult PendingCall ← conn.state.atomically do
@@ -1681,7 +1741,6 @@ private def submitSpanBatch (conn : Connection) (reqs : Array Machine.Request) :
         | .error e => pure (.rejected (.rejected e))
         | .ok (machine, bytes) =>
           let owner := st.nextOwner
-          let tagged := kinds.map fun kind => ({ owner, kind } : Machine.TaggedOp)
           let call := PendingCall.spans owner completion
           match ← enqueueApplicationLocked conn bytes with
           | .error error =>
@@ -1691,7 +1750,7 @@ private def submitSpanBatch (conn : Connection) (reqs : Array Machine.Request) :
             modifyGet fun current =>
               (.ok call, { current with
                 machine
-                routing := appendRouting current.routing tagged
+                routing := appendRequestRouting current.routing owner reqs
                 pending := current.pending.push call
                 nextOwner := owner + 1 })
   match submitted with
