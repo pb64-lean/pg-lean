@@ -771,6 +771,63 @@ actions for differential tests and the manual benchmark. -/
   let (next, actions) := routeSpanEvents input events
   { elapsedNs := 0, next, actions := summarizeActions actions }
 
+/-!
+The pending-call lifecycle benchmark needs the exact production router and
+promise-resolution effects, but constructing a synthetic `Connection` would
+also benchmark channels, close promises, and socket state.  This narrow seam
+is intentionally separate from every production call path: it routes one
+owned state, resolves only the completion actions that the supplied terminal
+events produced, and exposes scalar validation counters.  Fixture
+construction, awaiting, repetition, checksums, and reporting stay in
+`Integration`.
+-/
+
+structure PendingCallLifecycleSample where
+  next : ConnState
+  ordinaryCompletions : Nat
+  spanCompletions : Nat
+  eventCount : Nat
+  rowCount : Nat
+  sideActions : Nat
+
+/-- Route terminal events through the exact production span router and apply
+the ordinary/span completion promise effects.  Benchmark fixtures contain no
+COPY or connection-global side actions; their counts are returned so the
+harness can reject an accidental shape change. -/
+@[noinline] def routeResolvePendingCalls (ownedState : ConnState)
+    (events : Array Machine.SpanEvent) : IO PendingCallLifecycleSample := do
+  let (next, actions) := routeSpanEvents ownedState events
+  let mut ordinaryCompletions := 0
+  let mut spanCompletions := 0
+  let mut eventCount := 0
+  let mut rowCount := 0
+  if let some action := actions.firstCompletion then
+    discard <| action.promise.resolve action.result
+    ordinaryCompletions := ordinaryCompletions + 1
+    if let .ok completedEvents := action.result then
+      eventCount := eventCount + completedEvents.size
+  for action in actions.moreCompletions do
+    discard <| action.promise.resolve action.result
+    ordinaryCompletions := ordinaryCompletions + 1
+    if let .ok completedEvents := action.result then
+      eventCount := eventCount + completedEvents.size
+  for action in actions.spanCompletions do
+    discard <| action.promise.resolve action.result
+    spanCompletions := spanCompletions + 1
+    if let .ok payload := action.result then
+      eventCount := eventCount + payload.events.size
+      rowCount := rowCount + payload.rows.size
+  let sideActions := actions.copyStarts.size + actions.copyData.size +
+    actions.closeCopyData.size + actions.notices.size +
+    actions.notifications.size + (if actions.resolveDrained then 1 else 0)
+  pure {
+    next
+    ordinaryCompletions
+    spanCompletions
+    eventCount
+    rowCount
+    sideActions }
+
 private def copyArray (xs : Array α) : Array α :=
   xs.foldl (fun copy x => copy.push x) #[]
 
@@ -850,6 +907,83 @@ Consumed cursor prefixes must not escape into the returned caller array. -/
 def detachPending (st : ConnState) : FailureSnapshot :=
   let (calls, next) := detachFailure st
   { calls, next }
+
+/-!
+The delayed-action regression holds successful prefix actions across the exact
+fatal suffix detachment.  Resolving the detached suffix first makes the
+ownership obligation observable: the later successful resolution can work
+only if `RouteActions` retained the completed prefix promise before its
+physical pending slot was cleared.
+-/
+
+structure DelayedActionLifecycleSample where
+  next : ConnState
+  detachedOwners : Array Machine.OwnerId
+  detachedOrdinaryResolutions : Nat
+  detachedSpanResolutions : Nat
+  delayedOrdinaryCompletions : Nat
+  delayedSpanCompletions : Nat
+  delayedEventCount : Nat
+  delayedRowCount : Nat
+  sideActions : Nat
+
+/-- Route and hold a successful caller prefix, detach the remaining live
+suffix through the exact fatal-state transition, resolve every suffix promise
+with `error`, and only then resolve the held successful actions.  Callers keep
+their own promise references and can inspect the resulting values after this
+function returns. -/
+@[noinline] def resolveDelayedActionsAfterFailure (ownedState : ConnState)
+    (successfulPrefix : Array Machine.SpanEvent) (error : Error) :
+    IO DelayedActionLifecycleSample := do
+  let (routed, actions) := routeSpanEvents ownedState successfulPrefix
+  let (calls, next) := detachFailure routed
+  let mut detachedOwners := #[]
+  let mut detachedOrdinaryResolutions := 0
+  let mut detachedSpanResolutions := 0
+  for call in calls do
+    detachedOwners := detachedOwners.push call.owner
+    discard <| call.completion.resolve (.error error)
+    detachedOrdinaryResolutions := detachedOrdinaryResolutions + 1
+    if let some promise := call.spanCompletion then
+      discard <| promise.resolve (.error error)
+      detachedSpanResolutions := detachedSpanResolutions + 1
+    if let some promise := call.copyStarted then
+      discard <| promise.resolve (.error error)
+    if let some channel := call.copyData then
+      discard <| channel.close.toBaseIO
+  let mut delayedOrdinaryCompletions := 0
+  let mut delayedSpanCompletions := 0
+  let mut delayedEventCount := 0
+  let mut delayedRowCount := 0
+  if let some action := actions.firstCompletion then
+    discard <| action.promise.resolve action.result
+    delayedOrdinaryCompletions := delayedOrdinaryCompletions + 1
+    if let .ok completedEvents := action.result then
+      delayedEventCount := delayedEventCount + completedEvents.size
+  for action in actions.moreCompletions do
+    discard <| action.promise.resolve action.result
+    delayedOrdinaryCompletions := delayedOrdinaryCompletions + 1
+    if let .ok completedEvents := action.result then
+      delayedEventCount := delayedEventCount + completedEvents.size
+  for action in actions.spanCompletions do
+    discard <| action.promise.resolve action.result
+    delayedSpanCompletions := delayedSpanCompletions + 1
+    if let .ok payload := action.result then
+      delayedEventCount := delayedEventCount + payload.events.size
+      delayedRowCount := delayedRowCount + payload.rows.size
+  let sideActions := actions.copyStarts.size + actions.copyData.size +
+    actions.closeCopyData.size + actions.notices.size +
+    actions.notifications.size + (if actions.resolveDrained then 1 else 0)
+  pure {
+    next
+    detachedOwners
+    detachedOrdinaryResolutions
+    detachedSpanResolutions
+    delayedOrdinaryCompletions
+    delayedSpanCompletions
+    delayedEventCount
+    delayedRowCount
+    sideActions }
 
 end ConnectionQueueBenchmark
 

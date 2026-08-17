@@ -67,6 +67,12 @@ lean_test(
 )
 
 lean_test(
+    name = "pg_pending_lifecycle_test",
+    srcs = ["PendingLifecycleTest.lean"],
+    deps = ["//Pg:connection"],
+)
+
+lean_test(
     name = "pg_pool_test",
     srcs = ["PoolTest.lean"],
     deps = [

@@ -53,6 +53,16 @@ lean_binary(
     deps = ["//Pg:connection"],
 )
 
+# Focused, opt-in lifecycle/counter harness for the promises and pending-call
+# representation used by ordinary and retained-span executions.
+lean_binary(
+    name = "pending_call_bench",
+    testonly = True,
+    srcs = ["PendingCallBench.lean"],
+    tags = ["manual"],
+    deps = ["//Pg:connection"],
+)
+
 # Focused, opt-in benchmark for stepping a whole completed backend-frame array
 # through the ordinary and retained-span machine feed paths.
 lean_binary(

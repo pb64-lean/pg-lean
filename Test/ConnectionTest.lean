@@ -584,14 +584,37 @@ private def pendingLifecycleFatalCase (modes : Array PendingLifecycleMode)
     | .error error =>
       throw (IO.userError s!"{label}: prefix call {index}: {toString error}")
   if successfulPrefix > 0 && successfulPrefix < modes.size then
-    let snapshot ← conn.state.atomically get
-    expect (snapshot.pending.head == successfulPrefix &&
-        snapshot.pending.size == modes.size - successfulPrefix)
-      s!"{label}: completed prefix was not advanced before fatal detach"
-    for index in [0:successfulPrefix] do
-      expect (snapshot.pending.data[index]?.map (fun call => call.owner) ==
-          some snapshot.clearedCall.owner)
-        s!"{label}: consumed slot {index} did not contain the cleared tombstone"
+    try
+      let snapshot ← conn.state.atomically get
+      expect (snapshot.pending.head == successfulPrefix &&
+          snapshot.pending.size == modes.size - successfulPrefix)
+        s!"{label}: completed prefix was not advanced before fatal detach"
+      for index in [0:successfulPrefix] do
+        let some cleared := snapshot.pending.data[index]?
+          | throw (IO.userError s!"{label}: consumed slot {index} disappeared")
+        expect (cleared.owner == snapshot.clearedCall.owner)
+          s!"{label}: consumed slot {index} did not contain the tombstone owner"
+        match modes[index]! with
+        | .spans =>
+          expect cleared.spanCompletion.isNone
+            s!"{label}: consumed span slot {index} retained its completion"
+        | .ordinary =>
+          expect (cleared.spanCompletion.isNone && cleared.copyStarted.isNone &&
+              cleared.copyData.isNone)
+            s!"{label}: consumed ordinary slot {index} retained caller-only resources"
+      let detached := ConnectionQueueBenchmark.detachPending snapshot
+      expect (detached.calls.size == modes.size - successfulPrefix)
+        s!"{label}: fatal detachment did not select the live suffix"
+      let ownerBase := if modes.any (fun mode => mode == .spans) then 1 else 0
+      for offset in [0:detached.calls.size] do
+        let some call := detached.calls[offset]?
+          | throw (IO.userError s!"{label}: detached suffix omitted call {offset}")
+        expect (call.owner == ownerBase + successfulPrefix + offset &&
+            call.spanCompletion.isSome == (modes[successfulPrefix + offset]! == .spans))
+          s!"{label}: detached suffix call {offset} changed owner or mode"
+    catch error =>
+      discard <| releaseFatal.resolve ()
+      throw error
   discard <| releaseFatal.resolve ()
   for index in [successfulPrefix:modes.size] do
     match ← runAsync (Async.ofAsyncTask tasks[index]!) with
@@ -608,13 +631,15 @@ private def pendingLifecycleFatalCase (modes : Array PendingLifecycleMode)
 
 /-- Freeze the fatal completion lifecycle before PendingCall's completion
 representation changes: a lone span call and a mixed four-call suffix must
-all receive the same fatal error, while a completion action already moved out
-of the queue survives clearing and is never failed a second time. -/
+all receive the same fatal error, while a successfully resolved prefix is
+cleared exactly and excluded from later fatal detachment. -/
 def pendingLifecycleFailureChecks : IO Unit := do
   pendingLifecycleFatalCase #[.spans] 0 "pending lifecycle depth 1 span"
   pendingLifecycleFatalCase #[.spans, .ordinary, .spans, .ordinary] 1
     "pending lifecycle depth 4 span first"
-  pendingLifecycleFatalCase #[.ordinary, .spans, .ordinary, .spans] 1
+  -- Complete two callers in the reverse order so clearing a multi-slot prefix
+  -- is covered in addition to the one-slot span-first case.
+  pendingLifecycleFatalCase #[.ordinary, .spans, .ordinary, .spans] 2
     "pending lifecycle depth 4 ordinary first"
 
 private def materializedSpanRows (rows : Array DataRowSpans) :
