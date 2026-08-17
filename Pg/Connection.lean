@@ -640,12 +640,20 @@ benchmark namespace until its differential and counter gates pass.  Production
 continues to call `routeSpanEvents` above.
 
 Only an ordinary event can advance `pending`, so a scalar disposition remains
-valid across consecutive DataRows.  Recompute it after every ordinary event;
-do not retain the `PendingCall` or either promise across the consuming state
+valid across consecutive DataRows.  Keep the cache unknown initially and
+invalidate it after every ordinary event, then resolve it lazily at the next
+DataRow.  This avoids adding pending-queue probes to rowless event batches.  Do
+not retain the `PendingCall` or either promise across the consuming state
 update.
 -/
 
 private inductive SpanRowDisposition where
+  | noCaller
+  | materialize
+  | retain
+
+private inductive CachedSpanRowDisposition where
+  | unknown
   | noCaller
   | materialize
   | retain
@@ -667,7 +675,7 @@ private inductive SpanRowDisposition where
 private structure SpanRouteCandidateState where
   st : ConnState
   actions : RouteActions
-  disposition : SpanRowDisposition
+  disposition : CachedSpanRowDisposition
 
 @[inline] private def routeSpanEventCandidate (acc : SpanRouteCandidateState)
     (spanEvent : Machine.SpanEvent) : SpanRouteCandidateState :=
@@ -675,15 +683,28 @@ private structure SpanRouteCandidateState where
   | .event ev =>
     let routed := routeEvent acc.st acc.actions ev
     let st := routed.1
-    { st, actions := routed.2, disposition := spanRowDisposition st }
+    { st, actions := routed.2, disposition := .unknown }
   | .dataRow row =>
-    { acc with st := routeSpanRowCandidate acc.st acc.disposition row }
+    match acc.disposition with
+    | .unknown =>
+      match spanRowDisposition acc.st with
+      | .noCaller => { acc with disposition := .noCaller }
+      | .materialize => { acc with
+          st := routeSpanRowCandidate acc.st .materialize row
+          disposition := .materialize }
+      | .retain => { acc with
+          st := routeSpanRowCandidate acc.st .retain row
+          disposition := .retain }
+    | .noCaller => acc
+    | .materialize =>
+      { acc with st := routeSpanRowCandidate acc.st .materialize row }
+    | .retain =>
+      { acc with st := routeSpanRowCandidate acc.st .retain row }
 
 private def routeSpanEventsCandidate (initial : ConnState)
     (events : Array Machine.SpanEvent) : ConnState × RouteActions := Id.run do
-  let disposition := spanRowDisposition initial
   let mut acc : SpanRouteCandidateState := {
-    st := initial, actions := {}, disposition }
+    st := initial, actions := {}, disposition := .unknown }
   for spanEvent in events do
     acc := routeSpanEventCandidate acc spanEvent
   return finishRouting acc.st acc.actions

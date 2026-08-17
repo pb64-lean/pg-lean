@@ -554,6 +554,17 @@ private def spanRouteRows (labelPrefix : String) (count : Nat) : Array Machine.S
         if index % 3 == 0 then none else some (ascii s!"value-{index}")])
     return events
 
+private def spanRouteEventHeavyRows (labelPrefix : String) (count : Nat) :
+    Array Machine.SpanEvent := Id.run do
+  let mut events := Array.emptyWithCapacity (count * 2)
+  let mut index := 0
+  for row in spanRouteRows labelPrefix count do
+    events := events.push (.event (.parameterStatus
+      "span_route_model" s!"before-row-{index}"))
+    events := events.push row
+    index := index + 1
+  return events
+
 private def taggedOps (owner : Machine.OwnerId) (retainSpans : Bool) :
     List Machine.TaggedOp :=
   if retainSpans then
@@ -635,33 +646,66 @@ private def spanRouteModelChecks : IO Unit := do
       emptyState.activeEvents.isEmpty && emptyState.activeSpanRows.isEmpty)
     "no-caller span routing changed or mutated the shared input"
 
+  -- Event-only batches must preserve the pending caller and active
+  -- accumulators.  The lazy candidate leaves its disposition unresolved, so
+  -- these events do not add a pending-queue lookup solely for the cache.
+  let rowlessCall ← makePendingCall 0 true
+  let rowlessState : ConnState := {
+    machine
+    routing := ({} : CursorQueue Machine.TaggedOp).push {
+      owner := 0, kind := .simpleQuery }
+    pending := ({} : CursorQueue PendingCall).push rowlessCall
+    clearedCall }
+  let rowlessEvents : Array Machine.SpanEvent := #[
+    .event (.parameterStatus "span_route_model" "rowless"),
+    .event (.notice { fields := #[(UInt8.ofNat 77, "rowless notice")] }),
+    .event (.notification 7 "span_route_model" "rowless")]
+  let rowlessReference := ConnectionQueueBenchmark.routeSpansReference
+    rowlessState routedMachine rowlessEvents
+  let rowlessCandidate := ConnectionQueueBenchmark.routeSpansCandidate
+    rowlessState routedMachine rowlessEvents
+  expectSpanRouteSamplesEqual rowlessReference rowlessCandidate "rowless-events"
+  expect (rowlessReference.next.pending.size == 1 &&
+      rowlessReference.next.routing.size == 1 &&
+      rowlessReference.next.activeEvents.isEmpty &&
+      rowlessReference.next.activeSpanRows.isEmpty &&
+      rowlessReference.actions.notices == 1 &&
+      rowlessReference.actions.notifications == 1)
+    "rowless events changed caller routing or action counts"
+
   -- A retained external snapshot must take the ordinary COW path without
   -- mutating its active accumulator. Exercise both destinations because the
   -- candidate's consuming helper has a separate structure-update arm for each.
+  -- The event-heavy form invalidates and lazily resolves the cache before every
+  -- row.
   for retainSpans in #[true, false] do
-    let call ← makePendingCall 0 retainSpans
-    let sharedState : ConnState := {
-      machine
-      routing := ({} : CursorQueue Machine.TaggedOp).push {
-        owner := 0, kind := .simpleQuery }
-      pending := ({} : CursorQueue PendingCall).push call
-      clearedCall
-      activeEvents := if retainSpans then #[] else #[.commandComplete "seed"]
-      activeSpanRows := if retainSpans then
-        #[DataRowSpans.ofCells #[some (ascii "seed")]] else #[] }
-    let rows := spanRouteRows "shared" 2
-    let reference := ConnectionQueueBenchmark.routeSpansReference
-      sharedState routedMachine rows
-    let candidate := ConnectionQueueBenchmark.routeSpansCandidate
-      sharedState routedMachine rows
-    let label := if retainSpans then "shared-retained" else "shared-ordinary"
-    expectSpanRouteSamplesEqual reference candidate label
-    expect (sharedState.activeEvents.size == (if retainSpans then 0 else 1) &&
-        sharedState.activeSpanRows.size == (if retainSpans then 1 else 0))
-      s!"{label}: routing mutated the retained input snapshot"
-    expect (reference.next.activeEvents.size == (if retainSpans then 0 else 3) &&
-        reference.next.activeSpanRows.size == (if retainSpans then 3 else 0))
-      s!"{label}: routed rows did not extend the copied accumulator"
+    for eventHeavy in #[false, true] do
+      let call ← makePendingCall 0 retainSpans
+      let sharedState : ConnState := {
+        machine
+        routing := ({} : CursorQueue Machine.TaggedOp).push {
+          owner := 0, kind := .simpleQuery }
+        pending := ({} : CursorQueue PendingCall).push call
+        clearedCall
+        activeEvents := if retainSpans then #[] else #[.commandComplete "seed"]
+        activeSpanRows := if retainSpans then
+          #[DataRowSpans.ofCells #[some (ascii "seed")]] else #[] }
+      let rows := if eventHeavy then
+        spanRouteEventHeavyRows "shared" 2 else spanRouteRows "shared" 2
+      let reference := ConnectionQueueBenchmark.routeSpansReference
+        sharedState routedMachine rows
+      let candidate := ConnectionQueueBenchmark.routeSpansCandidate
+        sharedState routedMachine rows
+      let mode := if retainSpans then "retained" else "ordinary"
+      let shape := if eventHeavy then "event-heavy" else "consecutive"
+      let label := s!"shared-{mode}-{shape}"
+      expectSpanRouteSamplesEqual reference candidate label
+      expect (sharedState.activeEvents.size == (if retainSpans then 0 else 1) &&
+          sharedState.activeSpanRows.size == (if retainSpans then 1 else 0))
+        s!"{label}: routing mutated the retained input snapshot"
+      expect (reference.next.activeEvents.size == (if retainSpans then 0 else 3) &&
+          reference.next.activeSpanRows.size == (if retainSpans then 3 else 0))
+        s!"{label}: routed rows did not extend the copied accumulator"
 
 /-- Exact connection-shell queue regressions: ordered coalesced completion,
 cursor-prefix exclusion on fatal detachment, and the closing final-drain edge. -/

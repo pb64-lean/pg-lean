@@ -4,16 +4,17 @@ import Pg.Connection
 # PostgreSQL retained-row connection routing benchmark
 
 Compares the unchanged `routeSpanEvents` production path with the test-only
-scalar row-disposition model.  Each measured iteration routes a consecutive
-row batch to one already-pending caller, consumes the resulting row/event
-count in a checksum, and resets only the active accumulator.  Queue and promise
-construction, one-shot differential validation, and warmup happen before the
-selected repeated loop.
+lazy scalar row-disposition model.  Each measured iteration routes an event
+batch to one already-pending caller, consumes the resulting row/event count in
+a checksum, and resets only the active accumulator.  Queue and promise
+construction, one-shot differential validation, and selected-mode warmup
+happen before the selected repeated loop.
 
 The retained cases isolate the production `executeSpans` destination.  The
 ordinary cases guard materialization behavior and one-row overhead.  Exact
-mixed-owner cache invalidation is covered by `pg_connection_test` rather than
-folded into this focused counter loop.
+mixed-owner cache invalidation is covered by `pg_connection_test`.  Rowless
+controls ensure lazy caching adds no pending-queue probe to an event-only batch;
+event-heavy controls invalidate the cache before every DataRow.
 -/
 
 open Pg
@@ -38,7 +39,23 @@ private def makeEvents (rowCount : Nat) : Array Machine.SpanEvent := Id.run do
     events := events.push (.dataRow (makeRow index))
   return events
 
-private def makeFixture (label : String) (rowCount : Nat) (retainSpans : Bool) :
+private def makeStatusEvents (eventCount : Nat) : Array Machine.SpanEvent := Id.run do
+  let mut events := Array.emptyWithCapacity eventCount
+  for index in [0:eventCount] do
+    events := events.push (.event (.parameterStatus
+      "span_route_benchmark" s!"status-{index}"))
+  return events
+
+private def makeEventHeavyEvents (rowCount : Nat) : Array Machine.SpanEvent := Id.run do
+  let mut events := Array.emptyWithCapacity (rowCount * 2)
+  for index in [0:rowCount] do
+    events := events.push (.event (.parameterStatus
+      "span_route_benchmark" s!"before-row-{index}"))
+    events := events.push (.dataRow (makeRow index))
+  return events
+
+private def makeFixtureWithEvents (label : String) (events : Array Machine.SpanEvent)
+    (expectedRows : Nat) (retainSpans : Bool) :
     IO Fixture := do
   let machine := (Machine.start { user := "span-route-benchmark" }).1
   let routedMachine := { machine with txStatus := .idle }
@@ -61,9 +78,13 @@ private def makeFixture (label : String) (rowCount : Nat) (retainSpans : Bool) :
     label := label
     state := state
     routedMachine := routedMachine
-    events := makeEvents rowCount
-    expectedRows := rowCount
+    events := events
+    expectedRows := expectedRows
     retainSpans := retainSpans }
+
+private def makeFixture (label : String) (rowCount : Nat) (retainSpans : Bool) :
+    IO Fixture :=
+  makeFixtureWithEvents label (makeEvents rowCount) rowCount retainSpans
 
 private def fixture (name : String) : IO (Option Fixture) :=
   match name with
@@ -71,6 +92,16 @@ private def fixture (name : String) : IO (Option Fixture) :=
   | "retained_55" => some <$> makeFixture name 55 true
   | "ordinary_1" => some <$> makeFixture name 1 false
   | "ordinary_55" => some <$> makeFixture name 55 false
+  | "rowless_1" => some <$> makeFixtureWithEvents name (makeStatusEvents 1) 0 true
+  | "rowless_55" => some <$> makeFixtureWithEvents name (makeStatusEvents 55) 0 true
+  | "retained_event_heavy_1" =>
+    some <$> makeFixtureWithEvents name (makeEventHeavyEvents 1) 1 true
+  | "retained_event_heavy_55" =>
+    some <$> makeFixtureWithEvents name (makeEventHeavyEvents 55) 55 true
+  | "ordinary_event_heavy_1" =>
+    some <$> makeFixtureWithEvents name (makeEventHeavyEvents 1) 1 false
+  | "ordinary_event_heavy_55" =>
+    some <$> makeFixtureWithEvents name (makeEventHeavyEvents 55) 55 false
   | _ => pure none
 
 @[inline] private def sampleDigest (sample : @& ConnectionQueueBenchmark.RouteSample) : Nat :=
@@ -153,21 +184,26 @@ def main (args : List String) : IO Unit := do
       pure (mode, fixtureName, ← parsePositive "iterations" iterations)
     | _ => throw (IO.userError <|
         "usage: span_route_bench (reference|candidate) " ++
-          "(retained_1|retained_55|ordinary_1|ordinary_55) iterations")
+          "(retained_1|retained_55|ordinary_1|ordinary_55|" ++
+          "rowless_1|rowless_55|retained_event_heavy_1|" ++
+          "retained_event_heavy_55|ordinary_event_heavy_1|" ++
+          "ordinary_event_heavy_55) iterations")
   let some fixture ← fixture fixtureName
     | throw (IO.userError s!"unknown fixture: {fixtureName}")
+  unless mode == "reference" || mode == "candidate" do
+    throw (IO.userError "mode must be reference or candidate")
   let digest ← validateFixture fixture
   let warmupIterations := Nat.min iterations 100
   let warmupExpected := digest * warmupIterations
-  unless runReference fixture warmupIterations == warmupExpected &&
-      runCandidate fixture warmupIterations == warmupExpected do
+  let warmupChecksum := match mode with
+    | "reference" => runReference fixture warmupIterations
+    | _ => runCandidate fixture warmupIterations
+  unless warmupChecksum == warmupExpected do
     throw (IO.userError s!"{fixtureName}: warmup checksum mismatch")
   let checksum := match mode with
     | "reference" => runReference fixture iterations
     | "candidate" => runCandidate fixture iterations
     | _ => 0
-  unless mode == "reference" || mode == "candidate" do
-    throw (IO.userError "mode must be reference or candidate")
   let expected := digest * iterations
   unless checksum == expected do
     throw (IO.userError s!"checksum {checksum} != expected {expected}")
