@@ -3,12 +3,12 @@ import Pg.Connection
 /-!
 # PostgreSQL retained-row connection routing benchmark
 
-Compares the unchanged `routeSpanEvents` production path with the test-only
-lazy scalar row-disposition model.  Each measured iteration routes an event
-batch to one already-pending caller, consumes the resulting row/event count in
-a checksum, and resets only the active accumulator.  Queue and promise
-construction, one-shot differential validation, and selected-mode warmup
-happen before the selected repeated loop.
+Compares the logical pre-optimization router with the exact production
+native-index scalar row-disposition path.  Each measured iteration routes an
+event batch to one already-pending caller, consumes the resulting row/event
+count in a checksum, and resets only the active accumulator.  Queue and
+promise construction, one-shot differential validation, and selected-mode
+warmup happen before the selected repeated loop.
 
 The retained cases isolate the production `executeSpans` destination.  The
 ordinary cases guard materialization behavior and one-row overhead.  Exact

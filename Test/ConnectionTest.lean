@@ -586,8 +586,8 @@ private def ownerSpanEvents (owner : Machine.OwnerId) (retainSpans : Bool)
   events := events.push (.event (.ready .idle))
   return events
 
-/-- Differential model checks for the proposed scalar row-disposition cache.
-The production router remains the reference implementation. -/
+/-- Differential checks between the logical pre-optimization router and the
+production native-index scalar row-disposition implementation. -/
 private def spanRouteModelChecks : IO Unit := do
   let machine := (Machine.start { user := "span-route-model-test" }).1
   let routedMachine := { machine with txStatus := .idle }
@@ -634,7 +634,7 @@ private def spanRouteModelChecks : IO Unit := do
       s!"{label}: ordinary completion row count changed"
 
   -- No caller still drops retained-row events. Keeping the original state live
-  -- also exercises the shared/COW path for both models.
+  -- also exercises the shared/COW path for both implementations.
   let emptyState : ConnState := { machine, clearedCall }
   let noCallerRows := spanRouteRows "no-caller" 3
   let reference := ConnectionQueueBenchmark.routeSpansReference
@@ -647,7 +647,7 @@ private def spanRouteModelChecks : IO Unit := do
     "no-caller span routing changed or mutated the shared input"
 
   -- Event-only batches must preserve the pending caller and active
-  -- accumulators.  The lazy candidate leaves its disposition unresolved, so
+  -- accumulators.  The production loop leaves its disposition unresolved, so
   -- these events do not add a pending-queue lookup solely for the cache.
   let rowlessCall ← makePendingCall 0 true
   let rowlessState : ConnState := {
@@ -675,7 +675,7 @@ private def spanRouteModelChecks : IO Unit := do
 
   -- A retained external snapshot must take the ordinary COW path without
   -- mutating its active accumulator. Exercise both destinations because the
-  -- candidate's consuming helper has a separate structure-update arm for each.
+  -- production consuming helper has a separate structure-update arm for each.
   -- The event-heavy form invalidates and lazily resolves the cache before every
   -- row.
   for retainSpans in #[true, false] do

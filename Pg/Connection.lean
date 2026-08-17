@@ -562,10 +562,11 @@ private def routeEvents (initial : ConnState) (events : Array Machine.Event) :
     actions := routed.2
   return finishRouting st actions
 
-/-- Route the additive span stream.  Ordinary events use the exact existing
-transition; a DataRow either remains owned for its opted-in caller or is
-materialized immediately for an ordinary caller. -/
-private def routeSpanEvents (initial : ConnState) (events : Array Machine.SpanEvent) :
+/-- Logical reference for routing the additive span stream.  Ordinary events
+use the exact existing transition; a DataRow either remains owned for its
+opted-in caller or is materialized immediately for an ordinary caller. -/
+private def routeSpanEventsReference (initial : ConnState)
+    (events : Array Machine.SpanEvent) :
     ConnState × RouteActions := Id.run do
   let mut st := initial
   let mut actions : RouteActions := {}
@@ -635,9 +636,9 @@ private def summarizeActions (actions : RouteActions) : RouteActionsSummary := I
     resolveDrained := actions.resolveDrained }
 
 /-!
-The next retained-row routing candidate is intentionally kept inside this
-benchmark namespace until its differential and counter gates pass.  Production
-continues to call `routeSpanEvents` above.
+The retained-row routing implementation remains visible here so its exact
+logical reference and production path can share the differential and counter
+harness below.
 
 Only an ordinary event can advance `pending`, so a scalar disposition remains
 valid across one consecutive DataRow segment.  The proof-bounded native-index
@@ -743,20 +744,31 @@ private def routeSpanEventsCandidate (initial : ConnState)
     limitBound indexBound initial {} .unknown
   finishRouting st actions
 
-/-- Run the unchanged production span router and project its private actions
-for differential tests and an externally counted manual benchmark. -/
+end ConnectionQueueBenchmark
+
+/-- Route the additive span stream with one pending-caller lookup per
+consecutive DataRow segment.  The proof-bounded native-index loop keeps the
+ordinary-event path flat and never retains a caller or promise across a
+consuming state update. -/
+@[inline] private def routeSpanEvents (initial : ConnState)
+    (events : Array Machine.SpanEvent) : ConnState × RouteActions :=
+  ConnectionQueueBenchmark.routeSpanEventsCandidate initial events
+
+namespace ConnectionQueueBenchmark
+
+/-- Run the logical pre-optimization span router and project its private
+actions for differential tests and the manual benchmark. -/
 @[noinline] def routeSpansReference (ownedState : ConnState)
     (routedMachine : Machine.State) (events : Array Machine.SpanEvent) : RouteSample :=
   let input := { ownedState with machine := routedMachine }
-  let (next, actions) := routeSpanEvents input events
+  let (next, actions) := routeSpanEventsReference input events
   { elapsedNs := 0, next, actions := summarizeActions actions }
 
-/-- Run the scalar-disposition model.  This is test/benchmark code only and is
-not used by the connection reader. -/
+/-- Run the exact production span router. -/
 @[noinline] def routeSpansCandidate (ownedState : ConnState)
     (routedMachine : Machine.State) (events : Array Machine.SpanEvent) : RouteSample :=
   let input := { ownedState with machine := routedMachine }
-  let (next, actions) := routeSpanEventsCandidate input events
+  let (next, actions) := routeSpanEvents input events
   { elapsedNs := 0, next, actions := summarizeActions actions }
 
 private def copyArray (xs : Array α) : Array α :=
