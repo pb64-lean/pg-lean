@@ -42,13 +42,34 @@ def bind (portal statement : String) (paramFormats : Array UInt16 := #[])
 def describeStatement (name : String) : ByteArray :=
   frame .describe (putCString (ByteArray.empty.push 83) name)  -- 'S'
 
-def describePortal (name : String) : ByteArray :=
+private def describePortalGeneric (name : String) : ByteArray :=
   frame .describe (putCString (ByteArray.empty.push 80) name)  -- 'P'
+
+/- The high-level ordinary and span-retaining prepared-execution APIs use the
+unnamed portal.  Keep its fixed wire frame persistent, just like `sync`,
+instead of rebuilding a CString payload and copying it behind a fresh frame
+header for every prepared execution. -/
+private def describeUnnamedPortal : ByteArray :=
+  describePortalGeneric ""
+
+def describePortal (name : String) : ByteArray :=
+  if name.isEmpty then describeUnnamedPortal else describePortalGeneric name
 
 /-- `Execute`: run a portal; `maxRows = 0` means no limit, nonzero suspends
 the portal after that many rows (`PortalSuspended`). -/
-def execute (portal : String) (maxRows : UInt32 := 0) : ByteArray :=
+private def executeGeneric (portal : String) (maxRows : UInt32) : ByteArray :=
   frame .execute (putUInt32 (putCString ByteArray.empty portal) maxRows)
+
+/- The ordinary and span-retaining prepared APIs execute the unnamed portal
+without a row limit.  This complete frame is therefore constant. -/
+private def executeUnnamedPortal : ByteArray :=
+  executeGeneric "" 0
+
+def execute (portal : String) (maxRows : UInt32 := 0) : ByteArray :=
+  if portal.isEmpty && maxRows == 0 then
+    executeUnnamedPortal
+  else
+    executeGeneric portal maxRows
 
 def closeStatement (name : String) : ByteArray :=
   frame .close (putCString (ByteArray.empty.push 83) name)  -- 'S'

@@ -30,6 +30,12 @@ lean_test(
 )
 
 lean_test(
+    name = "pg_frontend_portal_frame_test",
+    srcs = ["FrontendPortalFrameTest.lean"],
+    deps = ["//Pg/Protocol:protocol"],
+)
+
+lean_test(
     name = "pg_machine_test",
     srcs = ["MachineTest.lean"],
     deps = [
