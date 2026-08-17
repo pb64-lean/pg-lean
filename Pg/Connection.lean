@@ -418,6 +418,12 @@ private structure SpanCompletionAction where
   promise : IO.Promise SpanCallResult
   result : SpanCallResult
 
+private inductive FirstCompletionAction where
+  | none
+  | ordinary (promise : IO.Promise (Except Error (Array Machine.Event)))
+      (result : Except Error (Array Machine.Event))
+  | spans (promise : IO.Promise SpanCallResult) (result : SpanCallResult)
+
 private structure CopyStartAction where
   promise : IO.Promise (Except Error Machine.CopyInfo)
   result : Except Error Machine.CopyInfo
@@ -427,7 +433,9 @@ private structure CopyDataAction where
   data : ByteArray
 
 private structure RouteActions where
-  firstCompletion : Option CompletionAction := none
+  -- Keep the first physical completion direct. Later completions are grouped
+  -- by mode so effect application remains ordinary-first and FIFO per mode.
+  firstCompletion : FirstCompletionAction := .none
   moreCompletions : Array CompletionAction := #[]
   spanCompletions : Array SpanCompletionAction := #[]
   copyStarts : Array CopyStartAction := #[]
@@ -437,16 +445,20 @@ private structure RouteActions where
   notifications : Array Notification := #[]
   resolveDrained : Bool := false
 
-private def RouteActions.pushCompletion (actions : RouteActions)
-    (completion : CompletionAction) : RouteActions :=
+@[inline] private def RouteActions.pushCompletion (actions : RouteActions)
+    (promise : IO.Promise (Except Error (Array Machine.Event)))
+    (result : Except Error (Array Machine.Event)) : RouteActions :=
   match actions.firstCompletion with
-  | none => { actions with firstCompletion := some completion }
-  | some _ => { actions with
-      moreCompletions := actions.moreCompletions.push completion }
+  | .none => { actions with firstCompletion := .ordinary promise result }
+  | .ordinary .. | .spans .. => { actions with
+      moreCompletions := actions.moreCompletions.push { promise, result } }
 
-private def RouteActions.pushSpanCompletion (actions : RouteActions)
-    (completion : SpanCompletionAction) : RouteActions :=
-  { actions with spanCompletions := actions.spanCompletions.push completion }
+@[inline] private def RouteActions.pushSpanCompletion (actions : RouteActions)
+    (promise : IO.Promise SpanCallResult) (result : SpanCallResult) : RouteActions :=
+  match actions.firstCompletion with
+  | .none => { actions with firstCompletion := .spans promise result }
+  | .ordinary .. | .spans .. => { actions with
+      spanCompletions := actions.spanCompletions.push { promise, result } }
 
 @[inline] private def appendRouting (routing : CursorQueue Machine.TaggedOp)
     (tagged : List Machine.TaggedOp) : CursorQueue Machine.TaggedOp :=
@@ -548,9 +560,7 @@ private def routeEvent (initial : ConnState) (initialActions : RouteActions)
     if let some call := st.pending.front? then
       match call with
       | .ordinary owner completion copyStarted copyData =>
-        let completionAction : CompletionAction := {
-          promise := completion, result := .ok st.activeEvents }
-        actions := actions.pushCompletion completionAction
+        actions := actions.pushCompletion completion (.ok st.activeEvents)
         if let some promise := copyStarted then
           let copyStartAction : CopyStartAction := { promise, result :=
             (Except.error (.rejected (.rejectedInvalid
@@ -560,10 +570,8 @@ private def routeEvent (initial : ConnState) (initialActions : RouteActions)
           actions := { actions with closeCopyData := actions.closeCopyData.push channel }
         st := retirePendingCall st owner
       | .spans owner completion =>
-        let completionAction : SpanCompletionAction := {
-          promise := completion
-          result := .ok { events := st.activeEvents, rows := st.activeSpanRows } }
-        actions := actions.pushSpanCompletion completionAction
+        actions := actions.pushSpanCompletion completion
+          (.ok { events := st.activeEvents, rows := st.activeSpanRows })
         st := retirePendingCall st owner
       | .cleared =>
         st := { st with
@@ -647,11 +655,15 @@ structure FailureSnapshot where
 
 private def summarizeActions (actions : RouteActions) : RouteActionsSummary := Id.run do
   let mut completions := #[]
-  if let some action := actions.firstCompletion then
-    completions := completions.push action.result
+  let mut spanCompletions := #[]
+  match actions.firstCompletion with
+  | .ordinary _ result => completions := completions.push result
+  | .spans .. | .none => pure ()
   for action in actions.moreCompletions do
     completions := completions.push action.result
-  let mut spanCompletions := #[]
+  match actions.firstCompletion with
+  | .spans _ result => spanCompletions := spanCompletions.push result
+  | .ordinary .. | .none => pure ()
   for action in actions.spanCompletions do
     spanCompletions := spanCompletions.push action.result
   return {
@@ -832,22 +844,52 @@ harness can reject an accidental shape change. -/
   let mut spanCompletions := 0
   let mut eventCount := 0
   let mut rowCount := 0
-  if let some action := actions.firstCompletion then
-    discard <| action.promise.resolve action.result
+  match actions.firstCompletion with
+  | .ordinary promise result =>
+    discard <| promise.resolve result
     ordinaryCompletions := ordinaryCompletions + 1
-    if let .ok completedEvents := action.result then
+    if let .ok completedEvents := result then
       eventCount := eventCount + completedEvents.size
-  for action in actions.moreCompletions do
-    discard <| action.promise.resolve action.result
-    ordinaryCompletions := ordinaryCompletions + 1
-    if let .ok completedEvents := action.result then
-      eventCount := eventCount + completedEvents.size
-  for action in actions.spanCompletions do
-    discard <| action.promise.resolve action.result
+    for action in actions.moreCompletions do
+      discard <| action.promise.resolve action.result
+      ordinaryCompletions := ordinaryCompletions + 1
+      if let .ok completedEvents := action.result then
+        eventCount := eventCount + completedEvents.size
+    for action in actions.spanCompletions do
+      discard <| action.promise.resolve action.result
+      spanCompletions := spanCompletions + 1
+      if let .ok payload := action.result then
+        eventCount := eventCount + payload.events.size
+        rowCount := rowCount + payload.rows.size
+  | .spans promise result =>
+    for action in actions.moreCompletions do
+      discard <| action.promise.resolve action.result
+      ordinaryCompletions := ordinaryCompletions + 1
+      if let .ok completedEvents := action.result then
+        eventCount := eventCount + completedEvents.size
+    discard <| promise.resolve result
     spanCompletions := spanCompletions + 1
-    if let .ok payload := action.result then
+    if let .ok payload := result then
       eventCount := eventCount + payload.events.size
       rowCount := rowCount + payload.rows.size
+    for action in actions.spanCompletions do
+      discard <| action.promise.resolve action.result
+      spanCompletions := spanCompletions + 1
+      if let .ok payload := action.result then
+        eventCount := eventCount + payload.events.size
+        rowCount := rowCount + payload.rows.size
+  | .none =>
+    for action in actions.moreCompletions do
+      discard <| action.promise.resolve action.result
+      ordinaryCompletions := ordinaryCompletions + 1
+      if let .ok completedEvents := action.result then
+        eventCount := eventCount + completedEvents.size
+    for action in actions.spanCompletions do
+      discard <| action.promise.resolve action.result
+      spanCompletions := spanCompletions + 1
+      if let .ok payload := action.result then
+        eventCount := eventCount + payload.events.size
+        rowCount := rowCount + payload.rows.size
   let sideActions := actions.copyStarts.size + actions.copyData.size +
     actions.closeCopyData.size + actions.notices.size +
     actions.notifications.size + (if actions.resolveDrained then 1 else 0)
@@ -896,12 +938,24 @@ routing list is returned and consumed by the integration harness afterward. -/
 end ConnectionQueueBenchmark
 
 private def applyRouteActions (conn : Connection) (actions : RouteActions) : IO Unit := do
-  if let some action := actions.firstCompletion then
-    discard <| action.promise.resolve action.result
-  for action in actions.moreCompletions do
-    discard <| action.promise.resolve action.result
-  for action in actions.spanCompletions do
-    discard <| action.promise.resolve action.result
+  match actions.firstCompletion with
+  | .ordinary promise result =>
+    discard <| promise.resolve result
+    for action in actions.moreCompletions do
+      discard <| action.promise.resolve action.result
+    for action in actions.spanCompletions do
+      discard <| action.promise.resolve action.result
+  | .spans promise result =>
+    for action in actions.moreCompletions do
+      discard <| action.promise.resolve action.result
+    discard <| promise.resolve result
+    for action in actions.spanCompletions do
+      discard <| action.promise.resolve action.result
+  | .none =>
+    for action in actions.moreCompletions do
+      discard <| action.promise.resolve action.result
+    for action in actions.spanCompletions do
+      discard <| action.promise.resolve action.result
   for action in actions.copyStarts do
     discard <| action.promise.resolve action.result
   for action in actions.copyData do
@@ -958,14 +1012,9 @@ structure DelayedActionLifecycleSample where
   delayedRowCount : Nat
   sideActions : Nat
 
-/-- Route and hold a successful caller prefix, detach the remaining live
-suffix through the exact fatal-state transition, resolve every suffix promise
-with `error`, and only then resolve the held successful actions.  Callers keep
-their own promise references and can inspect the resulting values after this
-function returns. -/
-@[noinline] def resolveDelayedActionsAfterFailure (ownedState : ConnState)
+private def resolveDelayedActionsAfterFailureWithModesImpl (ownedState : ConnState)
     (successfulPrefix : Array Machine.SpanEvent) (error : Error) :
-    IO DelayedActionLifecycleSample := do
+    IO (DelayedActionLifecycleSample × Array Bool) := do
   let (routed, actions) := routeSpanEvents ownedState successfulPrefix
   let (calls, next) := detachFailure routed
   let mut detachedOwners := #[]
@@ -988,19 +1037,34 @@ function returns. -/
     | .cleared => pure ()
   let mut delayedOrdinaryCompletions := 0
   let mut delayedSpanCompletions := 0
+  let mut delayedCompletionModes := #[]
   let mut delayedEventCount := 0
   let mut delayedRowCount := 0
-  if let some action := actions.firstCompletion then
-    discard <| action.promise.resolve action.result
+  match actions.firstCompletion with
+  | .ordinary promise result =>
+    delayedCompletionModes := delayedCompletionModes.push false
+    discard <| promise.resolve result
     delayedOrdinaryCompletions := delayedOrdinaryCompletions + 1
-    if let .ok completedEvents := action.result then
+    if let .ok completedEvents := result then
       delayedEventCount := delayedEventCount + completedEvents.size
+  | .spans .. | .none => pure ()
   for action in actions.moreCompletions do
+    delayedCompletionModes := delayedCompletionModes.push false
     discard <| action.promise.resolve action.result
     delayedOrdinaryCompletions := delayedOrdinaryCompletions + 1
     if let .ok completedEvents := action.result then
       delayedEventCount := delayedEventCount + completedEvents.size
+  match actions.firstCompletion with
+  | .spans promise result =>
+    delayedCompletionModes := delayedCompletionModes.push true
+    discard <| promise.resolve result
+    delayedSpanCompletions := delayedSpanCompletions + 1
+    if let .ok payload := result then
+      delayedEventCount := delayedEventCount + payload.events.size
+      delayedRowCount := delayedRowCount + payload.rows.size
+  | .ordinary .. | .none => pure ()
   for action in actions.spanCompletions do
+    delayedCompletionModes := delayedCompletionModes.push true
     discard <| action.promise.resolve action.result
     delayedSpanCompletions := delayedSpanCompletions + 1
     if let .ok payload := action.result then
@@ -1009,7 +1073,7 @@ function returns. -/
   let sideActions := actions.copyStarts.size + actions.copyData.size +
     actions.closeCopyData.size + actions.notices.size +
     actions.notifications.size + (if actions.resolveDrained then 1 else 0)
-  pure {
+  let sample : DelayedActionLifecycleSample := {
     next
     detachedOwners
     detachedOrdinaryResolutions
@@ -1019,6 +1083,25 @@ function returns. -/
     delayedEventCount
     delayedRowCount
     sideActions }
+  pure (sample, delayedCompletionModes)
+
+/-- Route and hold a successful caller prefix, detach the remaining live
+suffix through the exact fatal-state transition, resolve every suffix promise
+with `error`, and only then resolve the held successful actions.  Callers keep
+their own promise references and can inspect the resulting values after this
+function returns. -/
+@[noinline] def resolveDelayedActionsAfterFailure (ownedState : ConnState)
+    (successfulPrefix : Array Machine.SpanEvent) (error : Error) :
+    IO DelayedActionLifecycleSample := do
+  pure (← resolveDelayedActionsAfterFailureWithModesImpl
+    ownedState successfulPrefix error).1
+
+/-- Test-only variant that also records ordinary (`false`) and span (`true`)
+completion-resolution calls in their exact effect order. -/
+@[noinline] def resolveDelayedActionsAfterFailureWithModes (ownedState : ConnState)
+    (successfulPrefix : Array Machine.SpanEvent) (error : Error) :
+    IO (DelayedActionLifecycleSample × Array Bool) :=
+  resolveDelayedActionsAfterFailureWithModesImpl ownedState successfulPrefix error
 
 end ConnectionQueueBenchmark
 
