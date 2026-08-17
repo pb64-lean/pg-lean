@@ -12,8 +12,7 @@ Promise.new → PendingCall → CursorQueue → terminal route → resolve → a
 Ordinary and retained-span modes use the same extended-query routing shape so
 the completion representation is the deliberate difference.  The selected
 mode alone is warmed and repeated.  Promise construction occurs inside the
-repeated loop; the connection-scoped cleared-slot fixture is constructed once
-per run outside it.
+repeated loop; consumed queue slots use the immediate `.cleared` constructor.
 
 Example:
 
@@ -83,12 +82,9 @@ private def terminalEvents (depth : Nat) : Array Machine.SpanEvent := Id.run do
     events := events.push (.event (.ready .idle))
   return events
 
-private def makeInitialState : IO ConnState := do
+private def makeInitialState : ConnState :=
   let machine := (Machine.start { user := "pending-call-benchmark" }).1
-  let clearedCall : PendingCall := {
-    owner := 0
-    completion := ← IO.Promise.new }
-  pure { machine, clearedCall }
+  { machine }
 
 private def enqueueOrdinary (initial : ConnState) (depth : Nat) :
     IO (ConnState × Array (IO.Promise (Except Error (Array Machine.Event)))) := do
@@ -98,7 +94,7 @@ private def enqueueOrdinary (initial : ConnState) (depth : Nat) :
   for offset in [0:depth] do
     let owner := initial.nextOwner + offset
     let completion ← IO.Promise.new
-    let call : PendingCall := { owner, completion }
+    let call : PendingCall := .ordinary owner completion none none
     routing := routing.pushList (taggedOps owner)
     pending := pending.push call
     completions := completions.push completion
@@ -114,12 +110,8 @@ private def enqueueSpans (initial : ConnState) (depth : Nat) :
   let mut completions := #[]
   for offset in [0:depth] do
     let owner := initial.nextOwner + offset
-    let completion ← IO.Promise.new
     let spanCompletion ← IO.Promise.new
-    let call : PendingCall := {
-      owner
-      completion
-      spanCompletion := some spanCompletion }
+    let call : PendingCall := .spans owner spanCompletion
     routing := routing.pushList (taggedOps owner)
     pending := pending.push call
     completions := completions.push spanCompletion
@@ -230,7 +222,7 @@ private def groupDigest (sample : @& GroupSample) : Nat :=
 
 private def runSelected (selection : @& Selection)
     (events : @& Array Machine.SpanEvent) (calls : Nat) : IO RunSample := do
-  let initial ← makeInitialState
+  let initial := makeInitialState
   let groups := calls / selection.depth
   match selection.mode with
   | .ordinary => runOrdinary initial events selection.depth groups
@@ -270,7 +262,7 @@ private def validateRun (selection : @& Selection) (calls : Nat)
 
 private def preflight (selection : @& Selection)
     (events : @& Array Machine.SpanEvent) : IO Unit := do
-  let initial ← makeInitialState
+  let initial := makeInitialState
   let sample ← match selection.mode with
     | .ordinary => runOrdinaryGroup initial events selection.depth
     | .spans => runSpanGroup initial events selection.depth

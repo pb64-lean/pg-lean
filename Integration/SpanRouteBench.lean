@@ -59,20 +59,18 @@ private def makeFixtureWithEvents (label : String) (events : Array Machine.SpanE
     IO Fixture := do
   let machine := (Machine.start { user := "span-route-benchmark" }).1
   let routedMachine := { machine with txStatus := .idle }
-  let completion ← IO.Promise.new
-  let spanCompletion ←
-    if retainSpans then
-      some <$> (IO.Promise.new : IO (IO.Promise SpanCallResult))
-    else
-      pure none
-  let pendingCall : PendingCall := { owner := 0, completion, spanCompletion }
-  let clearedCall : PendingCall := { owner := 1, completion := ← IO.Promise.new }
+  let pendingCall : PendingCall ←
+    if retainSpans then do
+      let completion ← IO.Promise.new
+      pure (.spans 0 completion)
+    else do
+      let completion ← IO.Promise.new
+      pure (.ordinary 0 completion none none)
   let state : ConnState := {
     machine
     routing := ({} : CursorQueue Machine.TaggedOp).push ({
       owner := 0, kind := .simpleQuery } : Machine.TaggedOp)
     pending := ({} : CursorQueue PendingCall).push pendingCall
-    clearedCall
     nextOwner := 1 }
   pure {
     label := label

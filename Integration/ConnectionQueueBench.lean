@@ -63,22 +63,20 @@ private def admissionBatches (depth width : Nat) : Array (List Machine.TaggedOp)
 private def makeFixture (depth width : Nat) : IO Fixture := do
   let machine := (Machine.start { user := "connection-queue-benchmark" }).1
   let routedMachine := { machine with txStatus := .idle }
-  let clearedCall : PendingCall := {
-    owner := depth
-    completion := ← IO.Promise.new }
   let mut routing : CursorQueue Machine.TaggedOp := {}
   let mut pending : CursorQueue PendingCall := {}
   let mut ownerEvents : Array (Array Machine.Event) := #[]
   let mut coalescedEvents : Array Machine.Event := #[]
   for owner in [0:depth] do
     routing := routing.pushList (taggedBatch owner width)
-    pending := pending.push { owner, completion := ← IO.Promise.new }
+    let completion ← IO.Promise.new
+    pending := pending.push (.ordinary owner completion none none)
     let events := eventsForOwner owner width
     ownerEvents := ownerEvents.push events
     for event in events do
       coalescedEvents := coalescedEvents.push event
   pure {
-    state := { machine, routing, pending, clearedCall, nextOwner := depth }
+    state := { machine, routing, pending, nextOwner := depth }
     routedMachine
     ownerEvents
     coalescedEvents }
@@ -151,8 +149,9 @@ private def validateFailureSuffix (fixture : Fixture) (depth : Nat) : IO Unit :=
   unless state.pending.head == consumed && state.pending.size == depth - consumed do
     throw (IO.userError "partial drain did not establish the expected dead prefix")
   for index in [0:consumed] do
-    unless (state.pending.data[index]?.map (·.owner)) == some state.clearedCall.owner do
-      throw (IO.userError s!"consumed pending slot {index} retained its caller")
+    match state.pending.data[index]? with
+    | some .cleared => pure ()
+    | _ => throw (IO.userError s!"consumed pending slot {index} retained its caller")
   let partialSample ← ConnectionQueueBenchmark.measureRoute state fixture.routedMachine
     #[.commandComplete (ownerTag consumed)]
   unless partialSample.actions.completions.isEmpty &&
@@ -164,7 +163,7 @@ private def validateFailureSuffix (fixture : Fixture) (depth : Nat) : IO Unit :=
   for offset in [0:snapshot.calls.size] do
     let some call := snapshot.calls[offset]?
       | throw (IO.userError s!"failure detachment omitted caller {offset}")
-    unless call.owner == consumed + offset do
+    unless call.owner? == some (consumed + offset) do
       throw (IO.userError s!"failure detachment included a stale caller at {offset}")
   unless snapshot.next.life == .closed && snapshot.next.routing.isEmpty &&
       snapshot.next.pending.isEmpty && snapshot.next.activeEvents.isEmpty &&
@@ -193,7 +192,8 @@ private def routeChecksum (sample : ConnectionQueueBenchmark.RouteSample) : Nat 
   let lastEvents := (sample.actions.completions.back?.bind Except.toOption).map
     (fun events => events.size) |>.getD 0
   let routingHead := (sample.next.routing.front?.map (·.owner + 1)).getD 0
-  let pendingHead := (sample.next.pending.front?.map (·.owner + 1)).getD 0
+  let pendingHead := (sample.next.pending.front?.bind PendingCall.owner?).map
+    (fun owner => owner + 1) |>.getD 0
   sample.actions.completions.size * 29 + firstEvents * 31 +
     lastEvents * 37 + sample.actions.copyStarts * 41 +
     sample.actions.copyData * 43 + sample.actions.closeCopyData * 47 +

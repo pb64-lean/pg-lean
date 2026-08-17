@@ -107,21 +107,34 @@ inductive Life where
   | closed
   deriving BEq, Inhabited
 
-structure PendingCall where
-  owner : Machine.OwnerId
-  completion : IO.Promise (Except Error (Array Machine.Event))
-  spanCompletion : Option (IO.Promise SpanCallResult) := none
-  copyStarted : Option (IO.Promise (Except Error Machine.CopyInfo)) := none
-  copyData : Option (Std.CloseableChannel ByteArray) := none
+inductive PendingCall where
+  | ordinary
+      (owner : Machine.OwnerId)
+      (completion : IO.Promise (Except Error (Array Machine.Event)))
+      (copyStarted : Option (IO.Promise (Except Error Machine.CopyInfo)))
+      (copyData : Option (Std.CloseableChannel ByteArray))
+  | spans
+      (owner : Machine.OwnerId)
+      (completion : IO.Promise SpanCallResult)
+  /-- Payload-free replacement for a consumed physical queue slot. -/
+  | cleared
+
+namespace PendingCall
+
+/-- The owner of a live call. A cleared physical prefix has no logical owner. -/
+@[inline] def owner? : PendingCall → Option Machine.OwnerId
+  | .ordinary owner .. | .spans owner .. => some owner
+  | .cleared => none
+
+end PendingCall
 
 structure ConnState where
   machine : Machine.State
   routing : CursorQueue Machine.TaggedOp := {}
+  /-- Consumed physical slots are overwritten with `PendingCall.cleared` before
+  advancing the cursor. This releases result-bearing payloads without copying
+  the live suffix. -/
   pending : CursorQueue PendingCall := {}
-  /-- Unresolved, payload-free replacement for consumed physical queue slots.
-  Clearing a slot before advancing the pending cursor lets completed calls and
-  their resolved result payloads be reclaimed without copying the live suffix. -/
-  clearedCall : PendingCall
   /-- Events accumulated for the caller at the logical head of `pending`.
   Queued callers have no events yet, so keeping the accumulator here avoids
   rewriting the queue's front element for every backend message. -/
@@ -484,6 +497,15 @@ private def eventOwner? (routing : CursorQueue Machine.TaggedOp) :
     Option Machine.OwnerId :=
   routing.front?.map (·.owner)
 
+@[inline] private def retirePendingCall (st : ConnState)
+    (owner : Machine.OwnerId) : ConnState :=
+  { st with
+    pending := st.pending.popFrontClearing .cleared
+    activeEvents := #[]
+    activeSpanRows := #[]
+    exclusiveOwner :=
+      if st.exclusiveOwner == some owner then none else st.exclusiveOwner }
+
 /-- Route one ordinary event without effects. -/
 private def routeEvent (initial : ConnState) (initialActions : RouteActions)
     (ev : Machine.Event) : ConnState × RouteActions := Id.run do
@@ -501,47 +523,53 @@ private def routeEvent (initial : ConnState) (initialActions : RouteActions)
   | .parameterStatus .. => pure ()
   | _ =>
     if let some call := st.pending.front? then
-      match ev with
-      | .copyInStarted info | .copyOutStarted info =>
+      match call with
+      | .ordinary _ _ copyStarted copyData =>
+        match ev with
+        | .copyInStarted info | .copyOutStarted info =>
+          st := { st with activeEvents := st.activeEvents.push ev }
+          if let some promise := copyStarted then
+            let copyStartAction : CopyStartAction := { promise, result := .ok info }
+            actions := { actions with copyStarts :=
+              (actions.copyStarts.push copyStartAction) }
+        | .copyData data =>
+          match copyData with
+          | some channel =>
+            let copyDataAction : CopyDataAction := { channel, data }
+            actions := { actions with copyData := (actions.copyData.push copyDataAction) }
+          | none => st := { st with activeEvents := st.activeEvents.push ev }
+        | _ => st := { st with activeEvents := st.activeEvents.push ev }
+      | .spans .. =>
         st := { st with activeEvents := st.activeEvents.push ev }
-        if let some promise := call.copyStarted then
-          let copyStartAction : CopyStartAction := { promise, result := .ok info }
-          actions := { actions with copyStarts :=
-            (actions.copyStarts.push copyStartAction) }
-      | .copyData data =>
-        match call.copyData with
-        | some channel =>
-          let copyDataAction : CopyDataAction := { channel, data }
-          actions := { actions with copyData := (actions.copyData.push copyDataAction) }
-        | none => st := { st with activeEvents := st.activeEvents.push ev }
-      | _ => st := { st with activeEvents := st.activeEvents.push ev }
+      | .cleared => pure ()
   st := { st with routing := routingStep st.routing ev }
   let after := eventOwner? st.routing
   if before != after then
     if let some call := st.pending.front? then
-      match call.spanCompletion with
-      | none =>
+      match call with
+      | .ordinary owner completion copyStarted copyData =>
         let completionAction : CompletionAction := {
-          promise := call.completion, result := .ok st.activeEvents }
+          promise := completion, result := .ok st.activeEvents }
         actions := actions.pushCompletion completionAction
-      | some promise =>
+        if let some promise := copyStarted then
+          let copyStartAction : CopyStartAction := { promise, result :=
+            (Except.error (.rejected (.rejectedInvalid
+              "statement did not enter the requested COPY mode"))) }
+          actions := { actions with copyStarts := actions.copyStarts.push copyStartAction }
+        if let some channel := copyData then
+          actions := { actions with closeCopyData := actions.closeCopyData.push channel }
+        st := retirePendingCall st owner
+      | .spans owner completion =>
         let completionAction : SpanCompletionAction := {
-          promise
+          promise := completion
           result := .ok { events := st.activeEvents, rows := st.activeSpanRows } }
         actions := actions.pushSpanCompletion completionAction
-      if let some promise := call.copyStarted then
-        let copyStartAction : CopyStartAction := { promise, result :=
-          (Except.error (.rejected (.rejectedInvalid
-            "statement did not enter the requested COPY mode"))) }
-        actions := { actions with copyStarts := actions.copyStarts.push copyStartAction }
-      if let some channel := call.copyData then
-        actions := { actions with closeCopyData := actions.closeCopyData.push channel }
-      st := { st with
-        pending := st.pending.popFrontClearing st.clearedCall
-        activeEvents := #[]
-        activeSpanRows := #[]
-        exclusiveOwner :=
-          if st.exclusiveOwner == some call.owner then none else st.exclusiveOwner }
+        st := retirePendingCall st owner
+      | .cleared =>
+        st := { st with
+          pending := st.pending.popFrontClearing .cleared
+          activeEvents := #[]
+          activeSpanRows := #[] }
   return (st, actions)
 
 private def finishRouting (st : ConnState) (actions : RouteActions) :
@@ -578,10 +606,11 @@ private def routeSpanEventsReference (initial : ConnState)
       actions := routed.2
     | .dataRow row =>
       if let some call := st.pending.front? then
-        match call.spanCompletion with
-        | some _ => st := { st with activeSpanRows := st.activeSpanRows.push row }
-        | none => st := { st with
+        match call with
+        | .spans .. => st := { st with activeSpanRows := st.activeSpanRows.push row }
+        | .ordinary .. => st := { st with
             activeEvents := st.activeEvents.push (.dataRow row.materialize) }
+        | .cleared => pure ()
   return finishRouting st actions
 
 /-!
@@ -663,7 +692,9 @@ private inductive CachedSpanRowDisposition where
 @[inline] private def spanRowDisposition (st : @& ConnState) : SpanRowDisposition :=
   match st.pending.front? with
   | none => .noCaller
-  | some call => if call.spanCompletion.isSome then .retain else .materialize
+  | some (.spans ..) => .retain
+  | some (.ordinary ..) => .materialize
+  | some .cleared => .noCaller
 
 @[inline] private def routeSpanRowCandidate (st : ConnState)
     (disposition : SpanRowDisposition) (row : Protocol.DataRowSpans) : ConnState :=
@@ -941,16 +972,20 @@ function returns. -/
   let mut detachedOrdinaryResolutions := 0
   let mut detachedSpanResolutions := 0
   for call in calls do
-    detachedOwners := detachedOwners.push call.owner
-    discard <| call.completion.resolve (.error error)
-    detachedOrdinaryResolutions := detachedOrdinaryResolutions + 1
-    if let some promise := call.spanCompletion then
-      discard <| promise.resolve (.error error)
+    match call with
+    | .ordinary owner completion copyStarted copyData =>
+      detachedOwners := detachedOwners.push owner
+      discard <| completion.resolve (.error error)
+      detachedOrdinaryResolutions := detachedOrdinaryResolutions + 1
+      if let some promise := copyStarted then
+        discard <| promise.resolve (.error error)
+      if let some channel := copyData then
+        discard <| channel.close.toBaseIO
+    | .spans owner completion =>
+      detachedOwners := detachedOwners.push owner
+      discard <| completion.resolve (.error error)
       detachedSpanResolutions := detachedSpanResolutions + 1
-    if let some promise := call.copyStarted then
-      discard <| promise.resolve (.error error)
-    if let some channel := call.copyData then
-      discard <| channel.close.toBaseIO
+    | .cleared => pure ()
   let mut delayedOrdinaryCompletions := 0
   let mut delayedSpanCompletions := 0
   let mut delayedEventCount := 0
@@ -992,13 +1027,16 @@ pending caller. -/
 private def finishFailure (conn : Connection) (error : Error)
     (calls : Array PendingCall) : IO Unit := do
   for call in calls do
-    discard <| call.completion.resolve (.error error)
-    if let some promise := call.spanCompletion then
-      discard <| promise.resolve (.error error)
-    if let some promise := call.copyStarted then
-      discard <| promise.resolve (.error error)
-    if let some channel := call.copyData then
-      discard <| channel.close.toBaseIO
+    match call with
+    | .ordinary _ completion copyStarted copyData =>
+      discard <| completion.resolve (.error error)
+      if let some promise := copyStarted then
+        discard <| promise.resolve (.error error)
+      if let some channel := copyData then
+        discard <| channel.close.toBaseIO
+    | .spans _ completion =>
+      discard <| completion.resolve (.error error)
+    | .cleared => pure ()
   discard <| conn.drained.resolve ()
   discard <| conn.closeDone.resolve ()
   discard <| conn.notifications.close.toBaseIO
@@ -1325,11 +1363,7 @@ private def connectAttempt (cfg : ConnectConfig) (onNotice : ErrorFields → IO 
             | .notification pid channel payload =>
               notifications := notifications.push ⟨pid, channel, payload⟩
             | _ => pure ()
-    let clearedCall : PendingCall := {
-      owner := 0
-      completion := ← IO.Promise.new
-      spanCompletion := none }
-    let state ← Std.Mutex.new { machine := m, clearedCall }
+    let state ← Std.Mutex.new { machine := m }
     let conn : Connection := {
       socket, tls, state, onNotice, host := cfg.host, port := cfg.port
       tlsLock := ← Std.Mutex.new ()
@@ -1501,15 +1535,12 @@ private inductive CoordinatorResult (α : Type) where
 private def submitBatch (conn : Connection) (reqs : Array Machine.Request)
     (exclusive : Bool := false)
     (copyStarted : Option (IO.Promise (Except Error Machine.CopyInfo)) := none)
-    (copyData : Option (Std.CloseableChannel ByteArray) := none)
-    (retainSpans : Bool := false) :
+    (copyData : Option (Std.CloseableChannel ByteArray) := none) :
     IO (Except Error PendingCall) := do
   let kinds ← match validateRun reqs with
     | .ok kinds => pure kinds
     | .error e => return .error e
-  let completion ← IO.Promise.new
-  let spanCompletion : Option (IO.Promise SpanCallResult) ←
-    if retainSpans then some <$> IO.Promise.new else pure none
+  let completion : IO.Promise CallResult ← IO.Promise.new
   let submitted : CoordinatorResult PendingCall ← conn.state.atomically do
     let st ← get
     match st.life with
@@ -1523,8 +1554,7 @@ private def submitBatch (conn : Connection) (reqs : Array Machine.Request)
         | .ok (machine, bytes) =>
           let owner := st.nextOwner
           let tagged := kinds.map fun kind => ({ owner, kind } : Machine.TaggedOp)
-          let call : PendingCall := {
-            owner, completion, spanCompletion, copyStarted, copyData }
+          let call := PendingCall.ordinary owner completion copyStarted copyData
           -- Admission order, owner order, and writer-queue order are one
           -- transaction.  `trySend` is nonblocking, so no peer wait occurs
           -- while the coordinator is held.
@@ -1540,6 +1570,47 @@ private def submitBatch (conn : Connection) (reqs : Array Machine.Request)
                 pending := current.pending.push call
                 nextOwner := owner + 1
                 exclusiveOwner := if exclusive then some owner else none })
+  match submitted with
+  | .rejected e => pure (.error e)
+  | .failed e calls =>
+    finishFailure conn e calls
+    pure (.error e)
+  | .ok call => pure (.ok call)
+
+/-- Span-retaining admission is separate from ordinary/COPY admission so each
+call allocates exactly its selected completion promise and the queued call is
+the completion-mode tag itself, rather than a wrapper around another sum. -/
+private def submitSpanBatch (conn : Connection) (reqs : Array Machine.Request) :
+    IO (Except Error PendingCall) := do
+  let kinds ← match validateRun reqs with
+    | .ok kinds => pure kinds
+    | .error e => return .error e
+  let completion : IO.Promise SpanCallResult ← IO.Promise.new
+  let submitted : CoordinatorResult PendingCall ← conn.state.atomically do
+    let st ← get
+    match st.life with
+    | .closing | .closed => pure (.rejected Error.closed)
+    | .open =>
+      if st.exclusiveOwner.isSome then
+        pure (.rejected (rejected "a COPY operation owns the connection"))
+      else
+        match Machine.submitAll st.machine reqs with
+        | .error e => pure (.rejected (.rejected e))
+        | .ok (machine, bytes) =>
+          let owner := st.nextOwner
+          let tagged := kinds.map fun kind => ({ owner, kind } : Machine.TaggedOp)
+          let call := PendingCall.spans owner completion
+          match ← enqueueApplicationLocked conn bytes with
+          | .error error =>
+            let calls ← modifyGet detachFailure
+            pure (.failed error calls)
+          | .ok () =>
+            modifyGet fun current =>
+              (.ok call, { current with
+                machine
+                routing := appendRouting current.routing tagged
+                pending := current.pending.push call
+                nextOwner := owner + 1 })
   match submitted with
   | .rejected e => pure (.error e)
   | .failed e calls =>
@@ -1587,7 +1658,11 @@ def run (conn : Connection) (reqs : Array Machine.Request) :
     Async (Except Error (Array Machine.Event)) := do
   match ← submitBatch conn reqs with
   | .error e => pure (.error e)
-  | .ok call => awaitCallCompletion call.completion
+  | .ok (.ordinary _ completion _ _) => awaitCallCompletion completion
+  | .ok (.spans ..) =>
+    pure (.error (rejected "ordinary completion mode was not installed"))
+  | .ok .cleared =>
+    pure (.error (rejected "cleared call escaped ordinary admission"))
 
 /-- Interpret a simple-query event stream: one `Rows` per statement. -/
 private def foldSimple (events : Array Machine.Event) :
@@ -1615,13 +1690,17 @@ private def foldSimple (events : Array Machine.Event) :
 def query (conn : Connection) (sql : String) : Async (Except Error (Array Rows)) := do
   match ← submitBatch conn #[.simpleQuery sql] with
   | .error e => pure (.error e)
-  | .ok call =>
-    Async.ofAsyncTask <| call.completion.result?.map (sync := false) fun
+  | .ok (.ordinary _ completion _ _) =>
+    Async.ofAsyncTask <| completion.result?.map (sync := false) fun
       | some result =>
         (Except.ok (result.bind foldSimple) :
           Except IO.Error (Except Error (Array Rows)))
       | none => Except.error (IO.userError
           "PostgreSQL call completion promise was dropped")
+  | .ok (.spans ..) =>
+    pure (.error (rejected "ordinary completion mode was not installed"))
+  | .ok .cleared =>
+    pure (.error (rejected "cleared call escaped ordinary admission"))
 
 def exec (conn : Connection) (sql : String) : Async (Except Error (Array String)) := do
   pure ((← conn.query sql).map (·.map (·.tag)))
@@ -1671,15 +1750,17 @@ def executeSpans (conn : Connection) (statement : String)
     (params : Array (Option ByteArray) := #[])
     (paramFormats : Array UInt16 := #[])
     (resultFormats : Array UInt16 := #[]) : Async (Except Error SpanRows) := do
-  let call ← match ← submitBatch conn #[
+  let call ← match ← submitSpanBatch conn #[
     .bind "" statement paramFormats params resultFormats,
     .describePortal "",
     .execute "" 0,
-    .sync] (retainSpans := true) with
+    .sync] with
     | .error error => return .error error
     | .ok call => pure call
-  let some completion := call.spanCompletion
-    | return .error (rejected "span completion was not installed")
+  let completion ← match call with
+    | .spans _ completion => pure completion
+    | .ordinary .. => return .error (rejected "span completion mode was not installed")
+    | .cleared => return .error (rejected "cleared call escaped span admission")
   let result ← Async.ofAsyncTask <| completion.result?.map (sync := true) fun
     | some result => (Except.ok result : Except IO.Error SpanCallResult)
     | none => Except.error (IO.userError
@@ -1732,36 +1813,40 @@ ReadyForQuery is awaited. -/
 def copyIn (conn : Connection) (sql : String)
     (next : Async (Option ByteArray)) : Async (Except Error String) := do
   let started ← IO.Promise.new
-  let call ← match ← submitBatch conn #[.simpleQuery sql] true (some started) with
-    | .error e => return .error e
-    | .ok call => pure call
-  match ← await started with
+  match ← submitBatch conn #[.simpleQuery sql] true (some started) with
   | .error e => pure (.error e)
-  | .ok _ =>
-    let mut producerFailure : Option String := none
-    let mut done := false
-    while !done do
-      let chunk? ← try next catch e =>
-        producerFailure := some (toString e)
-        pure none
-      match chunk? with
-      | some chunk =>
-        match ← submitCopyControl conn call.owner (.copyData chunk) with
-        | .ok () => pure ()
-        | .error e => return .error e
-      | none => done := true
-    let finish := match producerFailure with
-      | some reason => Machine.Request.copyFail reason
-      | none => Machine.Request.copyDone
-    match ← submitCopyControl conn call.owner finish with
+  | .ok (.ordinary owner completion _ _) =>
+    match ← await started with
     | .error e => pure (.error e)
-    | .ok () =>
-      match ← awaitCallCompletion call.completion with
+    | .ok _ =>
+      let mut producerFailure : Option String := none
+      let mut done := false
+      while !done do
+        let chunk? ← try next catch e =>
+          producerFailure := some (toString e)
+          pure none
+        match chunk? with
+        | some chunk =>
+          match ← submitCopyControl conn owner (.copyData chunk) with
+          | .ok () => pure ()
+          | .error e => return .error e
+        | none => done := true
+      let finish := match producerFailure with
+        | some reason => Machine.Request.copyFail reason
+        | none => Machine.Request.copyDone
+      match ← submitCopyControl conn owner finish with
       | .error e => pure (.error e)
-      | .ok events =>
-        match firstServerError events with
-        | some fields => pure (.error (.server fields))
-        | none => pure (.ok (commandTag events))
+      | .ok () =>
+        match ← awaitCallCompletion completion with
+        | .error e => pure (.error e)
+        | .ok events =>
+          match firstServerError events with
+          | some fields => pure (.error (.server fields))
+          | none => pure (.ok (commandTag events))
+  | .ok (.spans ..) =>
+    pure (.error (rejected "ordinary completion mode was not installed for COPY IN"))
+  | .ok .cleared =>
+    pure (.error (rejected "cleared call escaped COPY IN admission"))
 
 def copyInChunks (conn : Connection) (sql : String) (chunks : Array ByteArray) :
     Async (Except Error String) := do
@@ -1786,19 +1871,23 @@ def copyOut (conn : Connection) (sql : String) (sink : ByteArray → Async Unit)
     Async (Except Error String) := do
   let started ← IO.Promise.new
   let data ← Std.CloseableChannel.new
-  let call ← match ← submitBatch conn #[.simpleQuery sql] true (some started) (some data) with
-    | .error e => return .error e
-    | .ok call => pure call
-  match ← await started with
+  match ← submitBatch conn #[.simpleQuery sql] true (some started) (some data) with
   | .error e => pure (.error e)
-  | .ok _ =>
-    pumpCopyOut data sink
-    match ← awaitCallCompletion call.completion with
+  | .ok (.ordinary _ completion _ _) =>
+    match ← await started with
     | .error e => pure (.error e)
-    | .ok events =>
-      match firstServerError events with
-      | some fields => pure (.error (.server fields))
-      | none => pure (.ok (commandTag events))
+    | .ok _ =>
+      pumpCopyOut data sink
+      match ← awaitCallCompletion completion with
+      | .error e => pure (.error e)
+      | .ok events =>
+        match firstServerError events with
+        | some fields => pure (.error (.server fields))
+        | none => pure (.ok (commandTag events))
+  | .ok (.spans ..) =>
+    pure (.error (rejected "ordinary completion mode was not installed for COPY OUT"))
+  | .ok .cleared =>
+    pure (.error (rejected "cleared call escaped COPY OUT admission"))
 
 def listen (conn : Connection) (channel : String) : Async (Except Error Unit) := do
   let quoted := "\"" ++ channel.replace "\"" "\"\"" ++ "\""

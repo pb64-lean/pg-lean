@@ -590,18 +590,10 @@ private def pendingLifecycleFatalCase (modes : Array PendingLifecycleMode)
           snapshot.pending.size == modes.size - successfulPrefix)
         s!"{label}: completed prefix was not advanced before fatal detach"
       for index in [0:successfulPrefix] do
-        let some cleared := snapshot.pending.data[index]?
+        let some tombstone := snapshot.pending.data[index]?
           | throw (IO.userError s!"{label}: consumed slot {index} disappeared")
-        expect (cleared.owner == snapshot.clearedCall.owner)
-          s!"{label}: consumed slot {index} did not contain the tombstone owner"
-        match modes[index]! with
-        | .spans =>
-          expect cleared.spanCompletion.isNone
-            s!"{label}: consumed span slot {index} retained its completion"
-        | .ordinary =>
-          expect (cleared.spanCompletion.isNone && cleared.copyStarted.isNone &&
-              cleared.copyData.isNone)
-            s!"{label}: consumed ordinary slot {index} retained caller-only resources"
+        expect (tombstone matches .cleared)
+          s!"{label}: consumed slot {index} retained caller-only resources"
       let detached := ConnectionQueueBenchmark.detachPending snapshot
       expect (detached.calls.size == modes.size - successfulPrefix)
         s!"{label}: fatal detachment did not select the live suffix"
@@ -609,8 +601,12 @@ private def pendingLifecycleFatalCase (modes : Array PendingLifecycleMode)
       for offset in [0:detached.calls.size] do
         let some call := detached.calls[offset]?
           | throw (IO.userError s!"{label}: detached suffix omitted call {offset}")
-        expect (call.owner == ownerBase + successfulPrefix + offset &&
-            call.spanCompletion.isSome == (modes[successfulPrefix + offset]! == .spans))
+        let modeMatches := match call, modes[successfulPrefix + offset]! with
+          | .ordinary .., .ordinary => true
+          | .spans .., .spans => true
+          | _, _ => false
+        expect (call.owner? == some (ownerBase + successfulPrefix + offset) &&
+            modeMatches)
           s!"{label}: detached suffix call {offset} changed owner or mode"
     catch error =>
       discard <| releaseFatal.resolve ()
@@ -629,10 +625,10 @@ private def pendingLifecycleFatalCase (modes : Array PendingLifecycleMode)
   | .ok () => pure ()
   | .error error => throw error
 
-/-- Freeze the fatal completion lifecycle before PendingCall's completion
-representation changes: a lone span call and a mixed four-call suffix must
-all receive the same fatal error, while a successfully resolved prefix is
-cleared exactly and excluded from later fatal detachment. -/
+/-- Freeze the tagged pending-call fatal lifecycle: a lone span call and a
+mixed four-call suffix must all receive the same fatal error, while a
+successfully resolved prefix is cleared exactly and excluded from later fatal
+detachment. -/
 def pendingLifecycleFailureChecks : IO Unit := do
   pendingLifecycleFatalCase #[.spans] 0 "pending lifecycle depth 1 span"
   pendingLifecycleFatalCase #[.spans, .ordinary, .spans, .ordinary] 1
@@ -669,7 +665,7 @@ private def spanCompletionValues (results : Array SpanCallResult) (label : Strin
   pure values
 
 private def pendingOwners (st : @& ConnState) : List Machine.OwnerId :=
-  st.pending.toList.map (fun call => call.owner)
+  st.pending.toList.filterMap PendingCall.owner?
 
 private def expectSpanRouteSamplesEqual
     (reference candidate : ConnectionQueueBenchmark.RouteSample)
@@ -701,13 +697,10 @@ private def expectSpanRouteSamplesEqual
 
 private def makePendingCall (owner : Machine.OwnerId) (retainSpans : Bool) :
     IO PendingCall := do
-  let completion ← IO.Promise.new
-  let spanCompletion ←
-    if retainSpans then
-      some <$> (IO.Promise.new : IO (IO.Promise SpanCallResult))
-    else
-      pure none
-  pure { owner, completion, spanCompletion }
+  if retainSpans then
+    pure (.spans owner (← IO.Promise.new))
+  else
+    pure (.ordinary owner (← IO.Promise.new) none none)
 
 private def spanRouteRows (labelPrefix : String) (count : Nat) : Array Machine.SpanEvent :=
   Id.run do
@@ -755,9 +748,6 @@ production native-index scalar row-disposition implementation. -/
 private def spanRouteModelChecks : IO Unit := do
   let machine := (Machine.start { user := "span-route-model-test" }).1
   let routedMachine := { machine with txStatus := .idle }
-  let clearedCall : PendingCall := {
-    owner := 99
-    completion := ← IO.Promise.new }
   for spanFirst in #[true, false] do
     let firstOwner := 0
     let secondOwner := 1
@@ -772,7 +762,7 @@ private def spanRouteModelChecks : IO Unit := do
     let events := (ownerSpanEvents firstOwner firstRetains 4).append
       (ownerSpanEvents secondOwner secondRetains 3)
     let state : ConnState := {
-      machine, routing, pending, clearedCall, nextOwner := 2 }
+      machine, routing, pending, nextOwner := 2 }
     let reference := ConnectionQueueBenchmark.routeSpansReference
       (ConnectionQueueBenchmark.ownRouteState state) routedMachine events
     let candidate := ConnectionQueueBenchmark.routeSpansCandidate
@@ -799,7 +789,7 @@ private def spanRouteModelChecks : IO Unit := do
 
   -- No caller still drops retained-row events. Keeping the original state live
   -- also exercises the shared/COW path for both implementations.
-  let emptyState : ConnState := { machine, clearedCall }
+  let emptyState : ConnState := { machine }
   let noCallerRows := spanRouteRows "no-caller" 3
   let reference := ConnectionQueueBenchmark.routeSpansReference
     emptyState routedMachine noCallerRows
@@ -818,8 +808,7 @@ private def spanRouteModelChecks : IO Unit := do
     machine
     routing := ({} : CursorQueue Machine.TaggedOp).push {
       owner := 0, kind := .simpleQuery }
-    pending := ({} : CursorQueue PendingCall).push rowlessCall
-    clearedCall }
+    pending := ({} : CursorQueue PendingCall).push rowlessCall }
   let rowlessEvents : Array Machine.SpanEvent := #[
     .event (.parameterStatus "span_route_model" "rowless"),
     .event (.notice { fields := #[(UInt8.ofNat 77, "rowless notice")] }),
@@ -850,7 +839,6 @@ private def spanRouteModelChecks : IO Unit := do
         routing := ({} : CursorQueue Machine.TaggedOp).push {
           owner := 0, kind := .simpleQuery }
         pending := ({} : CursorQueue PendingCall).push call
-        clearedCall
         activeEvents := if retainSpans then #[] else #[.commandComplete "seed"]
         activeSpanRows := if retainSpans then
           #[DataRowSpans.ofCells #[some (ascii "seed")]] else #[] }
@@ -877,9 +865,6 @@ def connectionQueueChecks : IO Unit := do
   let depth := 6
   let machine := (Machine.start { user := "connection-queue-test" }).1
   let routedMachine := { machine with txStatus := .idle }
-  let clearedCall : PendingCall := {
-    owner := depth
-    completion := ← IO.Promise.new }
   let ownerTag (owner : Machine.OwnerId) : String := s!"queue-owner-{owner}"
   let ownerEvents (owner : Machine.OwnerId) : Array Machine.Event :=
     #[.commandComplete (ownerTag owner), .ready .idle]
@@ -888,11 +873,11 @@ def connectionQueueChecks : IO Unit := do
   let mut allEvents : Array Machine.Event := #[]
   for owner in [0:depth] do
     routing := routing.push { owner, kind := .simpleQuery }
-    pending := pending.push { owner, completion := ← IO.Promise.new }
+    pending := pending.push (.ordinary owner (← IO.Promise.new) none none)
     for event in ownerEvents owner do
       allEvents := allEvents.push event
   let state : ConnState := {
-    machine, routing, pending, clearedCall, nextOwner := depth }
+    machine, routing, pending, nextOwner := depth }
   let coalesced ← ConnectionQueueBenchmark.measureRoute
     (ConnectionQueueBenchmark.ownRouteState state) routedMachine allEvents
   expect (coalesced.actions.completions.size == depth)
@@ -917,8 +902,8 @@ def connectionQueueChecks : IO Unit := do
   let sharedFirst ← ConnectionQueueBenchmark.measureRoute state routedMachine
     (ownerEvents 0)
   expect (sharedFirst.next.pending.head == 1 &&
-      sharedFirst.next.pending.data[0]?.map (·.owner) == some depth &&
-      state.pending.data[0]?.map (·.owner) == some 0)
+      (sharedFirst.next.pending.data[0]? matches some PendingCall.cleared) &&
+      state.pending.data[0]?.bind PendingCall.owner? == some 0)
     "connection queue shared-state clearing semantics"
 
   let splitFirst ← ConnectionQueueBenchmark.measureRoute
@@ -945,7 +930,7 @@ def connectionQueueChecks : IO Unit := do
   expect (partiallyDrained.pending.head == 2 && partiallyDrained.pending.size == 4)
     "connection queue established consumed prefix"
   for index in [0:2] do
-    expect (partiallyDrained.pending.data[index]?.map (·.owner) == some depth)
+    expect (partiallyDrained.pending.data[index]? matches some PendingCall.cleared)
       s!"connection queue cleared consumed caller {index}"
   let active ← ConnectionQueueBenchmark.measureRoute partiallyDrained routedMachine
     #[.commandComplete (ownerTag 2)]
@@ -956,7 +941,7 @@ def connectionQueueChecks : IO Unit := do
   for offset in [0:4] do
     let some call := detached.calls[offset]?
       | throw (IO.userError s!"connection queue missing detached caller {offset}")
-    expect (call.owner == offset + 2)
+    expect (call.owner? == some (offset + 2))
       s!"connection queue detached live caller {offset}"
   expect (detached.next.life == .closed && detached.next.routing.isEmpty &&
       detached.next.pending.isEmpty && detached.next.activeEvents.isEmpty &&
