@@ -974,6 +974,37 @@ updates, and the four per-request `Except (State × ByteArray)` results. -/
   let out := out ++ Frontend.sync
   pure (withPipe s pipe, out)
 
+/-- The exact logical request batch used to prove unnamed prepared execution.
+The specialized executor never evaluates this helper. -/
+@[inline] private def unnamedPreparedRequests
+    (statement : String) (paramFormats : Array UInt16)
+    (params : Array (Option ByteArray)) (resultFormats : Array UInt16) :
+    Array Request := #[
+  .bind "" statement paramFormats params resultFormats,
+  .describePortal "", .execute "" 0, .sync]
+
+/-- Executable admission for the exact unnamed prepared batch.  It returns
+the ordinary first-Bind rejection directly in every inadmissible state, and
+otherwise encodes/enqueues the four operations without requests or an array. -/
+private def submitUnnamedPreparedCandidate
+    (s : State) (statement : String) (paramFormats : Array UInt16)
+    (params : Array (Option ByteArray)) (resultFormats : Array UInt16) :
+    Except PgError (State × ByteArray) :=
+  match s.phase with
+  | .running pipe =>
+    match pipe.current with
+    | some op =>
+      match op.progress with
+      | .copyIn _ false => .error (.rejectedInvalid "COPY IN in progress")
+      | _ =>
+        if pipe.aborted then .error .rejectedAborted
+        else submitPreparedBatch s pipe statement paramFormats params resultFormats
+    | none =>
+      if pipe.aborted then .error .rejectedAborted
+      else submitPreparedBatch s pipe statement paramFormats params resultFormats
+  | .startup _ => .error (.rejectedInvalid "connection still starting up")
+  | .closed => .error (.rejectedInvalid "connection closed")
+
 /-- Executable specialization for the exact unnamed prepared-execution batch
 emitted by the connection shell.  Every other request array and every state in
 which Bind would be rejected delegates to `submitArray` unchanged. -/
@@ -1161,6 +1192,113 @@ private theorem submitPreparedBatch_eq_submitArray
   rw [submit_sync_of_admitted s pipe3 haborted3 hcopy3]
   simp [submitPreparedBatch, pipe1, pipe2, pipe3]
 
+private theorem submitUnnamedPreparedCandidate_eq_submitArray
+    (s : State) (statement : String) (paramFormats : Array UInt16)
+    (params : Array (Option ByteArray)) (resultFormats : Array UInt16) :
+    submitUnnamedPreparedCandidate s statement paramFormats params resultFormats =
+      submitArray s
+        (unnamedPreparedRequests statement paramFormats params resultFormats)
+        0 ByteArray.empty := by
+  fun_cases submitUnnamedPreparedCandidate s statement paramFormats params resultFormats <;>
+    try rfl
+  case case1 =>
+    rename_i pipe hphase op hcurrent info hprogress
+    have hfirst : submit s
+        (.bind "" statement paramFormats params resultFormats) =
+        .error (.rejectedInvalid "COPY IN in progress") := by
+      simp [submit, hphase, submitRunning, hcurrent, hprogress]
+      rfl
+    rw [submitArray_eq_submitList_drop]
+    simp [unnamedPreparedRequests, submitList, hfirst]
+  case case2 =>
+    rename_i pipe hphase op hcurrent haborted hprogress
+    have hs : { s with phase := .running pipe } = s := by
+      rw [← hphase]
+    have hcopy : ∀ current, pipe.current = some current →
+        ∀ info, current.progress ≠ .copyIn info false := by
+      intro current hcurrent' info
+      rw [hcurrent] at hcurrent'
+      cases hcurrent'
+      exact hprogress info
+    have hfirst : submit s
+        (.bind "" statement paramFormats params resultFormats) =
+        .error .rejectedAborted := by
+      rw [← hs, submit_eq_submitIdle_of_admitted s pipe _ hcopy]
+      unfold submitIdle
+      rw [haborted]
+      rfl
+    rw [submitArray_eq_submitList_drop]
+    simp [unnamedPreparedRequests, submitList, hfirst]
+  case case3 =>
+    rename_i pipe hphase op hcurrent haborted hprogress
+    have hs : { s with phase := .running pipe } = s := by
+      rw [← hphase]
+    have haborted' : pipe.aborted = false := by
+      cases hbool : pipe.aborted with
+      | false => rfl
+      | true => exact (haborted hbool).elim
+    have hcopy : ∀ current, pipe.current = some current →
+        ∀ info, current.progress ≠ .copyIn info false := by
+      intro current hcurrent' info
+      rw [hcurrent] at hcurrent'
+      cases hcurrent'
+      exact hprogress info
+    simpa [unnamedPreparedRequests, hs] using
+      submitPreparedBatch_eq_submitArray s pipe statement paramFormats params
+        resultFormats haborted' hcopy
+  case case4 =>
+    rename_i pipe hphase hcurrent haborted
+    have hs : { s with phase := .running pipe } = s := by
+      rw [← hphase]
+    have hcopy : ∀ current, pipe.current = some current →
+        ∀ info, current.progress ≠ .copyIn info false := by
+      intro current hcurrent' info
+      rw [hcurrent] at hcurrent'
+      cases hcurrent'
+    have hfirst : submit s
+        (.bind "" statement paramFormats params resultFormats) =
+        .error .rejectedAborted := by
+      rw [← hs, submit_eq_submitIdle_of_admitted s pipe _ hcopy]
+      unfold submitIdle
+      rw [haborted]
+      rfl
+    rw [submitArray_eq_submitList_drop]
+    simp [unnamedPreparedRequests, submitList, hfirst]
+  case case5 =>
+    rename_i pipe hphase hcurrent haborted
+    have hs : { s with phase := .running pipe } = s := by
+      rw [← hphase]
+    have haborted' : pipe.aborted = false := by
+      cases hbool : pipe.aborted with
+      | false => rfl
+      | true => exact (haborted hbool).elim
+    have hcopy : ∀ current, pipe.current = some current →
+        ∀ info, current.progress ≠ .copyIn info false := by
+      intro current hcurrent' info
+      rw [hcurrent] at hcurrent'
+      cases hcurrent'
+    simpa [unnamedPreparedRequests, hs] using
+      submitPreparedBatch_eq_submitArray s pipe statement paramFormats params
+        resultFormats haborted' hcopy
+  case case6 =>
+    rename_i auth hphase
+    have hfirst : submit s
+        (.bind "" statement paramFormats params resultFormats) =
+        .error (.rejectedInvalid "connection still starting up") := by
+      simp [submit, hphase]
+      rfl
+    rw [submitArray_eq_submitList_drop]
+    simp [unnamedPreparedRequests, submitList, hfirst]
+  case case7 =>
+    rename_i hphase
+    have hfirst : submit s
+        (.bind "" statement paramFormats params resultFormats) =
+        .error (.rejectedInvalid "connection closed") := by
+      simp [submit, hphase]
+      rfl
+    rw [submitArray_eq_submitList_drop]
+    simp [unnamedPreparedRequests, submitList, hfirst]
+
 private theorem array_eq_four_getElem (reqs : Array Request)
     (hsize : reqs.size = 4) :
     reqs = #[reqs[0]'(by omega), reqs[1]'(by omega),
@@ -1233,6 +1371,28 @@ private theorem submitAllCandidate_eq_submitArray
 def submitAll (s : State) (reqs : @& Array Request) :
     Except PgError (State × ByteArray) :=
   submitArray s reqs 0 ByteArray.empty
+
+/-- Submit the exact unnamed prepared-execution batch.  Its logical
+definition is the ordinary four-request `submitAll`; the executable
+implementation performs the same admission, queue transitions, and encoding
+without constructing requests or their array in the executable path. -/
+@[implemented_by submitUnnamedPreparedCandidate]
+def submitUnnamedPrepared (s : State) (statement : String)
+    (paramFormats : Array UInt16) (params : Array (Option ByteArray))
+    (resultFormats : Array UInt16) : Except PgError (State × ByteArray) :=
+  submitAll s #[
+    .bind "" statement paramFormats params resultFormats,
+    .describePortal "", .execute "" 0, .sync]
+
+theorem submitUnnamedPrepared_eq_submitAll
+    (s : State) (statement : String) (paramFormats : Array UInt16)
+    (params : Array (Option ByteArray)) (resultFormats : Array UInt16) :
+    submitUnnamedPrepared s statement paramFormats params resultFormats =
+      submitAll s #[
+        .bind "" statement paramFormats params resultFormats,
+        .describePortal "", .execute "" 0, .sync] := by
+  unfold submitUnnamedPrepared
+  rfl
 
 namespace MachineSubmitBenchmark
 
@@ -1636,6 +1796,24 @@ theorem submitAll_error_rejection {s : State} {reqs : Array Request} {e : PgErro
         rw [hsub] at h
         exact ih h
   exact go
+
+/-- Exact prepared admission preserves the machine invariant. -/
+theorem submitUnnamedPrepared_wellFormed {s s' : State} {statement : String}
+    {paramFormats : Array UInt16} {params : Array (Option ByteArray)}
+    {resultFormats : Array UInt16} {out : ByteArray} (hwf : s.WellFormed)
+    (h : submitUnnamedPrepared s statement paramFormats params resultFormats =
+      .ok (s', out)) : s'.WellFormed := by
+  rw [submitUnnamedPrepared_eq_submitAll] at h
+  exact submitAll_wellFormed hwf h
+
+/-- Exact prepared admission retains the ordinary rejection taxonomy. -/
+theorem submitUnnamedPrepared_error_rejection {s : State} {statement : String}
+    {paramFormats : Array UInt16} {params : Array (Option ByteArray)}
+    {resultFormats : Array UInt16} {e : PgError}
+    (h : submitUnnamedPrepared s statement paramFormats params resultFormats = .error e) :
+    e = .rejectedAborted ∨ ∃ why, e = .rejectedInvalid why := by
+  rw [submitUnnamedPrepared_eq_submitAll] at h
+  exact submitAll_error_rejection h
 
 private theorem aborted_false_of_current {pipe : Pipeline} (hwf : pipe.WellFormed)
     {op : CurrentOp} (hcur : pipe.current = some op) : pipe.aborted = false := by

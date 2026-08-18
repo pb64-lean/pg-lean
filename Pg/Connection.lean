@@ -435,6 +435,29 @@ operations immediately before the queue fold. -/
     CursorQueue Machine.TaggedOp :=
   appendRequestRoutingLoop reqs owner 0 routing
 
+/-- Append the four response-bearing operations of unnamed prepared
+execution without constructing or scanning their request array. -/
+@[inline] private def appendUnnamedPreparedRouting
+    (routing : CursorQueue Machine.TaggedOp) (owner : Machine.OwnerId) :
+    CursorQueue Machine.TaggedOp :=
+  let routing := routing.push { owner, kind := .bind }
+  let routing := routing.push { owner, kind := .describePortal }
+  let routing := routing.push { owner, kind := .execute }
+  routing.push { owner, kind := .sync }
+
+/-- Direct prepared routing is physically identical to generic routing,
+including any retained dead prefix and its cursor. -/
+private theorem appendUnnamedPreparedRouting_eq_appendRequestRouting
+    (routing : CursorQueue Machine.TaggedOp) (owner : Machine.OwnerId)
+    (statement : String) (paramFormats : Array UInt16)
+    (params : Array (Option ByteArray)) (resultFormats : Array UInt16) :
+    appendUnnamedPreparedRouting routing owner =
+      appendRequestRouting routing owner #[
+        .bind "" statement paramFormats params resultFormats,
+        .describePortal "", .execute "" 0, .sync] := by
+  simp [appendUnnamedPreparedRouting, appendRequestRouting,
+    appendRequestRoutingLoop, requestOpKind?]
+
 private structure CompletionAction where
   promise : IO.Promise (Except Error (Array Machine.Event))
   result : Except Error (Array Machine.Event)
@@ -1647,7 +1670,80 @@ private def validateRun (reqs : Array Machine.Request) : Except Error Unit := do
       "run does not allow extended requests before a simpleQuery boundary; end extended batches with sync")
   pure ()
 
+/-- The exact unnamed prepared batch statically satisfies every generic
+`run` validation gate. -/
+private theorem validateRun_unnamedPrepared
+    (statement : String) (paramFormats : Array UInt16)
+    (params : Array (Option ByteArray)) (resultFormats : Array UInt16) :
+    validateRun #[
+      .bind "" statement paramFormats params resultFormats,
+      .describePortal "", .execute "" 0, .sync] = .ok () := by
+  simp [validateRun, validateRunPrefix, isBoundary, isRunControl]
+  rfl
+
 end Connection
+
+namespace PreparedAdmissionBenchmark
+
+/-- Exact observable result of the pure prepared-admission composite. -/
+structure Result where
+  machine : Machine.State
+  wire : ByteArray
+  routing : CursorQueue Machine.TaggedOp
+
+/-- Former production composite: construct and validate the request array,
+submit it through the compiled production array seam (`submitAll`, including
+its PG-22 specialization), then scan it again for routing.  The array is
+intentionally constructed inside every call. -/
+@[noinline] def reference (machine : Machine.State)
+    (routing : CursorQueue Machine.TaggedOp) (owner : Machine.OwnerId)
+    (statement : String) (paramFormats : Array UInt16)
+    (params : Array (Option ByteArray)) (resultFormats : Array UInt16) :
+    Except Error Result :=
+  let reqs : Array Machine.Request := #[
+    .bind "" statement paramFormats params resultFormats,
+    .describePortal "", .execute "" 0, .sync]
+  match Connection.validateRun reqs with
+  | .error error => .error error
+  | .ok () =>
+    match Machine.submitAll machine reqs with
+    | .error error => .error (.rejected error)
+    | .ok (next, wire) =>
+      .ok (Result.mk next wire (appendRequestRouting routing owner reqs))
+
+/-- Exact production prepared-admission composite. -/
+@[noinline] def candidate (machine : Machine.State)
+    (routing : CursorQueue Machine.TaggedOp) (owner : Machine.OwnerId)
+    (statement : String) (paramFormats : Array UInt16)
+    (params : Array (Option ByteArray)) (resultFormats : Array UInt16) :
+    Except Error Result :=
+  match Machine.submitUnnamedPrepared machine statement paramFormats params resultFormats with
+  | .error error => .error (.rejected error)
+  | .ok (next, wire) =>
+    .ok (Result.mk next wire (appendUnnamedPreparedRouting routing owner))
+
+/-- The optimized pure composite is exactly the former validate/submit/route
+composite over complete machine state, wire bytes, physical routing storage,
+and errors. -/
+theorem candidate_eq_reference (machine : Machine.State)
+    (routing : CursorQueue Machine.TaggedOp) (owner : Machine.OwnerId)
+    (statement : String) (paramFormats : Array UInt16)
+    (params : Array (Option ByteArray)) (resultFormats : Array UInt16) :
+    candidate machine routing owner statement paramFormats params resultFormats =
+      reference machine routing owner statement paramFormats params resultFormats := by
+  unfold candidate reference
+  simp only [Connection.validateRun_unnamedPrepared]
+  rw [Machine.submitUnnamedPrepared_eq_submitAll]
+  cases hsubmit : Machine.submitAll machine #[
+      .bind "" statement paramFormats params resultFormats,
+      .describePortal "", .execute "" 0, .sync] with
+  | error error => rfl
+  | ok result =>
+    obtain ⟨next, wire⟩ := result
+    rw [appendUnnamedPreparedRouting_eq_appendRequestRouting routing owner statement
+      paramFormats params resultFormats]
+
+end PreparedAdmissionBenchmark
 
 namespace ConnectionQueueBenchmark
 
@@ -1751,6 +1847,49 @@ private def submitSpanBatch (conn : Connection) (reqs : Array Machine.Request) :
               (.ok call, { current with
                 machine
                 routing := appendRequestRouting current.routing owner reqs
+                pending := current.pending.push call
+                nextOwner := owner + 1 })
+  match submitted with
+  | .rejected e => pure (.error e)
+  | .failed e calls =>
+    finishFailure conn e calls
+    pure (.error e)
+  | .ok call => pure (.ok call)
+
+set_option compiler.small 11 in
+/-- Span admission specialized for the statically valid unnamed prepared
+batch.  `validateRun_unnamedPrepared` proves that omitting the generic scan
+does not change admission.  Promise creation and the complete coordinator,
+writer, failure, pending, and owner transaction remain identical to
+`submitSpanBatch`. -/
+private def submitUnnamedPreparedSpanBatch (conn : Connection)
+    (statement : String) (paramFormats : Array UInt16)
+    (params : Array (Option ByteArray)) (resultFormats : Array UInt16) :
+    IO (Except Error PendingCall) := do
+  let completion : IO.Promise SpanCallResult ← IO.Promise.new
+  let submitted : CoordinatorResult PendingCall ← conn.state.atomically do
+    let st ← get
+    match st.life with
+    | .closing | .closed => pure (.rejected Error.closed)
+    | .open =>
+      if st.exclusiveOwner.isSome then
+        pure (.rejected (rejected "a COPY operation owns the connection"))
+      else
+        match Machine.submitUnnamedPrepared st.machine statement paramFormats params
+            resultFormats with
+        | .error e => pure (.rejected (.rejected e))
+        | .ok (machine, bytes) =>
+          let owner := st.nextOwner
+          let call := PendingCall.spans owner completion
+          match ← enqueueApplicationLocked conn bytes with
+          | .error error =>
+            let calls ← modifyGet detachFailure
+            pure (.failed error calls)
+          | .ok () =>
+            modifyGet fun current =>
+              (.ok call, { current with
+                machine
+                routing := appendUnnamedPreparedRouting current.routing owner
                 pending := current.pending.push call
                 nextOwner := owner + 1 })
   match submitted with
@@ -1892,11 +2031,8 @@ def executeSpans (conn : Connection) (statement : String)
     (params : Array (Option ByteArray) := #[])
     (paramFormats : Array UInt16 := #[])
     (resultFormats : Array UInt16 := #[]) : Async (Except Error SpanRows) := do
-  let call ← match ← submitSpanBatch conn #[
-    .bind "" statement paramFormats params resultFormats,
-    .describePortal "",
-    .execute "" 0,
-    .sync] with
+  let call ← match ← submitUnnamedPreparedSpanBatch conn statement paramFormats params
+      resultFormats with
     | .error error => return .error error
     | .ok call => pure call
   let completion ← match call with

@@ -57,6 +57,12 @@ lean_test(
 )
 
 lean_test(
+    name = "pg_prepared_admission_test",
+    srcs = ["PreparedAdmissionTest.lean"],
+    deps = ["//Pg:connection"],
+)
+
+lean_test(
     name = "pg_flow_test",
     srcs = ["FlowTest.lean"],
     deps = [

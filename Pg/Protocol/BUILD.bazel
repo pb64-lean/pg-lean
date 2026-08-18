@@ -53,6 +53,7 @@ lean_assurance_test(
         "Pg.Protocol.Machine.start_wellFormed",
         "Pg.Protocol.Machine.submit_wellFormed",
         "Pg.Protocol.Machine.submitAll_wellFormed",
+        "Pg.Protocol.Machine.submitUnnamedPrepared_wellFormed",
         "Pg.Protocol.Machine.step_wellFormed",
         "Pg.Protocol.Machine.feed_wellFormed",
         # FIFO attribution: the shell's queue of outstanding operations tracks
@@ -120,6 +121,7 @@ lean_assurance_test(
     expected_implemented_by = {
         "Pg.Protocol.Frontend.bind": "Pg.Protocol.Frontend.bindCandidate",
         "Pg.Protocol.Machine.submitAll": "Pg.Protocol.Machine.submitAllCandidate",
+        "Pg.Protocol.Machine.submitUnnamedPrepared": "Pg.Protocol.Machine.submitUnnamedPreparedCandidate",
     },
     expected_extern_declarations = {},
     expected_native_targets = [],

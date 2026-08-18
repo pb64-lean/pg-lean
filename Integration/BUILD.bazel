@@ -72,6 +72,16 @@ lean_binary(
     deps = ["//Pg/Protocol:protocol"],
 )
 
+# Focused, opt-in differential/counter harness for the complete scalar
+# unnamed-prepared validate/machine/routing admission composite.
+lean_binary(
+    name = "prepared_admission_bench",
+    testonly = True,
+    srcs = ["PreparedAdmissionBench.lean"],
+    tags = ["manual"],
+    deps = ["//Pg:connection"],
+)
+
 # Focused, opt-in differential/counter harness for the persistent unnamed
 # DescribePortal and unlimited Execute frontend frames.
 lean_binary(

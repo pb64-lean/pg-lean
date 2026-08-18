@@ -87,6 +87,9 @@ lean_assurance_test(
         "Pg.ConnectConfig.applyQueryPairs_render",
         "Pg.ConnectConfig.splitAllChar_renderQuery",
         "Pg.ConnectConfig.parseUri_renderUri_query",
+        # The scalar prepared path is exactly the former validated composite,
+        # including complete machine/wire/error output and physical routing.
+        "Pg.PreparedAdmissionBenchmark.candidate_eq_reference",
     ],
     principal_theorem_types = PG_ROOT_PRINCIPAL_TYPES,
     expected_unsafe_constants = [],
@@ -100,6 +103,7 @@ lean_assurance_test(
     expected_implemented_by = {
         "Pg.Protocol.Frontend.bind": "Pg.Protocol.Frontend.bindCandidate",
         "Pg.Protocol.Machine.submitAll": "Pg.Protocol.Machine.submitAllCandidate",
+        "Pg.Protocol.Machine.submitUnnamedPrepared": "Pg.Protocol.Machine.submitUnnamedPreparedCandidate",
     },
     expected_extern_declarations = {},
     expected_native_targets = [
