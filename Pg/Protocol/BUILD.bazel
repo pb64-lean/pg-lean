@@ -117,7 +117,9 @@ lean_assurance_test(
     expected_unsafe_constants = [],
     expected_partial_definitions = [],
     expected_opaque_constants = [],
-    expected_implemented_by = {},
+    expected_implemented_by = {
+        "Pg.Protocol.Frontend.bind": "Pg.Protocol.Frontend.bindCandidate",
+    },
     expected_extern_declarations = {},
     expected_native_targets = [],
     deps = [":protocol"],

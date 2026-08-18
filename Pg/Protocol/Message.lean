@@ -51,6 +51,38 @@ def putInt32 (out : ByteArray) (v : Int32) : ByteArray :=
 def putCString (out : ByteArray) (s : String) : ByteArray :=
   (out ++ s.toUTF8).push 0
 
+/- Writer laws used by direct frame encoders.  They live beside the primitive
+definitions because imported definition bodies are deliberately opaque under
+Lean's module system. -/
+theorem push_append_left (pre out : ByteArray) (value : UInt8) :
+    (pre ++ out).push value = pre ++ out.push value := by
+  apply ByteArray.ext
+  simp only [ByteArray.data_push, ByteArray.data_append, Array.append_push]
+
+theorem putUInt16_append_left (pre out : ByteArray) (value : UInt16) :
+    putUInt16 (pre ++ out) value = pre ++ putUInt16 out value := by
+  simp only [putUInt16, push_append_left]
+
+theorem putUInt32_append_left (pre out : ByteArray) (value : UInt32) :
+    putUInt32 (pre ++ out) value = pre ++ putUInt32 out value := by
+  simp only [putUInt32, push_append_left]
+
+theorem putInt32_append_left (pre out : ByteArray) (value : Int32) :
+    putInt32 (pre ++ out) value = pre ++ putInt32 out value := by
+  simp only [putInt32, putUInt32_append_left]
+
+theorem putUInt16_size (out : ByteArray) (value : UInt16) :
+    (putUInt16 out value).size = out.size + 2 := by
+  simp only [putUInt16, ByteArray.size_push]
+
+theorem putUInt32_size (out : ByteArray) (value : UInt32) :
+    (putUInt32 out value).size = out.size + 4 := by
+  simp only [putUInt32, ByteArray.size_push]
+
+theorem putInt32_size (out : ByteArray) (value : Int32) :
+    (putInt32 out value).size = out.size + 4 := by
+  simp only [putInt32, putUInt32_size]
+
 -- Big-endian primitive readers over a ByteArray at an offset. Bounds are the
 -- caller's responsibility only in the sense that failures are `none`.
 
@@ -479,6 +511,12 @@ end FrontendTag
 /-- Convenience: frame a frontend message from its typed tag. -/
 def frame (tag : FrontendTag) (payload : ByteArray := ByteArray.empty) : ByteArray :=
   RawMessage.encode { tag := tag.toUInt8, payload }
+
+theorem frame_eq_header_append (tag : FrontendTag) (payload : ByteArray) :
+    frame tag payload =
+      putUInt32 (ByteArray.empty.push tag.toUInt8)
+        (payload.size + lengthFieldSize).toUInt32 ++ payload := by
+  rfl
 
 /-- The simple-query message: `Q` + SQL as cstring. -/
 def encodeQuery (sql : String) : ByteArray :=

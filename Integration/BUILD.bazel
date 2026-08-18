@@ -82,6 +82,15 @@ lean_binary(
     deps = ["//Pg/Protocol:protocol"],
 )
 
+# Focused, opt-in differential/counter harness for the direct Bind encoder.
+lean_binary(
+    name = "frontend_bind_encoder_bench",
+    testonly = True,
+    srcs = ["FrontendBindEncoderBench.lean"],
+    tags = ["manual"],
+    deps = ["//Pg/Protocol:protocol"],
+)
+
 # Focused, opt-in lifecycle/counter harness for the promises and pending-call
 # representation used by ordinary and retained-span executions.
 lean_binary(

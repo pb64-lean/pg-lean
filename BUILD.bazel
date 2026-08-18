@@ -97,7 +97,9 @@ lean_assurance_test(
         "Pg.Connection.Pg.writerLoop",
     ],
     expected_opaque_constants = [],
-    expected_implemented_by = {},
+    expected_implemented_by = {
+        "Pg.Protocol.Frontend.bind": "Pg.Protocol.Frontend.bindCandidate",
+    },
     expected_extern_declarations = {},
     expected_native_targets = [
         "@tls13-lean++_repo_rules+hacl//:hacl",
