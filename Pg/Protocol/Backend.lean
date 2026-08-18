@@ -107,6 +107,26 @@ def nullSpan : Nat := 1 <<< (2 * spanBits)
 
 @[expose, inline] def size (row : DataRowSpans) : Nat := row.spans.size
 
+/-- Read a packed cell descriptor when the caller has already established the
+row arity.  The proof is erased at runtime, so generated prepared decoders can
+reuse one row-size check instead of repeating a bounds branch for every cell. -/
+@[expose, inline] def spanAt (row : @& DataRowSpans) (index : Nat)
+    (h : index < row.size) : Nat :=
+  row.spans[index]'(by simpa only [size] using h)
+
+/-- `spanAt` is the ordinary proof-indexed array access to the packed span
+table; the wrapper only gives callers a bound stated in terms of `row.size`. -/
+theorem spanAt_eq_getElem (row : DataRowSpans) (index : Nat)
+    (h : index < row.size) :
+    row.spanAt index h = row.spans[index] := rfl
+
+/-- The proof-indexed accessor is exactly the successful branch of the
+optional array lookup used by the compatibility API. -/
+theorem getElem?_eq_some_spanAt (row : DataRowSpans) (index : Nat)
+    (h : index < row.size) : row.spans[index]? = some (row.spanAt index h) := by
+  unfold spanAt
+  rw [Array.getElem?_eq_getElem]
+
 /-- Materialize one cell.  The outer `Option` distinguishes an invalid index
 from a PostgreSQL NULL. -/
 def cell? (row : @& DataRowSpans) (index : Nat) : Option (Option ByteArray) := do

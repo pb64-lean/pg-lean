@@ -95,6 +95,38 @@ def decodeDataRowValue [PgDecode α] [PgDecodeSpan α] (oid : UInt32) (format : 
       | some value => PgDecode.decodeText oid value
       | none => throw "text value is not valid UTF-8"
 
+/-- Decode a retained DataRow cell after the caller has already proved the
+index is present.  This preserves NULL, payload-span validation, format
+dispatch, UTF-8 validation, and codec behavior while erasing the impossible
+missing-column branch from generated code. -/
+def decodeDataRowValueAt [PgDecode α] [PgDecodeSpan α] (oid : UInt32)
+    (format : UInt16) (row : @& Protocol.DataRowSpans) (index : Nat)
+    (h : index < row.size) : Except String α := do
+  let span := row.spanAt index h
+  if span == Protocol.DataRowSpans.nullSpan then
+    PgDecode.decodeNull
+  else
+    let offset := Protocol.DataRowSpans.spanOffset span
+    let length := Protocol.DataRowSpans.spanLength span
+    unless offset + length ≤ row.payload.size do
+      throw s!"column {index} has an invalid payload span"
+    if format == 1 then
+      PgDecodeSpan.decodeBinarySpan oid row.payload offset length
+    else
+      match String.fromUTF8? (row.payload.extract offset (offset + length)) with
+      | some value => PgDecode.decodeText oid value
+      | none => throw "text value is not valid UTF-8"
+
+/-- Supplying a valid index changes only how the packed descriptor is reached;
+the proof-indexed decoder has exactly the compatibility decoder's result. -/
+theorem decodeDataRowValueAt_eq_decodeDataRowValue [PgDecode α] [PgDecodeSpan α]
+    (oid : UInt32) (format : UInt16) (row : Protocol.DataRowSpans)
+    (index : Nat) (h : index < row.size) :
+    decodeDataRowValueAt (α := α) oid format row index h =
+      decodeDataRowValue (α := α) oid format row index := by
+  unfold decodeDataRowValueAt decodeDataRowValue
+  rw [Protocol.DataRowSpans.getElem?_eq_some_spanAt row index h]
+
 /-- Encoded parameter with its format code, for `Connection.execute`-style
 calls: `param (42 : Int)`. -/
 def param (α : Type) [PgEncode α] (x : α) : UInt16 × Option ByteArray :=

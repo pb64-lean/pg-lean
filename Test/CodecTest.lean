@@ -50,6 +50,17 @@ borrowed payload exercises the increment required at an escape point. -/
 @[noinline] def decodeOwnedBytea (value : Option ByteArray) : Except String ByteArray :=
   decodeValue Oid.bytea 1 value
 
+/-- Introduce the proof from a runtime fixture without baking a second decoder
+into the test.  The failure branch makes a malformed fixture fail distinctly
+instead of silently exercising the compatibility decoder's missing-cell path. -/
+def decodeRetainedAt (α : Type) [PgDecode α] [PgDecodeSpan α]
+    (oid : UInt32) (format : UInt16) (row : Protocol.DataRowSpans)
+    (index : Nat) : Except String α :=
+  if h : index < row.size then
+    decodeDataRowValueAt (α := α) oid format row index h
+  else
+    throw s!"test fixture has no retained column {index}"
+
 /-- A downstream-style positional `PgDecode.mk` declaration. Its continued
 compilation pins the established three-field constructor shape, while the
 generic `PgDecodeSpan` instance supplies exact-cell fallback automatically. -/
@@ -214,6 +225,51 @@ def main : IO Unit := do
     "span empty text is not NULL"
   expectErr (decodeDataRowValue (α := Int) Oid.int8 1 spanValues 7)
     "span missing column"
+
+  -- A caller that already proved the row arity sees exactly the compatibility
+  -- decoder's value or complete error, while each packed descriptor is the
+  -- successful result of the former optional lookup.
+  for index in [0:spanValues.size] do
+    if h : index < spanValues.size then
+      expect (spanValues.spans[index]? == some (spanValues.spanAt index h))
+        s!"proof-indexed span accessor {index}"
+  expectSame
+    (decodeRetainedAt Int64 Oid.int8 1 spanValues 1)
+    (decodeDataRowValue (α := Int64) Oid.int8 1 spanValues 1)
+    "proof-indexed span int8"
+  expectSame
+    (decodeRetainedAt String Oid.text 0 spanValues 0)
+    (decodeDataRowValue (α := String) Oid.text 0 spanValues 0)
+    "proof-indexed span nonempty text"
+  expectSame
+    (decodeRetainedAt ByteArray Oid.bytea 1 spanValues 4)
+    (decodeDataRowValue (α := ByteArray) Oid.bytea 1 spanValues 4)
+    "proof-indexed span bytea"
+  expectSame
+    (decodeRetainedAt LegacyBinary Oid.bytea 1 spanValues 4)
+    (decodeDataRowValue (α := LegacyBinary) Oid.bytea 1 spanValues 4)
+    "proof-indexed span generic fallback"
+  expectSame
+    (decodeRetainedAt (Option Int) Oid.int8 1 spanValues 5)
+    (decodeDataRowValue (α := Option Int) Oid.int8 1 spanValues 5)
+    "proof-indexed span NULL"
+  expectSame
+    (decodeRetainedAt Int Oid.int8 1 spanValues 5)
+    (decodeDataRowValue (α := Int) Oid.int8 1 spanValues 5)
+    "proof-indexed span rejected NULL"
+  expectSame
+    (decodeRetainedAt String Oid.text 0 spanValues 6)
+    (decodeDataRowValue (α := String) Oid.text 0 spanValues 6)
+    "proof-indexed span empty text"
+  expectSame
+    (decodeRetainedAt Int64 Oid.int8 1 spanValues 0)
+    (decodeDataRowValue (α := Int64) Oid.int8 1 spanValues 0)
+    "proof-indexed span binary codec error"
+  let invalidUtf8Span := Protocol.DataRowSpans.ofCells #[some (hex "ff fe")]
+  expectSame
+    (decodeRetainedAt String Oid.text 0 invalidUtf8Span 0)
+    (decodeDataRowValue (α := String) Oid.text 0 invalidUtf8Span 0)
+    "proof-indexed span invalid UTF-8"
 
   -- ── NULL and Option ─────────────────────────────────────────────────────
   expectOk (decodeValue (α := Option Int) 0 0 none) none "null option"

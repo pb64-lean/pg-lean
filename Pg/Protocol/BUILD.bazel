@@ -49,6 +49,9 @@ lean_assurance_test(
         "Pg.Protocol.DecodeState.feed_partition_invariant",
         "Pg.Protocol.getUInt16?_putUInt16",
         "Pg.Protocol.getUInt32?_putUInt32",
+        # A prepared decoder's one row-arity proof licenses direct packed-span
+        # access without changing the selected descriptor.
+        "Pg.Protocol.DataRowSpans.spanAt_eq_getElem",
         # State.WellFormed: established at start, preserved by every entry point.
         "Pg.Protocol.Machine.start_wellFormed",
         "Pg.Protocol.Machine.submit_wellFormed",

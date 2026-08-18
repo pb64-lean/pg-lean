@@ -36,6 +36,7 @@ PG_PROTOCOL_PRINCIPAL_TYPES = {
     "Pg.Protocol.DecodeState.feed_partition_invariant": "∀ (s : Pg.Protocol.DecodeState) {c d : ByteArray} {cs ds : List ByteArray}, List.foldl (fun x1 x2 => x1 ++ x2) c cs = List.foldl (fun x1 x2 => x1 ++ x2) d ds → List.foldlM Pg.Protocol.DecodeState.feed s (c :: cs) = List.foldlM Pg.Protocol.DecodeState.feed s (d :: ds)",
     "Pg.Protocol.getUInt16?_putUInt16": "∀ (v : UInt16), Pg.Protocol.getUInt16? (Pg.Protocol.putUInt16 ByteArray.empty v) 0 = some v",
     "Pg.Protocol.getUInt32?_putUInt32": "∀ (v : UInt32), Pg.Protocol.getUInt32? (Pg.Protocol.putUInt32 ByteArray.empty v) 0 = some v",
+    "Pg.Protocol.DataRowSpans.spanAt_eq_getElem": "∀ (row : Pg.Protocol.DataRowSpans) (index : Nat) (h : index < row.size), row.spanAt index h = row.spans[index]",
     "Pg.Protocol.Machine.start_wellFormed": "∀ (cfg : Pg.Protocol.Machine.Config), (Pg.Protocol.Machine.start cfg).fst.WellFormed",
     "Pg.Protocol.Machine.submit_wellFormed": "∀ {s : Pg.Protocol.Machine.State} {req : Pg.Protocol.Machine.Request} {s' : Pg.Protocol.Machine.State} {out : ByteArray}, s.WellFormed → Pg.Protocol.Machine.submit s req = Except.ok (s', out) → s'.WellFormed",
     "Pg.Protocol.Machine.submitAll_wellFormed": "∀ {s : Pg.Protocol.Machine.State} {reqs : Array Pg.Protocol.Machine.Request} {s' : Pg.Protocol.Machine.State} {out : ByteArray}, s.WellFormed → Pg.Protocol.Machine.submitAll s reqs = Except.ok (s', out) → s'.WellFormed",
@@ -101,6 +102,7 @@ PG_SASL_PRINCIPAL_TYPES = {
 
 PG_TYPES_PRINCIPAL_TYPES = {
     "Pg.decodeValue_text": "∀ (α : Type) [inst : Pg.PgDecode α] (oid : UInt32) (s : String), Pg.decodeValue oid 0 (some s.toUTF8) = Pg.PgDecode.decodeText oid s",
+    "Pg.decodeDataRowValueAt_eq_decodeDataRowValue": "∀ (α : Type) [inst : Pg.PgDecode α] [inst_1 : Pg.PgDecodeSpan α] (oid : UInt32) (format : UInt16) (row : Pg.Protocol.DataRowSpans) (index : Nat) (h : index < row.size), Pg.decodeDataRowValueAt (α := α) oid format row index h = Pg.decodeDataRowValue (α := α) oid format row index",
     "Pg.decode_encode_int2": "∀ (oid : UInt32) (x : Int16), Pg.decodeValue oid (Pg.PgEncode.format Int16) (Pg.PgEncode.encode x) = Except.ok x",
     "Pg.decode_encode_int4": "∀ (oid : UInt32) (x : Int32), Pg.decodeValue oid (Pg.PgEncode.format Int32) (Pg.PgEncode.encode x) = Except.ok x",
     "Pg.decode_encode_int8": "∀ (oid : UInt32) (x : Int64), Pg.decodeValue oid (Pg.PgEncode.format Int64) (Pg.PgEncode.encode x) = Except.ok x",

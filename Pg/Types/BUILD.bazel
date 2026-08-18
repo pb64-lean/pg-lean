@@ -32,6 +32,9 @@ lean_assurance_test(
     principal_theorems = [
         # Text-format parameters: the wire spelling decodes to the value sent.
         "Pg.decodeValue_text",
+        # Proof-indexed retained-row decoding removes only the impossible
+        # missing-column branch after a caller has established row arity.
+        "Pg.decodeDataRowValueAt_eq_decodeDataRowValue",
         "Pg.decode_encode_int2",
         "Pg.decode_encode_int4",
         "Pg.decode_encode_int8",
