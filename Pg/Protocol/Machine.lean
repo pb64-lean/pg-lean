@@ -953,11 +953,293 @@ private theorem submitArray_eq_submitList_drop
       List.drop_eq_nil_iff.mpr (by simpa using hge)
     simp [submitList, this]
 
+/-- Submit the unnamed prepared-execution batch after its admission checks have
+already established a running, non-aborted, non-receiving-COPY pipeline.
+
+The four queue transitions remain the ordinary `enqueue` transitions, and the
+wire accumulator performs the same three appends as `submitArray`.  The
+specialized path bypasses recursive array/request dispatch, repeated phase
+updates, and the four per-request `Except (State × ByteArray)` results. -/
+@[inline] private def submitPreparedBatch
+    (s : State) (pipe : Pipeline) (statement : String)
+    (paramFormats : Array UInt16) (params : Array (Option ByteArray))
+    (resultFormats : Array UInt16) : Except PgError (State × ByteArray) :=
+  let pipe := enqueue pipe .bind
+  let pipe := enqueue pipe .describePortal
+  let pipe := enqueue pipe .execute
+  let pipe := enqueue pipe .sync
+  let out := Frontend.bind "" statement paramFormats params resultFormats
+  let out := out ++ Frontend.describePortal ""
+  let out := out ++ Frontend.execute "" 0
+  let out := out ++ Frontend.sync
+  pure (withPipe s pipe, out)
+
+/-- Executable specialization for the exact unnamed prepared-execution batch
+emitted by the connection shell.  Every other request array and every state in
+which Bind would be rejected delegates to `submitArray` unchanged. -/
+private def submitAllCandidate (s : State) (reqs : @& Array Request) :
+    Except PgError (State × ByteArray) :=
+  if hsize : reqs.size = 4 then
+    match reqs[0]'(by omega), reqs[1]'(by omega),
+        reqs[2]'(by omega), reqs[3]'(by omega) with
+    | .bind portal statement paramFormats params resultFormats,
+        .describePortal describedPortal, .execute executedPortal maxRows, .sync =>
+      if portal == "" && describedPortal == "" &&
+          executedPortal == "" && maxRows == 0 then
+        match s.phase with
+        | .running pipe =>
+          if pipe.aborted then
+            submitArray s reqs 0 ByteArray.empty
+          else
+            match pipe.current with
+            | some op =>
+              match op.progress with
+              | .copyIn _ false => submitArray s reqs 0 ByteArray.empty
+              | _ => submitPreparedBatch s pipe statement paramFormats params resultFormats
+            | none => submitPreparedBatch s pipe statement paramFormats params resultFormats
+        | _ => submitArray s reqs 0 ByteArray.empty
+      else
+        submitArray s reqs 0 ByteArray.empty
+    | _, _, _, _ => submitArray s reqs 0 ByteArray.empty
+  else
+    submitArray s reqs 0 ByteArray.empty
+
+private theorem submit_eq_submitIdle_of_admitted
+    (s : State) (pipe : Pipeline) (req : Request)
+    (hcopy : ∀ op, pipe.current = some op →
+      ∀ info, op.progress ≠ .copyIn info false) :
+    submit { s with phase := .running pipe } req =
+      submitIdle { s with phase := .running pipe } pipe req := by
+  change submitRunning { s with phase := .running pipe } pipe
+    req = _
+  unfold submitRunning
+  cases hcurrent : pipe.current with
+  | none =>
+    simp only
+  | some op =>
+    cases hprogress : op.progress with
+    | copyIn info doneSent =>
+      cases doneSent with
+      | false => exact (hcopy op hcurrent info hprogress).elim
+      | true =>
+        simp only [hprogress]
+    | _ =>
+      simp only [hprogress]
+
+private theorem submit_bind_of_admitted
+    (s : State) (pipe : Pipeline) (statement : String)
+    (paramFormats : Array UInt16) (params : Array (Option ByteArray))
+    (resultFormats : Array UInt16) (haborted : pipe.aborted = false)
+    (hcopy : ∀ op, pipe.current = some op →
+      ∀ info, op.progress ≠ .copyIn info false) :
+    submit { s with phase := .running pipe }
+        (.bind "" statement paramFormats params resultFormats) =
+      .ok (withPipe s (enqueue pipe .bind),
+        Frontend.bind "" statement paramFormats params resultFormats) := by
+  rw [submit_eq_submitIdle_of_admitted s pipe _ hcopy]
+  unfold submitIdle
+  rw [haborted]
+  rfl
+
+private theorem enqueue_aborted (pipe : Pipeline) (kind : OpKind) :
+    (enqueue pipe kind).aborted = pipe.aborted := by
+  cases hcurrent : pipe.current <;> simp [enqueue, hcurrent]
+
+private theorem enqueue_preserves_admission
+    (pipe : Pipeline) (kind : OpKind)
+    (hcopy : ∀ op, pipe.current = some op →
+      ∀ info, op.progress ≠ .copyIn info false) :
+    ∀ op, (enqueue pipe kind).current = some op →
+      ∀ info, op.progress ≠ .copyIn info false := by
+  intro op hcurrent info
+  cases hpipe : pipe.current with
+  | none =>
+    simp [enqueue, hpipe] at hcurrent
+    subst op
+    simp
+  | some current =>
+    simp [enqueue, hpipe] at hcurrent
+    subst op
+    exact hcopy current hpipe info
+
+private theorem submit_describePortal_of_admitted
+    (s : State) (pipe : Pipeline) (haborted : pipe.aborted = false)
+    (hcopy : ∀ op, pipe.current = some op →
+      ∀ info, op.progress ≠ .copyIn info false) :
+    submit { s with phase := .running pipe } (.describePortal "") =
+      .ok (withPipe s (enqueue pipe .describePortal), Frontend.describePortal "") := by
+  rw [submit_eq_submitIdle_of_admitted s pipe _ hcopy]
+  unfold submitIdle
+  rw [haborted]
+  rfl
+
+private theorem submit_execute_of_admitted
+    (s : State) (pipe : Pipeline) (haborted : pipe.aborted = false)
+    (hcopy : ∀ op, pipe.current = some op →
+      ∀ info, op.progress ≠ .copyIn info false) :
+    submit { s with phase := .running pipe } (.execute "" 0) =
+      .ok (withPipe s (enqueue pipe .execute), Frontend.execute "" 0) := by
+  rw [submit_eq_submitIdle_of_admitted s pipe _ hcopy]
+  unfold submitIdle
+  rw [haborted]
+  rfl
+
+private theorem submit_sync_of_admitted
+    (s : State) (pipe : Pipeline) (haborted : pipe.aborted = false)
+    (hcopy : ∀ op, pipe.current = some op →
+      ∀ info, op.progress ≠ .copyIn info false) :
+    submit { s with phase := .running pipe } .sync =
+      .ok (withPipe s (enqueue pipe .sync), Frontend.sync) := by
+  rw [submit_eq_submitIdle_of_admitted s pipe _ hcopy]
+  unfold submitIdle
+  rw [haborted]
+  rfl
+
+private theorem submitPreparedBatch_eq_submitArray
+    (s : State) (pipe : Pipeline) (statement : String)
+    (paramFormats : Array UInt16) (params : Array (Option ByteArray))
+    (resultFormats : Array UInt16) (haborted : pipe.aborted = false)
+    (hcopy : ∀ op, pipe.current = some op →
+      ∀ info, op.progress ≠ .copyIn info false) :
+    submitPreparedBatch s pipe statement paramFormats params resultFormats =
+      submitArray { s with phase := .running pipe } #[
+        .bind "" statement paramFormats params resultFormats,
+        .describePortal "", .execute "" 0, .sync] 0 ByteArray.empty := by
+  let pipe1 := enqueue pipe .bind
+  let pipe2 := enqueue pipe1 .describePortal
+  let pipe3 := enqueue pipe2 .execute
+  have haborted1 : pipe1.aborted = false := by
+    simpa [pipe1, enqueue_aborted] using haborted
+  have haborted2 : pipe2.aborted = false := by
+    simpa [pipe2, enqueue_aborted] using haborted1
+  have haborted3 : pipe3.aborted = false := by
+    simpa [pipe3, enqueue_aborted] using haborted2
+  have hcopy1 := enqueue_preserves_admission pipe .bind hcopy
+  have hcopy2 := enqueue_preserves_admission pipe1 .describePortal hcopy1
+  have hcopy3 := enqueue_preserves_admission pipe2 .execute hcopy2
+  rw [submitArray_eq_submitList_drop]
+  simp only [List.drop_zero]
+  change submitPreparedBatch s pipe statement paramFormats params resultFormats =
+    submitList { s with phase := .running pipe } [
+      .bind "" statement paramFormats params resultFormats,
+      .describePortal "", .execute "" 0, .sync] ByteArray.empty
+  simp only [submitList]
+  rw [submit_bind_of_admitted s pipe statement paramFormats params resultFormats
+    haborted hcopy]
+  change submitPreparedBatch s pipe statement paramFormats params resultFormats =
+    match submit { s with phase := .running pipe1 } (.describePortal "") with
+    | .error e => .error e
+    | .ok (s', bytes) =>
+      match submit s' (.execute "" 0) with
+      | .error e => .error e
+      | .ok (s', bytes') =>
+        match submit s' .sync with
+        | .error e => .error e
+        | .ok (s', bytes'') =>
+          pure (s', ((ByteArray.empty ++
+            Frontend.bind "" statement paramFormats params resultFormats) ++ bytes) ++
+            bytes' ++ bytes'')
+  rw [submit_describePortal_of_admitted s pipe1 haborted1 hcopy1]
+  change submitPreparedBatch s pipe statement paramFormats params resultFormats =
+    match submit { s with phase := .running pipe2 } (.execute "" 0) with
+    | .error e => .error e
+    | .ok (s', bytes') =>
+      match submit s' .sync with
+      | .error e => .error e
+      | .ok (s', bytes'') =>
+        pure (s', ((ByteArray.empty ++
+          Frontend.bind "" statement paramFormats params resultFormats) ++
+          Frontend.describePortal "") ++ bytes' ++ bytes'')
+  rw [submit_execute_of_admitted s pipe2 haborted2 hcopy2]
+  change submitPreparedBatch s pipe statement paramFormats params resultFormats =
+    match submit { s with phase := .running pipe3 } .sync with
+    | .error e => .error e
+    | .ok (s', bytes'') =>
+      pure (s', (((ByteArray.empty ++
+        Frontend.bind "" statement paramFormats params resultFormats) ++
+        Frontend.describePortal "") ++ Frontend.execute "" 0) ++ bytes'')
+  rw [submit_sync_of_admitted s pipe3 haborted3 hcopy3]
+  simp [submitPreparedBatch, pipe1, pipe2, pipe3]
+
+private theorem array_eq_four_getElem (reqs : Array Request)
+    (hsize : reqs.size = 4) :
+    reqs = #[reqs[0]'(by omega), reqs[1]'(by omega),
+      reqs[2]'(by omega), reqs[3]'(by omega)] := by
+  apply Array.ext
+  · simpa using hsize
+  · intro i hi _
+    have : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 := by omega
+    rcases this with rfl | rfl | rfl | rfl <;> rfl
+
+private theorem submitAllCandidate_eq_submitArray
+    (s : State) (reqs : Array Request) :
+    submitAllCandidate s reqs = submitArray s reqs 0 ByteArray.empty := by
+  fun_cases submitAllCandidate s reqs <;> try rfl
+  case case3 =>
+    rename_i hsize portal statement paramFormats params resultFormats
+      describedPortal executedPortal maxRows hsync hexecute hdescribe hbind hmatch
+      pipe hphase haborted op hcurrent hprogress
+    simp only [Bool.and_eq_true, beq_iff_eq] at hmatch
+    rcases hmatch with ⟨⟨⟨hportal, hdescribed⟩, hexecuted⟩, hrows⟩
+    subst portal
+    subst describedPortal
+    subst executedPortal
+    subst maxRows
+    have hreqs := array_eq_four_getElem reqs hsize
+    rw [hbind, hdescribe, hexecute, hsync] at hreqs
+    have hs : { s with phase := .running pipe } = s := by
+      rw [← hphase]
+    have haborted' : pipe.aborted = false := by
+      cases hbool : pipe.aborted with
+      | false => rfl
+      | true => exact (haborted hbool).elim
+    have hcopy : ∀ current, pipe.current = some current →
+        ∀ info, current.progress ≠ .copyIn info false := by
+      intro current hcurrent' info
+      rw [hcurrent] at hcurrent'
+      cases hcurrent'
+      exact hprogress info
+    rw [hreqs]
+    simpa [hs] using submitPreparedBatch_eq_submitArray s pipe statement
+      paramFormats params resultFormats haborted' hcopy
+  case case4 =>
+    rename_i hsize portal statement paramFormats params resultFormats
+      describedPortal executedPortal maxRows hsync hexecute hdescribe hbind hmatch
+      pipe hphase haborted hcurrent
+    simp only [Bool.and_eq_true, beq_iff_eq] at hmatch
+    rcases hmatch with ⟨⟨⟨hportal, hdescribed⟩, hexecuted⟩, hrows⟩
+    subst portal
+    subst describedPortal
+    subst executedPortal
+    subst maxRows
+    have hreqs := array_eq_four_getElem reqs hsize
+    rw [hbind, hdescribe, hexecute, hsync] at hreqs
+    have hs : { s with phase := .running pipe } = s := by
+      rw [← hphase]
+    have haborted' : pipe.aborted = false := by
+      cases hbool : pipe.aborted with
+      | false => rfl
+      | true => exact (haborted hbool).elim
+    have hcopy : ∀ current, pipe.current = some current →
+        ∀ info, current.progress ≠ .copyIn info false := by
+      intro current hcurrent' info
+      rw [hcurrent] at hcurrent'
+      cases hcurrent'
+    rw [hreqs]
+    simpa [hs] using submitPreparedBatch_eq_submitArray s pipe statement
+      paramFormats params resultFormats haborted' hcopy
+
+@[implemented_by submitAllCandidate]
 def submitAll (s : State) (reqs : @& Array Request) :
     Except PgError (State × ByteArray) :=
   submitArray s reqs 0 ByteArray.empty
 
 namespace MachineSubmitBenchmark
+
+/-- Exact logical array-submission reference used by focused differentials. -/
+@[noinline] def submitReference (s : State) (reqs : @& Array Request) :
+    Except PgError (State × ByteArray) :=
+  submitArray s reqs 0 ByteArray.empty
 
 /-- Exact production seam for the focused array-submission differential. -/
 @[noinline] def submitCandidate (s : State) (reqs : @& Array Request) :

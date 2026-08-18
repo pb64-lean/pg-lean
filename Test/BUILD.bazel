@@ -51,6 +51,12 @@ lean_test(
 )
 
 lean_test(
+    name = "pg_machine_prepared_batch_test",
+    srcs = ["MachinePreparedBatchTest.lean"],
+    deps = ["//Pg/Protocol:protocol"],
+)
+
+lean_test(
     name = "pg_flow_test",
     srcs = ["FlowTest.lean"],
     deps = [

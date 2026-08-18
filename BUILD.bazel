@@ -99,6 +99,7 @@ lean_assurance_test(
     expected_opaque_constants = [],
     expected_implemented_by = {
         "Pg.Protocol.Frontend.bind": "Pg.Protocol.Frontend.bindCandidate",
+        "Pg.Protocol.Machine.submitAll": "Pg.Protocol.Machine.submitAllCandidate",
     },
     expected_extern_declarations = {},
     expected_native_targets = [

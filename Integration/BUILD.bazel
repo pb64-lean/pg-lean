@@ -62,8 +62,8 @@ lean_binary(
     deps = ["//Pg:connection"],
 )
 
-# Focused, opt-in differential/counter harness for first-nonempty-output reuse
-# in pure machine batch submission.
+# Focused, opt-in differential/counter harness for the exact unnamed prepared
+# execution batch specialization in pure machine submission.
 lean_binary(
     name = "machine_submit_bench",
     testonly = True,
