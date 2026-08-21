@@ -40,6 +40,23 @@ private theorem utf8OrEmpty_eq_toUTF8 (value : String) :
     simp only [String.toUTF8_eq_toByteArray, String.toByteArray_empty]
   next => rfl
 
+/-- UTF-8 bytes indexed by the exact string they encode.  The equality proof
+is erased, so compiled values have the same representation as `ByteArray`.
+Keeping the index prevents a cached prepared-statement name from drifting away
+from the `String` used to create it. -/
+abbrev EncodedUtf8 (value : String) :=
+  { bytes : ByteArray // bytes = value.toUTF8 }
+
+/-- Cache the existing UTF-8 representation of a string. -/
+@[inline, expose] def EncodedUtf8.ofString (value : String) : EncodedUtf8 value :=
+  if h : value.isEmpty then
+    ⟨ByteArray.empty, by
+      have : value = "" := String.isEmpty_iff.mp h
+      subst value
+      simp only [String.toUTF8_eq_toByteArray, String.toByteArray_empty]⟩
+  else
+    ⟨value.toUTF8, rfl⟩
+
 private def appendBindParam (out : ByteArray) : Option ByteArray → ByteArray
   | none => putInt32 out (-1)
   | some value => putUInt32 out (UInt32.ofNat value.size) ++ value
@@ -84,18 +101,23 @@ private def bindReference (portal statement : String) (paramFormats : Array UInt
 The retained `2 * wireSize` capacity matches the capacity of the former Acme
 hot-path frames while removing every intermediate body growth and the final
 body-to-frame copy. -/
-private def bindCandidate (portal statement : String)
+@[inline] private def bindBytesCandidate (portal statement : @& ByteArray)
     (paramFormats : Array UInt16 := #[])
     (params : Array (Option ByteArray) := #[])
     (resultFormats : Array UInt16 := #[]) : ByteArray :=
-  let portal := utf8OrEmpty portal
-  let statement := utf8OrEmpty statement
   let bodySize := bindBodySize portal statement paramFormats params resultFormats
   let wireSize := 1 + lengthFieldSize + bodySize
   let out := ByteArray.emptyWithCapacity (2 * wireSize)
   let out := out.push FrontendTag.bind.toUInt8
   let out := putUInt32 out (bodySize + lengthFieldSize).toUInt32
   appendBindBody out portal statement paramFormats params resultFormats
+
+private def bindCandidate (portal statement : String)
+    (paramFormats : Array UInt16 := #[])
+    (params : Array (Option ByteArray) := #[])
+    (resultFormats : Array UInt16 := #[]) : ByteArray :=
+  bindBytesCandidate (utf8OrEmpty portal) (utf8OrEmpty statement)
+    paramFormats params resultFormats
 
 private theorem appendCStringBytes_append_left (pre out bytes : ByteArray) :
     appendCStringBytes (pre ++ out) bytes =
@@ -213,7 +235,8 @@ private theorem bindCandidate_eq_reference (portal statement : String)
     (resultFormats : Array UInt16) :
     bindCandidate portal statement paramFormats params resultFormats =
       bindReference portal statement paramFormats params resultFormats := by
-  simp only [bindCandidate, bindReference, utf8OrEmpty_eq_toUTF8]
+  simp only [bindCandidate, bindBytesCandidate, bindReference,
+    utf8OrEmpty_eq_toUTF8]
   rw [appendBindBody_eq_append_empty, frame_eq_header_append]
   simp only [emptyWithCapacity_eq_empty]
   rw [appendBindBody_empty_size]
@@ -227,6 +250,29 @@ def bind (portal statement : String) (paramFormats : Array UInt16 := #[])
     (params : Array (Option ByteArray) := #[])
     (resultFormats : Array UInt16 := #[]) : ByteArray :=
   bindReference portal statement paramFormats params resultFormats
+
+/-- `Bind` the unnamed portal using a statement name whose UTF-8 bytes were
+cached earlier.  The final wire frame still owns a copy of the name bytes;
+this entry point avoids materializing them again on each prepared execution. -/
+def bindUnnamedUtf8 {statement : String} (encoded : @& EncodedUtf8 statement)
+    (paramFormats : Array UInt16 := #[])
+    (params : Array (Option ByteArray) := #[])
+    (resultFormats : Array UInt16 := #[]) : ByteArray :=
+  bindBytesCandidate ByteArray.empty encoded.val paramFormats params resultFormats
+
+/-- Cached statement-name bytes produce exactly the established String Bind
+frame, including Unicode, embedded NUL bytes and count truncation behavior. -/
+theorem bindUnnamedUtf8_eq_bind {statement : String}
+    (encoded : EncodedUtf8 statement) (paramFormats : Array UInt16)
+    (params : Array (Option ByteArray)) (resultFormats : Array UInt16) :
+    bindUnnamedUtf8 encoded paramFormats params resultFormats =
+      bind "" statement paramFormats params resultFormats := by
+  change bindBytesCandidate ByteArray.empty encoded.val paramFormats params
+      resultFormats = bindReference "" statement paramFormats params resultFormats
+  rw [encoded.property]
+  rw [← bindCandidate_eq_reference]
+  simp only [bindCandidate, utf8OrEmpty_eq_toUTF8,
+    String.toUTF8_eq_toByteArray, String.toByteArray_empty]
 
 def describeStatement (name : String) : ByteArray :=
   frame .describe (putCString (ByteArray.empty.push 83) name)  -- 'S'

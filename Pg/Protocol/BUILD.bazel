@@ -49,6 +49,9 @@ lean_assurance_test(
         "Pg.Protocol.DecodeState.feed_partition_invariant",
         "Pg.Protocol.getUInt16?_putUInt16",
         "Pg.Protocol.getUInt32?_putUInt32",
+        # Cached statement-name bytes are indexed to their exact String and
+        # produce the established unnamed-portal Bind frame.
+        "Pg.Protocol.Frontend.bindUnnamedUtf8_eq_bind",
         # A prepared decoder's one row-arity proof licenses direct packed-span
         # access without changing the selected descriptor.
         "Pg.Protocol.DataRowSpans.spanAt_eq_getElem",
@@ -57,6 +60,8 @@ lean_assurance_test(
         "Pg.Protocol.Machine.submit_wellFormed",
         "Pg.Protocol.Machine.submitAll_wellFormed",
         "Pg.Protocol.Machine.submitUnnamedPrepared_wellFormed",
+        "Pg.Protocol.Machine.submitUnnamedPreparedUtf8_eq",
+        "Pg.Protocol.Machine.submitUnnamedPreparedUtf8_wellFormed",
         "Pg.Protocol.Machine.step_wellFormed",
         "Pg.Protocol.Machine.feed_wellFormed",
         # FIFO attribution: the shell's queue of outstanding operations tracks

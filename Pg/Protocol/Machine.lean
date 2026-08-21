@@ -960,6 +960,20 @@ The four queue transitions remain the ordinary `enqueue` transitions, and the
 wire accumulator performs the same three appends as `submitArray`.  The
 specialized path bypasses recursive array/request dispatch, repeated phase
 updates, and the four per-request `Except (State × ByteArray)` results. -/
+@[inline] private def submitPreparedBatchUtf8 {statement : String}
+    (s : State) (pipe : Pipeline) (encoded : @& Frontend.EncodedUtf8 statement)
+    (paramFormats : Array UInt16) (params : Array (Option ByteArray))
+    (resultFormats : Array UInt16) : Except PgError (State × ByteArray) :=
+  let pipe := enqueue pipe .bind
+  let pipe := enqueue pipe .describePortal
+  let pipe := enqueue pipe .execute
+  let pipe := enqueue pipe .sync
+  let out := Frontend.bindUnnamedUtf8 encoded paramFormats params resultFormats
+  let out := out ++ Frontend.describePortal ""
+  let out := out ++ Frontend.execute "" 0
+  let out := out ++ Frontend.sync
+  pure (withPipe s pipe, out)
+
 @[inline] private def submitPreparedBatch
     (s : State) (pipe : Pipeline) (statement : String)
     (paramFormats : Array UInt16) (params : Array (Option ByteArray))
@@ -986,6 +1000,26 @@ The specialized executor never evaluates this helper. -/
 /-- Executable admission for the exact unnamed prepared batch.  It returns
 the ordinary first-Bind rejection directly in every inadmissible state, and
 otherwise encodes/enqueues the four operations without requests or an array. -/
+private def submitUnnamedPreparedUtf8Candidate {statement : String}
+    (s : State) (encoded : @& Frontend.EncodedUtf8 statement)
+    (paramFormats : Array UInt16)
+    (params : Array (Option ByteArray)) (resultFormats : Array UInt16) :
+    Except PgError (State × ByteArray) :=
+  match s.phase with
+  | .running pipe =>
+    match pipe.current with
+    | some op =>
+      match op.progress with
+      | .copyIn _ false => .error (.rejectedInvalid "COPY IN in progress")
+      | _ =>
+        if pipe.aborted then .error .rejectedAborted
+        else submitPreparedBatchUtf8 s pipe encoded paramFormats params resultFormats
+    | none =>
+      if pipe.aborted then .error .rejectedAborted
+      else submitPreparedBatchUtf8 s pipe encoded paramFormats params resultFormats
+  | .startup _ => .error (.rejectedInvalid "connection still starting up")
+  | .closed => .error (.rejectedInvalid "connection closed")
+
 private def submitUnnamedPreparedCandidate
     (s : State) (statement : String) (paramFormats : Array UInt16)
     (params : Array (Option ByteArray)) (resultFormats : Array UInt16) :
@@ -1004,6 +1038,27 @@ private def submitUnnamedPreparedCandidate
       else submitPreparedBatch s pipe statement paramFormats params resultFormats
   | .startup _ => .error (.rejectedInvalid "connection still starting up")
   | .closed => .error (.rejectedInvalid "connection closed")
+
+private theorem submitPreparedBatchUtf8_eq_submitPreparedBatch
+    {statement : String} (s : State) (pipe : Pipeline)
+    (encoded : Frontend.EncodedUtf8 statement)
+    (paramFormats : Array UInt16) (params : Array (Option ByteArray))
+    (resultFormats : Array UInt16) :
+    submitPreparedBatchUtf8 s pipe encoded paramFormats params resultFormats =
+      submitPreparedBatch s pipe statement paramFormats params resultFormats := by
+  simp [submitPreparedBatchUtf8, submitPreparedBatch,
+    Frontend.bindUnnamedUtf8_eq_bind]
+
+private theorem submitUnnamedPreparedUtf8Candidate_eq_candidate
+    {statement : String} (s : State) (encoded : Frontend.EncodedUtf8 statement)
+    (paramFormats : Array UInt16) (params : Array (Option ByteArray))
+    (resultFormats : Array UInt16) :
+    submitUnnamedPreparedUtf8Candidate s encoded paramFormats params resultFormats =
+      submitUnnamedPreparedCandidate s statement paramFormats params resultFormats := by
+  fun_cases submitUnnamedPreparedUtf8Candidate s encoded paramFormats params
+      resultFormats <;>
+    simp_all [submitUnnamedPreparedCandidate,
+      submitPreparedBatchUtf8_eq_submitPreparedBatch]
 
 /-- Executable specialization for the exact unnamed prepared-execution batch
 emitted by the connection shell.  Every other request array and every state in
@@ -1392,6 +1447,28 @@ theorem submitUnnamedPrepared_eq_submitAll
         .bind "" statement paramFormats params resultFormats,
         .describePortal "", .execute "" 0, .sync] := by
   unfold submitUnnamedPrepared
+  rfl
+
+/-- Submit the exact unnamed prepared-execution batch with statement-name
+UTF-8 bytes cached from the indexed String.  The proof index erases; the
+executable path receives only the cached `ByteArray`. -/
+def submitUnnamedPreparedUtf8 {statement : String} (s : State)
+    (encoded : @& Frontend.EncodedUtf8 statement)
+    (paramFormats : Array UInt16) (params : Array (Option ByteArray))
+    (resultFormats : Array UInt16) : Except PgError (State × ByteArray) :=
+  submitUnnamedPreparedUtf8Candidate s encoded paramFormats params resultFormats
+
+/-- Cached-name submission is exactly the established String submission over
+complete machine state, wire bytes and rejection payloads. -/
+theorem submitUnnamedPreparedUtf8_eq {statement : String} (s : State)
+    (encoded : Frontend.EncodedUtf8 statement)
+    (paramFormats : Array UInt16) (params : Array (Option ByteArray))
+    (resultFormats : Array UInt16) :
+    submitUnnamedPreparedUtf8 s encoded paramFormats params resultFormats =
+      submitUnnamedPrepared s statement paramFormats params resultFormats := by
+  unfold submitUnnamedPreparedUtf8
+  rw [submitUnnamedPreparedUtf8Candidate_eq_candidate]
+  rw [submitUnnamedPreparedCandidate_eq_submitArray]
   rfl
 
 namespace MachineSubmitBenchmark
@@ -1814,6 +1891,26 @@ theorem submitUnnamedPrepared_error_rejection {s : State} {statement : String}
     e = .rejectedAborted ∨ ∃ why, e = .rejectedInvalid why := by
   rw [submitUnnamedPrepared_eq_submitAll] at h
   exact submitAll_error_rejection h
+
+/-- Cached statement-name bytes preserve the machine invariant. -/
+theorem submitUnnamedPreparedUtf8_wellFormed {s s' : State} {statement : String}
+    {encoded : Frontend.EncodedUtf8 statement}
+    {paramFormats : Array UInt16} {params : Array (Option ByteArray)}
+    {resultFormats : Array UInt16} {out : ByteArray} (hwf : s.WellFormed)
+    (h : submitUnnamedPreparedUtf8 s encoded paramFormats params resultFormats =
+      .ok (s', out)) : s'.WellFormed := by
+  rw [submitUnnamedPreparedUtf8_eq] at h
+  exact submitUnnamedPrepared_wellFormed hwf h
+
+/-- Cached statement-name bytes retain the ordinary rejection taxonomy. -/
+theorem submitUnnamedPreparedUtf8_error_rejection {s : State} {statement : String}
+    {encoded : Frontend.EncodedUtf8 statement}
+    {paramFormats : Array UInt16} {params : Array (Option ByteArray)}
+    {resultFormats : Array UInt16} {e : PgError}
+    (h : submitUnnamedPreparedUtf8 s encoded paramFormats params resultFormats = .error e) :
+    e = .rejectedAborted ∨ ∃ why, e = .rejectedInvalid why := by
+  rw [submitUnnamedPreparedUtf8_eq] at h
+  exact submitUnnamedPrepared_error_rejection h
 
 private theorem aborted_false_of_current {pipe : Pipeline} (hwf : pipe.WellFormed)
     {op : CurrentOp} (hcur : pipe.current = some op) : pipe.aborted = false := by

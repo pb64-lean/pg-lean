@@ -71,6 +71,12 @@ private def expectBind (testCase : BindCase) : IO Unit := do
     testCase.paramFormats testCase.params testCase.resultFormats
   unless candidate == reference do
     throw (IO.userError s!"{testCase.label}: wire bytes differ")
+  if testCase.portal.isEmpty then
+    let cached := Frontend.bindUnnamedUtf8
+      (Frontend.EncodedUtf8.ofString testCase.statement)
+      testCase.paramFormats testCase.params testCase.resultFormats
+    unless cached == reference do
+      throw (IO.userError s!"{testCase.label}: cached-name wire bytes differ")
   unless candidate.size >= 5 do
     throw (IO.userError s!"{testCase.label}: frame shorter than header")
   unless candidate.get! 0 == FrontendTag.bind.toUInt8 do

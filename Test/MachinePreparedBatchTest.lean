@@ -163,12 +163,54 @@ private def expectError (label : String) (state : State) (reqs : Array Request)
   | .ok _, .error error =>
     throw (IO.userError s!"{label}: candidate alone rejected {repr error}")
 
+private def expectUtf8Success (label : String) (state : State)
+    (shape : @& Shape) (expectedPending : List OpKind) : IO Unit := do
+  let encoded := Frontend.EncodedUtf8.ofString statementName
+  match submitUnnamedPrepared state statementName shape.paramFormats shape.params
+      shape.resultFormats,
+      submitUnnamedPreparedUtf8 state encoded shape.paramFormats shape.params
+        shape.resultFormats with
+  | .ok (referenceState, referenceBytes), .ok (candidateState, candidateBytes) =>
+    unless referenceBytes == candidateBytes && candidateBytes == bytes shape do
+      throw (IO.userError s!"{label}: cached-name wire differs")
+    unless snapshot? referenceState == snapshot? candidateState do
+      throw (IO.userError s!"{label}: cached-name machine state differs")
+    unless pending? referenceState == some expectedPending &&
+        pending? candidateState == some expectedPending do
+      throw (IO.userError s!"{label}: cached-name pending operations differ")
+  | .error reference, .error candidate =>
+    throw (IO.userError (s!"{label}: both cached-name submissions rejected: " ++
+      s!"{repr reference}; {repr candidate}"))
+  | .error error, .ok _ =>
+    throw (IO.userError s!"{label}: cached-name path alone accepted after {repr error}")
+  | .ok _, .error error =>
+    throw (IO.userError s!"{label}: cached-name path rejected {repr error}")
+
+private def expectUtf8Error (label : String) (state : State) (shape : @& Shape)
+    (expected : PgError) : IO Unit := do
+  let encoded := Frontend.EncodedUtf8.ofString statementName
+  match submitUnnamedPrepared state statementName shape.paramFormats shape.params
+      shape.resultFormats,
+      submitUnnamedPreparedUtf8 state encoded shape.paramFormats shape.params
+        shape.resultFormats with
+  | .error reference, .error candidate =>
+    unless reference == expected && candidate == expected do
+      throw (IO.userError (s!"{label}: cached-name rejection differs: " ++
+        s!"{repr reference}; {repr candidate}"))
+  | .ok _, .ok _ => throw (IO.userError s!"{label}: both paths unexpectedly accepted")
+  | .error error, .ok _ =>
+    throw (IO.userError s!"{label}: cached-name path alone accepted after {repr error}")
+  | .ok _, .error error =>
+    throw (IO.userError s!"{label}: cached-name path alone rejected {repr error}")
+
 def main : IO Unit := do
   for shape in shapes do
     let expected := bytes shape
     unless expected.size == shape.bindWireSize + 22 do
       throw (IO.userError s!"{shape.label}: generated Acme wire size changed")
     expectSuccess shape.label baseState (requests shape) expected
+      [.bind, .describePortal, .execute, .sync]
+    expectUtf8Success s!"cached-{shape.label}" baseState shape
       [.bind, .describePortal, .execute, .sync]
 
   let shape := shapes[0]!
@@ -208,6 +250,8 @@ def main : IO Unit := do
       current := some { kind := .simpleQuery, progress := .rows (some 1) } } }
   expectSuccess "canonical-behind-current" busy canonical canonicalBytes
     [.simpleQuery, .bind, .describePortal, .execute, .sync]
+  expectUtf8Success "cached-behind-current" busy shape
+    [.simpleQuery, .bind, .describePortal, .execute, .sync]
   let copyDone : State := {
     baseState with phase := .running {
       current := some {
@@ -215,12 +259,16 @@ def main : IO Unit := do
         progress := .copyIn { binary := false, columnFormats := #[1] } true } } }
   expectSuccess "canonical-after-copy-done" copyDone canonical canonicalBytes
     [.execute, .bind, .describePortal, .execute, .sync]
+  expectUtf8Success "cached-after-copy-done" copyDone shape
+    [.execute, .bind, .describePortal, .execute, .sync]
 
   let deadPrefix : State := {
     baseState with phase := .running {
       current := some { kind := .simpleQuery }
       queued := (CursorQueue.ofArray #[.parse, .bind]).popFront } }
   expectSuccess "canonical-with-dead-prefix" deadPrefix canonical canonicalBytes
+    [.simpleQuery, .bind, .bind, .describePortal, .execute, .sync]
+  expectUtf8Success "cached-with-dead-prefix" deadPrefix shape
     [.simpleQuery, .bind, .bind, .describePortal, .execute, .sync]
 
   expectError "first-error" baseState
@@ -232,16 +280,25 @@ def main : IO Unit := do
     (.rejectedInvalid "no COPY IN in progress")
   expectError "closed" { baseState with phase := .closed } canonical
     (.rejectedInvalid "connection closed")
+  expectUtf8Error "cached-closed" { baseState with phase := .closed } shape
+    (.rejectedInvalid "connection closed")
   expectError "startup" { baseState with phase := .startup .awaitingRequest } canonical
+    (.rejectedInvalid "connection still starting up")
+  expectUtf8Error "cached-startup"
+    { baseState with phase := .startup .awaitingRequest } shape
     (.rejectedInvalid "connection still starting up")
   expectError "aborted" { baseState with phase := .running { aborted := true } }
     canonical .rejectedAborted
+  expectUtf8Error "cached-aborted"
+    { baseState with phase := .running { aborted := true } } shape .rejectedAborted
   let copyReceiving : State := {
     baseState with phase := .running {
       current := some {
         kind := .execute
         progress := .copyIn { binary := true, columnFormats := #[1] } false } } }
   expectError "copy-in-receiving" copyReceiving canonical
+    (.rejectedInvalid "COPY IN in progress")
+  expectUtf8Error "cached-copy-in-receiving" copyReceiving shape
     (.rejectedInvalid "COPY IN in progress")
 
   IO.println <|

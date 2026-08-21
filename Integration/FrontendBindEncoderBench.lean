@@ -3,8 +3,8 @@ import Pg.Protocol.Frontend
 /-!
 # PostgreSQL Bind direct-encoder benchmark
 
-Focused reference/candidate harness for the encoder paid by every prepared
-execution.  The five Acme fixtures preserve the generated request shapes and
+Focused reference/String/cached-name harness for the encoder paid by every
+prepared execution.  The five Acme fixtures preserve the generated request shapes and
 wire sizes (91/105/166/178/93 bytes); deterministic payload stand-ins realize
 those complete wire sizes.  Controls cover NULL/value mixtures, mixed
 format arrays, Unicode and embedded NUL CStrings, the fully empty message,
@@ -19,7 +19,7 @@ Example:
 
 ```
 bazel run -c opt //Integration:frontend_bind_encoder_bench -- \
-  candidate get 1000000 1000
+  cached get 1000000 1000
 ```
 -/
 
@@ -159,6 +159,11 @@ private def encodeCandidate (fixture : @& Fixture) : ByteArray :=
   bindCandidate fixture.portal fixture.statement fixture.paramFormats fixture.params
     fixture.resultFormats
 
+@[noinline] private def encodeCached (fixture : @& Fixture)
+    (encoded : @& Frontend.EncodedUtf8 fixture.statement) : ByteArray :=
+  Frontend.bindUnnamedUtf8 encoded fixture.paramFormats fixture.params
+    fixture.resultFormats
+
 private def validateCorpus : IO Nat := do
   let mut cases := 0
   for name in fixtureNames do
@@ -168,6 +173,11 @@ private def validateCorpus : IO Nat := do
     let candidate := encodeCandidate fixture
     unless reference == candidate do
       throw (IO.userError s!"{fixture.label}: reference/candidate wire differs")
+    if fixture.portal.isEmpty then
+      let cached := encodeCached fixture
+        (Frontend.EncodedUtf8.ofString fixture.statement)
+      unless reference == cached do
+        throw (IO.userError s!"{fixture.label}: cached-name wire differs")
     match fixture.expectedWireSize with
     | some expected =>
       unless candidate.size == expected do
@@ -191,22 +201,26 @@ private def validateCorpus : IO Nat := do
     checksum := checksum + frameToken (encodeCandidate fixture)
   return checksum
 
+@[noinline] private def runCached (fixture : @& Fixture)
+    (encoded : @& Frontend.EncodedUtf8 fixture.statement)
+    (iterations : Nat) : UInt64 := Id.run do
+  let mut checksum : UInt64 := 0
+  for _ in [0:iterations] do
+    checksum := checksum + frameToken (encodeCached fixture encoded)
+  return checksum
+
 private inductive Mode where
   | reference
   | candidate
+  | cached
 
 private def runIterations (mode : Mode) (fixture : @& Fixture)
+    (encoded : @& Frontend.EncodedUtf8 fixture.statement)
     (iterations : Nat) : UInt64 :=
   match mode with
   | .reference => runReference fixture iterations
   | .candidate => runCandidate fixture iterations
-
-private def parsePositive (label value : String) : IO Nat := do
-  let some parsed := value.toNat?
-    | throw (IO.userError s!"{label} must be a positive decimal integer")
-  unless parsed > 0 do
-    throw (IO.userError s!"{label} must be positive")
-  pure parsed
+  | .cached => runCached fixture encoded iterations
 
 private def parseNatural (label value : String) : IO Nat := do
   let some parsed := value.toNat?
@@ -217,36 +231,42 @@ def main (args : List String) : IO Unit := do
   let (modeName, fixtureName, iterations, warmup) ← match args with
     | [mode, fixture, iterations, warmup] =>
       pure (mode, fixture,
-        ← parsePositive "iterations" iterations,
+        ← parseNatural "iterations" iterations,
         ← parseNatural "warmup" warmup)
     | _ => throw (IO.userError <|
-        "usage: frontend_bind_encoder_bench (reference|candidate) " ++
+        "usage: frontend_bind_encoder_bench (reference|candidate|cached) " ++
           "(get|list|insert|update|delete|null-mixed|unicode-nul|empty|" ++
           "count-edge|length-edge) iterations warmup")
   let mode ← match modeName with
     | "reference" => pure Mode.reference
     | "candidate" => pure Mode.candidate
-    | _ => throw (IO.userError "mode must be reference or candidate")
+    | "cached" => pure Mode.cached
+    | _ => throw (IO.userError "mode must be reference, candidate, or cached")
   let some fixture := fixture? fixtureName
     | throw (IO.userError "unknown fixture")
+  if mode matches .cached then
+    unless fixture.portal.isEmpty do
+      throw (IO.userError "cached mode requires the production unnamed portal")
+  let encoded := Frontend.EncodedUtf8.ofString fixture.statement
 
   let semanticCases ← validateCorpus
   let candidate := encodeCandidate fixture
   let digest := frameToken candidate
   unless digest != 0 do
     throw (IO.userError s!"{fixture.label}: selected fixture digest is zero")
-  let warmupChecksum := runIterations mode fixture warmup
+  let warmupChecksum := runIterations mode fixture encoded warmup
   unless warmupChecksum == digest * UInt64.ofNat warmup do
     throw (IO.userError s!"{fixture.label}: warmup checksum mismatch")
-  let checksum := runIterations mode fixture iterations
+  let checksum := runIterations mode fixture encoded iterations
   let expected := digest * UInt64.ofNat iterations
   unless checksum == expected do
     throw (IO.userError s!"checksum {checksum} != expected {expected}")
-  IO.println <| s!"benchmark=postgres_frontend_bind_direct_v1 mode={modeName} " ++
+  IO.println <| s!"benchmark=postgres_frontend_bind_direct_v2 mode={modeName} " ++
     s!"fixture={fixture.label} wire_size={candidate.size} " ++
     s!"param_formats={fixture.paramFormats.size} params={fixture.params.size} " ++
     s!"result_formats={fixture.resultFormats.size} binds_per_iteration=1 " ++
     s!"token_reads_per_bind=4 iterations={iterations} warmup={warmup} " ++
     s!"checksum={checksum}"
   IO.println <| s!"frontend_bind_validation=pass cases={semanticCases} " ++
-    "acme_shapes=5 controls=5 wire=exact reference=candidate expected=pass"
+    "acme_shapes=5 controls=5 wire=exact reference=candidate cached_unnamed=exact " ++
+      "expected=pass"

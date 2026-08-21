@@ -1691,6 +1691,18 @@ structure Result where
   wire : ByteArray
   routing : CursorQueue Machine.TaggedOp
 
+/-- Share result/error routing between the String and cached-name benchmark
+seams.  Keeping this out of line prevents the benchmark-only comparison from
+duplicating the production-shaped routing body in generated native code. -/
+@[noinline] private def finishCandidate
+    (routing : CursorQueue Machine.TaggedOp) (owner : Machine.OwnerId)
+    (submitted : Except Machine.PgError (Machine.State × ByteArray)) :
+    Except Error Result :=
+  match submitted with
+  | .error error => .error (.rejected error)
+  | .ok (next, wire) =>
+    .ok (Result.mk next wire (appendUnnamedPreparedRouting routing owner))
+
 /-- Former production composite: construct and validate the request array,
 submit it through the compiled production array seam (`submitAll`, including
 its PG-22 specialization), then scan it again for routing.  The array is
@@ -1717,10 +1729,30 @@ intentionally constructed inside every call. -/
     (statement : String) (paramFormats : Array UInt16)
     (params : Array (Option ByteArray)) (resultFormats : Array UInt16) :
     Except Error Result :=
-  match Machine.submitUnnamedPrepared machine statement paramFormats params resultFormats with
-  | .error error => .error (.rejected error)
-  | .ok (next, wire) =>
-    .ok (Result.mk next wire (appendUnnamedPreparedRouting routing owner))
+  finishCandidate routing owner <|
+    Machine.submitUnnamedPrepared machine statement paramFormats params resultFormats
+
+/-- The same production admission composite with a cached, proof-indexed
+statement-name representation. -/
+@[noinline] def candidateUtf8 {statement : String} (machine : Machine.State)
+    (routing : CursorQueue Machine.TaggedOp) (owner : Machine.OwnerId)
+    (encoded : @& Frontend.EncodedUtf8 statement)
+    (paramFormats : Array UInt16) (params : Array (Option ByteArray))
+    (resultFormats : Array UInt16) : Except Error Result :=
+  finishCandidate routing owner <|
+    Machine.submitUnnamedPreparedUtf8 machine encoded paramFormats params resultFormats
+
+/-- Cached UTF-8 admission preserves complete machine state, wire bytes,
+physical routing storage and exact errors. -/
+theorem candidateUtf8_eq_candidate {statement : String} (machine : Machine.State)
+    (routing : CursorQueue Machine.TaggedOp) (owner : Machine.OwnerId)
+    (encoded : Frontend.EncodedUtf8 statement)
+    (paramFormats : Array UInt16) (params : Array (Option ByteArray))
+    (resultFormats : Array UInt16) :
+    candidateUtf8 machine routing owner encoded paramFormats params resultFormats =
+      candidate machine routing owner statement paramFormats params resultFormats := by
+  unfold candidateUtf8 candidate
+  rw [Machine.submitUnnamedPreparedUtf8_eq]
 
 /-- The optimized pure composite is exactly the former validate/submit/route
 composite over complete machine state, wire bytes, physical routing storage,
@@ -1737,9 +1769,10 @@ theorem candidate_eq_reference (machine : Machine.State)
   cases hsubmit : Machine.submitAll machine #[
       .bind "" statement paramFormats params resultFormats,
       .describePortal "", .execute "" 0, .sync] with
-  | error error => rfl
+  | error error => simp [finishCandidate]
   | ok result =>
     obtain ⟨next, wire⟩ := result
+    simp only [finishCandidate]
     rw [appendUnnamedPreparedRouting_eq_appendRequestRouting routing owner statement
       paramFormats params resultFormats]
 
@@ -1856,14 +1889,40 @@ private def submitSpanBatch (conn : Connection) (reqs : Array Machine.Request) :
     pure (.error e)
   | .ok call => pure (.ok call)
 
+/- The mode is an unboxed branch and the dependent representation erases to
+one pointer: a legacy `String` when `cached = false`, or its proof-indexed
+cached bytes when `cached = true`.  The branch is evaluated only after the
+connection-level admission checks. -/
+private abbrev PreparedNameArg (cached : Bool) (statement : String) : Type :=
+  match cached with
+  | false => String
+  | true => Frontend.EncodedUtf8 statement
+
+/-- Select the String or cached-byte machine seam only after connection-level
+admission.  The no-inline boundary prevents ownership lowering from projecting
+machine state on closed or COPY-owned rejection paths. -/
+@[noinline] private def submitPreparedName {statement : String}
+    (machine : Machine.State) (cached : Bool)
+    (name : @& PreparedNameArg cached statement)
+    (paramFormats : Array UInt16) (params : Array (Option ByteArray))
+    (resultFormats : Array UInt16) :
+    Except Machine.PgError (Machine.State × ByteArray) :=
+  match h : cached with
+  | false => Machine.submitUnnamedPrepared machine
+      (cast (by simp [PreparedNameArg]) name) paramFormats params resultFormats
+  | true => Machine.submitUnnamedPreparedUtf8 (statement := statement) machine
+      (cast (by simp [PreparedNameArg]) name) paramFormats params resultFormats
+
 set_option compiler.small 11 in
 /-- Span admission specialized for the statically valid unnamed prepared
 batch.  `validateRun_unnamedPrepared` proves that omitting the generic scan
 does not change admission.  Promise creation and the complete coordinator,
 writer, failure, pending, and owner transaction remain identical to
 `submitSpanBatch`. -/
-private def submitUnnamedPreparedSpanBatch (conn : Connection)
-    (statement : String) (paramFormats : Array UInt16)
+@[noinline] private def submitUnnamedPreparedSpanBatchCore {statement : String}
+    (conn : Connection) (cached : Bool)
+    (name : @& PreparedNameArg cached statement)
+    (paramFormats : Array UInt16)
     (params : Array (Option ByteArray)) (resultFormats : Array UInt16) :
     IO (Except Error PendingCall) := do
   let completion : IO.Promise SpanCallResult ← IO.Promise.new
@@ -1875,8 +1934,9 @@ private def submitUnnamedPreparedSpanBatch (conn : Connection)
       if st.exclusiveOwner.isSome then
         pure (.rejected (rejected "a COPY operation owns the connection"))
       else
-        match Machine.submitUnnamedPrepared st.machine statement paramFormats params
-            resultFormats with
+        let admitted := submitPreparedName st.machine cached name paramFormats params
+          resultFormats
+        match admitted with
         | .error e => pure (.rejected (.rejected e))
         | .ok (machine, bytes) =>
           let owner := st.nextOwner
@@ -2025,13 +2085,12 @@ def prepare (conn : Connection) (name sql : String) (paramTypeOids : Array UInt3
   pure ((← conn.run #[.parse name sql paramTypeOids, .describeStatement name, .sync]).bind
     (foldPrepare name))
 
-/-- Execute a prepared statement while retaining one payload owner per DataRow.
-The ordinary `execute` API remains materialized. -/
-def executeSpans (conn : Connection) (statement : String)
+@[noinline] private def executeSpansCore {statement : String} (conn : Connection)
+    (cached : Bool) (name : @& PreparedNameArg cached statement)
     (params : Array (Option ByteArray) := #[])
     (paramFormats : Array UInt16 := #[])
     (resultFormats : Array UInt16 := #[]) : Async (Except Error SpanRows) := do
-  let call ← match ← submitUnnamedPreparedSpanBatch conn statement paramFormats params
+  let call ← match ← submitUnnamedPreparedSpanBatchCore conn cached name paramFormats params
       resultFormats with
     | .error error => return .error error
     | .ok call => pure call
@@ -2044,6 +2103,24 @@ def executeSpans (conn : Connection) (statement : String)
     | none => Except.error (IO.userError
         "PostgreSQL span call completion promise was dropped")
   pure (result.bind foldExecuteSpans)
+
+/-- Execute a prepared statement with its proof-indexed statement-name bytes
+already cached, while retaining one payload owner per DataRow. -/
+def executeSpansUtf8 {statement : String} (conn : Connection)
+    (encoded : @& Frontend.EncodedUtf8 statement)
+    (params : Array (Option ByteArray) := #[])
+    (paramFormats : Array UInt16 := #[])
+    (resultFormats : Array UInt16 := #[]) : Async (Except Error SpanRows) :=
+  executeSpansCore conn true encoded params paramFormats resultFormats
+
+/-- Execute a prepared statement while retaining one payload owner per DataRow.
+The ordinary `execute` API remains materialized. -/
+def executeSpans (conn : Connection) (statement : String)
+    (params : Array (Option ByteArray) := #[])
+    (paramFormats : Array UInt16 := #[])
+    (resultFormats : Array UInt16 := #[]) : Async (Except Error SpanRows) :=
+  executeSpansCore (statement := statement) conn false statement params paramFormats
+    resultFormats
 
 def execute (conn : Connection) (statement : String)
     (params : Array (Option ByteArray) := #[])

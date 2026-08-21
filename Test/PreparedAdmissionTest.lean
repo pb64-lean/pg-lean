@@ -147,28 +147,34 @@ private def expectSuccess (label : String) (state : State)
     shape.paramFormats shape.params shape.resultFormats
   let candidate := PreparedAdmissionBenchmark.candidate state routing owner statementName
     shape.paramFormats shape.params shape.resultFormats
-  match reference, candidate with
-  | .ok reference, .ok candidate =>
+  let cached := PreparedAdmissionBenchmark.candidateUtf8 state routing owner
+    (Frontend.EncodedUtf8.ofString statementName) shape.paramFormats shape.params
+    shape.resultFormats
+  match reference, candidate, cached with
+  | .ok reference, .ok candidate, .ok cached =>
     let expected := expectedWire shape
-    unless reference.wire == expected && candidate.wire == expected do
+    unless reference.wire == expected && candidate.wire == expected &&
+        cached.wire == expected do
       throw (IO.userError s!"{label}: exact wire differs from expected")
-    unless reference.wire == candidate.wire do
+    unless reference.wire == candidate.wire && candidate.wire == cached.wire do
       throw (IO.userError s!"{label}: reference/candidate wire differs")
-    unless snapshot? reference.machine == snapshot? candidate.machine do
+    unless snapshot? reference.machine == snapshot? candidate.machine &&
+        snapshot? candidate.machine == snapshot? cached.machine do
       throw (IO.userError s!"{label}: complete running-state snapshot differs")
     unless pending? reference.machine == some expectedPending &&
-        pending? candidate.machine == some expectedPending do
+        pending? candidate.machine == some expectedPending &&
+        pending? cached.machine == some expectedPending do
       throw (IO.userError s!"{label}: pending operations differ")
     let expectedRouting := routingSnapshot (appendExpectedRouting routing owner)
     unless routingSnapshot reference.routing == expectedRouting &&
-        routingSnapshot candidate.routing == expectedRouting do
+        routingSnapshot candidate.routing == expectedRouting &&
+        routingSnapshot cached.routing == expectedRouting do
       throw (IO.userError s!"{label}: physical routing queue differs")
-  | .error reference, .error candidate =>
-    throw (IO.userError s!"{label}: both rejected: {reference}; {candidate}")
-  | .error error, .ok _ =>
-    throw (IO.userError s!"{label}: reference rejected: {error}")
-  | .ok _, .error error =>
-    throw (IO.userError s!"{label}: candidate rejected: {error}")
+  | .error reference, .error candidate, .error cached =>
+    throw (IO.userError
+      s!"{label}: all rejected: {reference}; {candidate}; {cached}")
+  | _, _, _ =>
+    throw (IO.userError s!"{label}: String/cached-name success shapes differ")
 
 private def expectError (label : String) (state : State)
     (routing : CursorQueue TaggedOp) (owner : OwnerId) (shape : @& Shape)
@@ -177,18 +183,18 @@ private def expectError (label : String) (state : State)
     shape.paramFormats shape.params shape.resultFormats
   let candidate := PreparedAdmissionBenchmark.candidate state routing owner statementName
     shape.paramFormats shape.params shape.resultFormats
-  match reference, candidate with
-  | .error (.rejected reference), .error (.rejected candidate) =>
-    unless reference == expected && candidate == expected do
+  let cached := PreparedAdmissionBenchmark.candidateUtf8 state routing owner
+    (Frontend.EncodedUtf8.ofString statementName) shape.paramFormats shape.params
+    shape.resultFormats
+  match reference, candidate, cached with
+  | .error (.rejected reference), .error (.rejected candidate),
+      .error (.rejected cached) =>
+    unless reference == expected && candidate == expected && cached == expected do
       throw (IO.userError (s!"{label}: wrong exact rejection: " ++
-        s!"reference={repr reference} candidate={repr candidate}"))
-  | .ok _, .ok _ => throw (IO.userError s!"{label}: both unexpectedly accepted")
-  | .error reference, .error candidate =>
-    throw (IO.userError s!"{label}: wrong error classes: {reference}; {candidate}")
-  | .error error, .ok _ =>
-    throw (IO.userError s!"{label}: candidate accepted after {error}")
-  | .ok _, .error error =>
-    throw (IO.userError s!"{label}: candidate alone rejected: {error}")
+        s!"reference={repr reference} candidate={repr candidate} " ++
+        s!"cached={repr cached}"))
+  | _, _, _ =>
+    throw (IO.userError s!"{label}: String/cached-name rejection shapes differ")
 
 def main : IO Unit := do
   let owner : OwnerId := 41

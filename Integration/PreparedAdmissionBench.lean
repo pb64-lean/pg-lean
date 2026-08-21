@@ -3,11 +3,12 @@ import Pg.Connection
 /-!
 # PostgreSQL direct prepared-admission benchmark
 
-Pure composite benchmark for PG-23.  The reference constructs and validates
+Pure composite benchmark extending PG-23.  The reference constructs and validates
 the exact four-request array inside every call, submits it through the
-production PG-22 array seam, and scans it for routing.  The candidate calls
-the scalar production machine/routing path.  Both timed wrappers are noinline
-and have the same arguments, loop, and result digest.
+production PG-22 array seam, and scans it for routing.  The String candidate
+calls the scalar production machine/routing path, while the cached candidate
+uses the same path with plan-time statement-name bytes.  All three timed
+wrappers are noinline and have the same arguments, loop, and result digest.
 
 Before timing, all five generated Acme shapes plus admitted dead-prefix/busy
 controls and exact rejection cases are compared over complete machine state,
@@ -17,7 +18,7 @@ Example:
 
 ```
 bazel run -c opt //Integration:prepared_admission_bench -- \
-  candidate get 1000000 1000
+  cached get 1000000 1000
 ```
 -/
 
@@ -99,6 +100,9 @@ private def initialState : State := {
 private def statementName : String :=
   "pgx_" ++ String.ofList (List.replicate 48 's')
 
+private def statementNameUtf8 : Frontend.EncodedUtf8 statementName :=
+  Frontend.EncodedUtf8.ofString statementName
+
 private def benchmarkOwner : OwnerId := 41
 
 private def bytesOfSize (size seed : Nat) : ByteArray := Id.run do
@@ -165,46 +169,53 @@ private def appendExpectedRouting (routing : CursorQueue TaggedOp) (owner : Owne
   PreparedAdmissionBenchmark.candidate state routing owner statementName
     fixture.paramFormats fixture.params fixture.resultFormats
 
+@[noinline] private def preparedCached (state : State)
+    (routing : CursorQueue TaggedOp) (owner : OwnerId) (fixture : @& Fixture) :
+    Except Error PreparedAdmissionBenchmark.Result :=
+  PreparedAdmissionBenchmark.candidateUtf8 state routing owner statementNameUtf8
+    fixture.paramFormats fixture.params fixture.resultFormats
+
 private def validateSuccess (label : String) (state : State)
     (routing : CursorQueue TaggedOp) (fixture : @& Fixture) : IO Unit := do
   match preparedReference state routing benchmarkOwner fixture,
-      preparedCandidate state routing benchmarkOwner fixture with
-  | .ok reference, .ok candidate =>
+      preparedCandidate state routing benchmarkOwner fixture,
+      preparedCached state routing benchmarkOwner fixture with
+  | .ok reference, .ok candidate, .ok cached =>
     let expected := expectedWire fixture
     unless reference.wire == expected && candidate.wire == expected &&
-        reference.wire == candidate.wire do
+        cached.wire == expected && reference.wire == candidate.wire &&
+        candidate.wire == cached.wire do
       throw (IO.userError s!"{label}: exact wire differs")
-    unless snapshot? reference.machine == snapshot? candidate.machine do
+    unless snapshot? reference.machine == snapshot? candidate.machine &&
+        snapshot? candidate.machine == snapshot? cached.machine do
       throw (IO.userError s!"{label}: complete machine state differs")
     let expectedRouting := routingSnapshot
       (appendExpectedRouting routing benchmarkOwner)
     unless routingSnapshot reference.routing == expectedRouting &&
-        routingSnapshot candidate.routing == expectedRouting do
+        routingSnapshot candidate.routing == expectedRouting &&
+        routingSnapshot cached.routing == expectedRouting do
       throw (IO.userError s!"{label}: physical routing queue differs")
     unless expected.size == fixture.bindWireSize + 22 do
       throw (IO.userError s!"{label}: generated Acme wire size changed")
-  | .error reference, .error candidate =>
-    throw (IO.userError s!"{label}: both rejected: {reference}; {candidate}")
-  | .error error, .ok _ =>
-    throw (IO.userError s!"{label}: reference rejected: {error}")
-  | .ok _, .error error =>
-    throw (IO.userError s!"{label}: candidate rejected: {error}")
+  | .error reference, .error candidate, .error cached =>
+    throw (IO.userError
+      s!"{label}: all rejected: {reference}; {candidate}; {cached}")
+  | _, _, _ =>
+    throw (IO.userError s!"{label}: reference/String/cached success shapes differ")
 
 private def validateError (label : String) (state : State) (fixture : @& Fixture)
     (expected : PgError) : IO Unit := do
   match preparedReference state {} benchmarkOwner fixture,
-      preparedCandidate state {} benchmarkOwner fixture with
-  | .error (.rejected reference), .error (.rejected candidate) =>
-    unless reference == expected && candidate == expected do
+      preparedCandidate state {} benchmarkOwner fixture,
+      preparedCached state {} benchmarkOwner fixture with
+  | .error (.rejected reference), .error (.rejected candidate),
+      .error (.rejected cached) =>
+    unless reference == expected && candidate == expected && cached == expected do
       throw (IO.userError (s!"{label}: exact errors differ: " ++
-        s!"reference={repr reference} candidate={repr candidate}"))
-  | .ok _, .ok _ => throw (IO.userError s!"{label}: both unexpectedly accepted")
-  | .error reference, .error candidate =>
-    throw (IO.userError s!"{label}: wrong error classes: {reference}; {candidate}")
-  | .error error, .ok _ =>
-    throw (IO.userError s!"{label}: candidate accepted after {error}")
-  | .ok _, .error error =>
-    throw (IO.userError s!"{label}: candidate alone rejected: {error}")
+        s!"reference={repr reference} candidate={repr candidate} " ++
+        s!"cached={repr cached}"))
+  | _, _, _ =>
+    throw (IO.userError s!"{label}: reference/String/cached error shapes differ")
 
 private def kindCode : OpKind → UInt64
   | .parse => 1
@@ -261,12 +272,13 @@ private def kindCode : OpKind → UInt64
       (preparedCandidate initialState {} benchmarkOwner fixture)
   return checksum
 
-private def parsePositive (label value : String) : IO Nat := do
-  let some parsed := value.toNat?
-    | throw (IO.userError s!"{label} must be a positive decimal integer")
-  unless parsed > 0 do
-    throw (IO.userError s!"{label} must be positive")
-  pure parsed
+@[noinline] private def runCached (fixture : @& Fixture)
+    (iterations : Nat) : UInt64 := Id.run do
+  let mut checksum : UInt64 := 0
+  for _ in [0:iterations] do
+    checksum := checksum + resultDigest
+      (preparedCached initialState {} benchmarkOwner fixture)
+  return checksum
 
 private def parseNatural (label value : String) : IO Nat := do
   let some parsed := value.toNat?
@@ -277,13 +289,13 @@ def main (args : List String) : IO Unit := do
   let (mode, fixtureName, iterations, warmup) ← match args with
     | [mode, fixtureName, iterations, warmup] =>
       pure (mode, fixtureName,
-        ← parsePositive "iterations" iterations,
+        ← parseNatural "iterations" iterations,
         ← parseNatural "warmup" warmup)
     | _ => throw (IO.userError <|
-        "usage: prepared_admission_bench (reference|candidate) " ++
+        "usage: prepared_admission_bench (reference|candidate|cached) " ++
           "(get|list|insert|update|delete) iterations warmup")
-  unless mode == "reference" || mode == "candidate" do
-    throw (IO.userError "mode must be reference or candidate")
+  unless mode == "reference" || mode == "candidate" || mode == "cached" do
+    throw (IO.userError "mode must be reference, candidate, or cached")
 
   for name in acmeFixtureNames do
     let some fixture := fixture? name
@@ -321,18 +333,23 @@ def main (args : List String) : IO Unit := do
     | throw (IO.userError "fixture must be get, list, insert, update, or delete")
   let digest := resultDigest
     (preparedCandidate initialState {} benchmarkOwner fixture)
-  let warmupChecksum := if mode == "reference" then
-      runReference fixture warmup else runCandidate fixture warmup
+  let warmupChecksum := match mode with
+    | "reference" => runReference fixture warmup
+    | "candidate" => runCandidate fixture warmup
+    | _ => runCached fixture warmup
   unless warmupChecksum == digest * UInt64.ofNat warmup do
     throw (IO.userError s!"{fixture.label}: warmup checksum mismatch")
-  let checksum := if mode == "reference" then
-      runReference fixture iterations else runCandidate fixture iterations
+  let checksum := match mode with
+    | "reference" => runReference fixture iterations
+    | "candidate" => runCandidate fixture iterations
+    | _ => runCached fixture iterations
   unless checksum == digest * UInt64.ofNat iterations do
     throw (IO.userError s!"{fixture.label}: timed checksum mismatch")
-  IO.println <| s!"benchmark=postgres_prepared_admission_v1 mode={mode} " ++
+  IO.println <| s!"benchmark=postgres_prepared_admission_v2 mode={mode} " ++
     s!"fixture={fixture.label} params_per_bind={fixture.params.size} " ++
     s!"wire_bytes_per_iteration={fixture.bindWireSize + 22} " ++
     s!"iterations={iterations} warmup={warmup} checksum={checksum}"
   IO.println <|
     "prepared_admission_validation=pass acme_shapes=5 admitted_controls=2 " ++
-      "error_shapes=4 machine=exact wire=exact routing_physical=exact errors=exact"
+      "error_shapes=4 machine=exact wire=exact routing_physical=exact errors=exact " ++
+      "string_cached=exact"

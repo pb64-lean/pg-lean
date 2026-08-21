@@ -90,6 +90,8 @@ lean_assurance_test(
         # The scalar prepared path is exactly the former validated composite,
         # including complete machine/wire/error output and physical routing.
         "Pg.PreparedAdmissionBenchmark.candidate_eq_reference",
+        # Proof-indexed cached statement bytes preserve that complete result.
+        "Pg.PreparedAdmissionBenchmark.candidateUtf8_eq_candidate",
     ],
     principal_theorem_types = PG_ROOT_PRINCIPAL_TYPES,
     expected_unsafe_constants = [],

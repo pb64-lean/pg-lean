@@ -504,7 +504,8 @@ def mixedSpanChecks : IO Unit := do
   | .ok stmt =>
     expect (stmt.columns.map (·.name) == #["value", "nullable", "empty"])
       "mixed span prepared columns"
-  let spanTask ← Async.toIO (mixedConn.executeSpans "span_stmt")
+  let spanTask ← Async.toIO (mixedConn.executeSpansUtf8
+    (Frontend.EncodedUtf8.ofString "span_stmt"))
   let ordinaryTask ← Async.toIO (mixedConn.query "SELECT 'ordinary'")
   let ordinaryResult ← runAsync (Async.ofAsyncTask ordinaryTask)
   let spanResult ← runAsync (Async.ofAsyncTask spanTask)
