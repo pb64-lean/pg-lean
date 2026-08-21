@@ -92,6 +92,9 @@ lean_assurance_test(
         "Pg.PreparedAdmissionBenchmark.candidate_eq_reference",
         # Proof-indexed cached statement bytes preserve that complete result.
         "Pg.PreparedAdmissionBenchmark.candidateUtf8_eq_candidate",
+        # Folding a retained-span result before Promise resolution preserves
+        # the former post-Promise result for every event and retained-row array.
+        "Pg.Connection.SpanResultFold.candidate_eq_reference",
     ],
     principal_theorem_types = PG_ROOT_PRINCIPAL_TYPES,
     expected_unsafe_constants = [],

@@ -643,6 +643,26 @@ private def materializedSpanRows (rows : Array DataRowSpans) :
     Array (Array (Option ByteArray)) :=
   rows.map (fun row => row.materialize)
 
+private structure MaterializedSpanResult where
+  columns : Array ColumnDesc
+  rows : Array (Array (Option ByteArray))
+  tag : String
+  deriving BEq
+
+private inductive MaterializedSpanOutcome where
+  | ok (value : MaterializedSpanResult)
+  | serverError (fields : ErrorFields)
+  | otherError (message : String)
+  deriving BEq
+
+private def materializedSpanOutcome : SpanCallResult → MaterializedSpanOutcome
+  | .ok value => .ok {
+      columns := value.columns
+      rows := materializedSpanRows value.rows
+      tag := value.tag }
+  | .error (.server fields) => .serverError fields
+  | .error error => .otherError (toString error)
+
 private def completionEvents
     (results : Array (Except Pg.Error (Array Machine.Event))) (label : String) :
     IO (Array (Array Machine.Event)) := do
@@ -655,12 +675,15 @@ private def completionEvents
   pure events
 
 private def spanCompletionValues (results : Array SpanCallResult) (label : String) :
-    IO (Array (Array Machine.Event × Array (Array (Option ByteArray)))) := do
+    IO (Array MaterializedSpanResult) := do
   let mut values := #[]
   for result in results do
     match result with
-    | .ok payload =>
-      values := values.push (payload.events, materializedSpanRows payload.rows)
+    | .ok value =>
+      values := values.push {
+        columns := value.columns
+        rows := materializedSpanRows value.rows
+        tag := value.tag }
     | .error error =>
       throw (IO.userError s!"{label}: unexpected span completion error {repr error}")
   pure values
@@ -683,10 +706,8 @@ private def expectSpanRouteSamplesEqual
   expect ((← completionEvents reference.actions.completions s!"{label}/reference") ==
       (← completionEvents candidate.actions.completions s!"{label}/candidate"))
     s!"{label}: ordinary completions differ"
-  expect ((← spanCompletionValues reference.actions.spanCompletions
-        s!"{label}/reference") ==
-      (← spanCompletionValues candidate.actions.spanCompletions
-        s!"{label}/candidate"))
+  expect (reference.actions.spanCompletions.map materializedSpanOutcome ==
+      candidate.actions.spanCompletions.map materializedSpanOutcome)
     s!"{label}: span completions differ"
   expect (reference.actions.copyStarts == candidate.actions.copyStarts &&
       reference.actions.copyData == candidate.actions.copyData &&
@@ -778,7 +799,7 @@ private def spanRouteModelChecks : IO Unit := do
       s!"{label}: completion modes were not kept owner-local"
     let spanValues ← spanCompletionValues reference.actions.spanCompletions label
     let expectedSpanRows := if spanFirst then 4 else 3
-    expect (spanValues[0]?.map (fun value => value.2.size) == some expectedSpanRows)
+    expect (spanValues[0]?.map (fun value => value.rows.size) == some expectedSpanRows)
       s!"{label}: retained completion row count changed"
     let ordinaryValues ← completionEvents reference.actions.completions label
     let expectedOrdinaryRows := if spanFirst then 3 else 4
@@ -787,6 +808,100 @@ private def spanRouteModelChecks : IO Unit := do
         if event matches .dataRow _ then count + 1 else count) 0)
     expect (ordinaryRows == some expectedOrdinaryRows)
       s!"{label}: ordinary completion row count changed"
+
+  -- Result metadata and retained rows may arrive in separate reader chunks.
+  -- Completion must fold the whole accumulated response exactly once at the
+  -- owner's ReadyForQuery boundary, keeping the last successful metadata.
+  let splitCall ← makePendingCall 0 true
+  let splitState : ConnState := {
+    machine
+    routing := ({} : CursorQueue Machine.TaggedOp).pushList (taggedOps 0 true)
+    pending := ({} : CursorQueue PendingCall).push splitCall }
+  let splitFirstEvents : Array Machine.SpanEvent := #[
+    .event .parseComplete,
+    .event .bindComplete,
+    .event (.rowDescription #[col "old" 23]),
+    .dataRow (DataRowSpans.ofCells #[some (ascii "first")])]
+  let splitSecondEvents : Array Machine.SpanEvent := #[
+    .event (.rowDescription #[col "new" 25]),
+    .dataRow (DataRowSpans.ofCells #[some (ascii "second")]),
+    .event (.commandComplete "SELECT 2"),
+    .event (.ready .idle)]
+  let splitEvents := splitFirstEvents.append splitSecondEvents
+  let splitReference := ConnectionQueueBenchmark.routeSpansReference
+    (ConnectionQueueBenchmark.ownRouteState splitState) routedMachine splitEvents
+  let splitCoalesced := ConnectionQueueBenchmark.routeSpansCandidate
+    (ConnectionQueueBenchmark.ownRouteState splitState) routedMachine splitEvents
+  expectSpanRouteSamplesEqual splitReference splitCoalesced "coalesced span result"
+  let splitFirst := ConnectionQueueBenchmark.routeSpansCandidate
+    (ConnectionQueueBenchmark.ownRouteState splitState) routedMachine splitFirstEvents
+  expect (splitFirst.actions.spanCompletions.isEmpty &&
+      splitFirst.next.pending.size == 1 && splitFirst.next.activeEvents.size == 3 &&
+      splitFirst.next.activeSpanRows.size == 1)
+    "split span route completed or discarded accumulators before ReadyForQuery"
+  let splitSecond := ConnectionQueueBenchmark.routeSpansCandidate
+    splitFirst.next routedMachine splitSecondEvents
+  expect (splitSecond.actions.spanCompletions.map materializedSpanOutcome ==
+      splitCoalesced.actions.spanCompletions.map materializedSpanOutcome)
+    "split and coalesced span routing produced different results"
+  let splitValues ← spanCompletionValues splitSecond.actions.spanCompletions
+    "split span route"
+  expect (splitValues == #[{
+      columns := #[col "new" 25]
+      rows := #[#[some (ascii "first")], #[some (ascii "second")]]
+      tag := "SELECT 2" }] &&
+      splitSecond.next.pending.isEmpty && splitSecond.next.routing.isEmpty &&
+      splitSecond.next.activeEvents.isEmpty && splitSecond.next.activeSpanRows.isEmpty)
+    "split span route changed the folded result or canonical retirement"
+
+  -- Error recovery also crosses chunks: the first ErrorResponse must dominate
+  -- any later metadata or error until the owner's Sync is retired by Ready.
+  let firstError : ErrorFields := {
+    fields := #[(UInt8.ofNat 67, "22000"), (UInt8.ofNat 77, "first")] }
+  let laterError : ErrorFields := {
+    fields := #[(UInt8.ofNat 67, "XX000"), (UInt8.ofNat 77, "later")] }
+  let errorCall ← makePendingCall 0 true
+  let errorState : ConnState := {
+    machine
+    routing := ({} : CursorQueue Machine.TaggedOp).pushList (taggedOps 0 true)
+    pending := ({} : CursorQueue PendingCall).push errorCall }
+  let errorFirstEvents : Array Machine.SpanEvent := #[
+    .event .parseComplete,
+    .event .bindComplete,
+    .event (.rowDescription #[col "before-error" 23]),
+    .dataRow (DataRowSpans.ofCells #[some (ascii "discarded")]),
+    .event (.errorResponse firstError)]
+  let errorSecondEvents : Array Machine.SpanEvent := #[
+    .event (.rowDescription #[col "after-error" 25]),
+    .event (.commandComplete "UPDATE 9"),
+    .event (.errorResponse laterError),
+    .event (.ready .idle)]
+  let errorEvents := errorFirstEvents.append errorSecondEvents
+  let errorReference := ConnectionQueueBenchmark.routeSpansReference
+    (ConnectionQueueBenchmark.ownRouteState errorState) routedMachine errorEvents
+  let errorCoalesced := ConnectionQueueBenchmark.routeSpansCandidate
+    (ConnectionQueueBenchmark.ownRouteState errorState) routedMachine errorEvents
+  expectSpanRouteSamplesEqual errorReference errorCoalesced "coalesced span error"
+  let errorFirst := ConnectionQueueBenchmark.routeSpansCandidate
+    (ConnectionQueueBenchmark.ownRouteState errorState) routedMachine errorFirstEvents
+  expect (errorFirst.actions.spanCompletions.isEmpty &&
+      errorFirst.next.pending.size == 1 && errorFirst.next.routing.size == 1)
+    "split span error retired its owner before ReadyForQuery"
+  let errorSecond := ConnectionQueueBenchmark.routeSpansCandidate
+    errorFirst.next routedMachine errorSecondEvents
+  expect (errorSecond.actions.spanCompletions.map materializedSpanOutcome ==
+      errorCoalesced.actions.spanCompletions.map materializedSpanOutcome)
+    "split and coalesced span error routing produced different results"
+  let errorResult? : Option SpanCallResult := errorSecond.actions.spanCompletions[0]?
+  match errorResult? with
+  | some (.error (.server fields)) =>
+    expect (fields == firstError) "split span route did not retain the first server error"
+  | some result =>
+    throw (IO.userError s!"split span route expected server error, got {repr result}")
+  | none => throw (IO.userError "split span route did not complete at ReadyForQuery")
+  expect (errorSecond.next.pending.isEmpty && errorSecond.next.routing.isEmpty &&
+      errorSecond.next.activeEvents.isEmpty && errorSecond.next.activeSpanRows.isEmpty)
+    "split span error did not retire to the canonical empty state"
 
   -- No caller still drops retained-row events. Keeping the original state live
   -- also exercises the shared/COW path for both implementations.

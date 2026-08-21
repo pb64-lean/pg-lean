@@ -158,8 +158,13 @@ private def ordinaryResultDigest
 
 private def spanResultDigest (result : SpanCallResult) : IO Nat :=
   match result with
-  | .ok payload =>
-    pure (4001 + eventDigest payload.events + payload.rows.size * 1031)
+  | .ok value =>
+    -- The direct result represents the same prepared success sequence without
+    -- carrying its BindComplete/metadata/Ready array through the Promise or
+    -- rescanning that array after await.
+    let logicalEventDigest := 4 * 101 + 1009 +
+      (1013 + value.columns.size) + (1019 + value.tag.length) + 1021
+    pure (4001 + logicalEventDigest + value.rows.size * 1031)
   | .error error => throw (IO.userError s!"unexpected span result: {repr error}")
 
 @[noinline] private def runOrdinaryGroup (initial : ConnState)
@@ -196,8 +201,11 @@ private def spanResultDigest (result : SpanCallResult) : IO Nat :=
     sideActions := routed.sideActions }
 
 private def groupDigest (sample : @& GroupSample) : Nat :=
+  -- Keep the historical checksum stable while direct span completions no
+  -- longer retain those four logical prepared-response events.
+  let logicalEventCount := sample.eventCount + sample.spanCompletions * 4
   sample.awaitChecksum + sample.ordinaryCompletions * 37 +
-    sample.spanCompletions * 41 + sample.eventCount * 43 +
+    sample.spanCompletions * 41 + logicalEventCount * 43 +
     sample.rowCount * 47 + sample.sideActions * 53
 
 @[noinline] private def runOrdinary (initial : ConnState)
@@ -268,9 +276,11 @@ private def preflight (selection : @& Selection)
     | .spans => runSpanGroup initial events selection.depth
   let expectedOrdinary := if selection.mode == .ordinary then selection.depth else 0
   let expectedSpans := if selection.mode == .spans then selection.depth else 0
+  let expectedEventCount :=
+    if selection.mode == .ordinary then selection.depth * 4 else 0
   unless sample.ordinaryCompletions == expectedOrdinary &&
       sample.spanCompletions == expectedSpans &&
-      sample.eventCount == selection.depth * 4 && sample.rowCount == 0 &&
+      sample.eventCount == expectedEventCount && sample.rowCount == 0 &&
       sample.sideActions == 0 && sample.awaitChecksum ==
         selection.depth * expectedCallDigest selection.mode &&
       sample.next.nextOwner == selection.depth && canonicalEmpty sample.next do
@@ -297,5 +307,6 @@ def main : IO Unit := do
   IO.println <| s!"benchmark=postgres_pending_call_v1 mode={selection.label} " ++
     s!"depth={selection.depth} calls={calls} groups={calls / selection.depth} " ++
     s!"warmup_calls={warmupCalls} checksum={measured.checksum}"
-  IO.println <| "pending_call_validation=pass terminal_events_per_call=4 " ++
-    "rows_per_call=0 canonical_empty=pass side_actions=0"
+  IO.println <| "pending_call_validation=pass wire_terminal_events_per_call=4 " ++
+    "retained_span_completion_events=0 rows_per_call=0 " ++
+    "canonical_empty=pass side_actions=0"

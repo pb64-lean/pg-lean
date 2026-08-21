@@ -90,16 +90,69 @@ Awaiting a call's plain `IO.Promise` through the generic `MonadAwait` instance
 schedules a task solely to wrap its PostgreSQL result in `Except.ok`.
 `Promise.result!` would add another synchronous map to unwrap `Option`; the
 specialized await below combines both constant-time conversions in one map.
-The surrounding `Async` bind remains asynchronous, so no parser, result fold,
-or user continuation runs inline.
+The surrounding `Async` bind remains asynchronous, so no caller-side parser,
+ordinary-result fold, or user continuation runs inline.
 -/
 private abbrev CallResult := Except Error (Array Machine.Event)
 
+/-- Logical pre-optimization payload retained for fold equivalence and
+differential tests.  Production span completions now contain `SpanRows`
+directly. -/
 structure SpanCallPayload where
   events : Array Machine.Event := #[]
   rows : Array Protocol.DataRowSpans := #[]
 
-abbrev SpanCallResult := Except Error SpanCallPayload
+/-- Completion result for a retained-row call.  Routing folds the result
+metadata before resolving the Promise; DataRows remain in their owning span
+representation until the caller decodes or materializes them. -/
+abbrev SpanCallResult := Except Error SpanRows
+
+/-- Internal state for folding retained-span metadata before resolving the
+caller's Promise.  Once a server error is observed it remains the result,
+matching the former post-Promise fold's first-error behavior. -/
+private inductive SpanResultFoldState where
+  | initial
+  | value (columns : Array ColumnDesc) (tag : String)
+  | serverError (fields : ErrorFields)
+
+namespace SpanResultFoldState
+
+@[inline] private def observe (state : SpanResultFoldState)
+    (event : Machine.Event) : SpanResultFoldState :=
+  match event with
+  | .rowDescription nextColumns =>
+    match state with
+    | .initial => .value nextColumns ""
+    | .value _ tag => .value nextColumns tag
+    | .serverError _ => state
+  | .commandComplete nextTag =>
+    match state with
+    | .initial => .value #[] nextTag
+    | .value columns _ => .value columns nextTag
+    | .serverError _ => state
+  | .emptyQuery =>
+    match state with
+    | .initial => .value #[] "EMPTY"
+    | .value columns _ => .value columns "EMPTY"
+    | .serverError _ => state
+  | .errorResponse fields =>
+    match state with
+    | .serverError _ => state
+    | .initial | .value .. => .serverError fields
+  | _ => state
+
+@[inline] private def finish (state : SpanResultFoldState)
+    (rows : Array Protocol.DataRowSpans) : SpanCallResult :=
+  match state with
+  | .initial => .ok { rows }
+  | .value columns tag => .ok { columns, rows, tag }
+  | .serverError fields => .error (.server fields)
+
+end SpanResultFoldState
+
+@[inline] private def foldSpanCallResult (events : Array Machine.Event)
+    (rows : Array Protocol.DataRowSpans) : SpanCallResult :=
+  (events.foldl SpanResultFoldState.observe SpanResultFoldState.initial).finish rows
 
 inductive Life where
   | open
@@ -619,7 +672,7 @@ private def routeEvent (initial : ConnState) (initialActions : RouteActions)
         st := retirePendingCall st owner
       | .spans owner completion =>
         actions := actions.pushSpanCompletion completion
-          (.ok { events := st.activeEvents, rows := st.activeSpanRows })
+          (foldSpanCallResult st.activeEvents st.activeSpanRows)
         st := retirePendingCall st owner
       | .cleared =>
         st := { st with
@@ -906,9 +959,8 @@ harness can reject an accidental shape change. -/
     for action in actions.spanCompletions do
       discard <| action.promise.resolve action.result
       spanCompletions := spanCompletions + 1
-      if let .ok payload := action.result then
-        eventCount := eventCount + payload.events.size
-        rowCount := rowCount + payload.rows.size
+      if let .ok result := action.result then
+        rowCount := rowCount + result.rows.size
   | .spans promise result =>
     for action in actions.moreCompletions do
       discard <| action.promise.resolve action.result
@@ -917,15 +969,13 @@ harness can reject an accidental shape change. -/
         eventCount := eventCount + completedEvents.size
     discard <| promise.resolve result
     spanCompletions := spanCompletions + 1
-    if let .ok payload := result then
-      eventCount := eventCount + payload.events.size
-      rowCount := rowCount + payload.rows.size
+    if let .ok value := result then
+      rowCount := rowCount + value.rows.size
     for action in actions.spanCompletions do
       discard <| action.promise.resolve action.result
       spanCompletions := spanCompletions + 1
-      if let .ok payload := action.result then
-        eventCount := eventCount + payload.events.size
-        rowCount := rowCount + payload.rows.size
+      if let .ok result := action.result then
+        rowCount := rowCount + result.rows.size
   | .none =>
     for action in actions.moreCompletions do
       discard <| action.promise.resolve action.result
@@ -935,9 +985,8 @@ harness can reject an accidental shape change. -/
     for action in actions.spanCompletions do
       discard <| action.promise.resolve action.result
       spanCompletions := spanCompletions + 1
-      if let .ok payload := action.result then
-        eventCount := eventCount + payload.events.size
-        rowCount := rowCount + payload.rows.size
+      if let .ok result := action.result then
+        rowCount := rowCount + result.rows.size
   let sideActions := actions.copyStarts.size + actions.copyData.size +
     actions.closeCopyData.size + actions.notices.size +
     actions.notifications.size + (if actions.resolveDrained then 1 else 0)
@@ -1107,17 +1156,15 @@ private def resolveDelayedActionsAfterFailureWithModesImpl (ownedState : ConnSta
     delayedCompletionModes := delayedCompletionModes.push true
     discard <| promise.resolve result
     delayedSpanCompletions := delayedSpanCompletions + 1
-    if let .ok payload := result then
-      delayedEventCount := delayedEventCount + payload.events.size
-      delayedRowCount := delayedRowCount + payload.rows.size
+    if let .ok value := result then
+      delayedRowCount := delayedRowCount + value.rows.size
   | .ordinary .. | .none => pure ()
   for action in actions.spanCompletions do
     delayedCompletionModes := delayedCompletionModes.push true
     discard <| action.promise.resolve action.result
     delayedSpanCompletions := delayedSpanCompletions + 1
-    if let .ok payload := action.result then
-      delayedEventCount := delayedEventCount + payload.events.size
-      delayedRowCount := delayedRowCount + payload.rows.size
+    if let .ok result := action.result then
+      delayedRowCount := delayedRowCount + result.rows.size
   let sideActions := actions.copyStarts.size + actions.copyData.size +
     actions.closeCopyData.size + actions.notices.size +
     actions.notifications.size + (if actions.resolveDrained then 1 else 0)
@@ -2069,16 +2116,72 @@ private def foldExecute (events : Array Machine.Event) : Except Error Rows := Id
     | _ => pure ()
   return .ok result
 
-private def foldExecuteSpans (payload : SpanCallPayload) : Except Error SpanRows := Id.run do
-  let mut result : SpanRows := { rows := payload.rows }
-  for ev in payload.events do
-    match ev with
-    | .rowDescription columns => result := { result with columns }
-    | .commandComplete tag => result := { result with tag }
-    | .emptyQuery => result := { result with tag := "EMPTY" }
-    | .errorResponse fields => return .error (.server fields)
-    | _ => pure ()
-  return .ok result
+namespace SpanResultFold
+
+/-- Former post-Promise span-result fold, expressed as a structural list
+recursion so the routing-completion fold can be proved equal for every event
+array rather than only for protocol-reachable traces. -/
+private def referenceList :
+    List Machine.Event → SpanRows → Except Error SpanRows
+  | [], result => .ok result
+  | event :: events, result =>
+    match event with
+    | .rowDescription columns =>
+      referenceList events { result with columns }
+    | .commandComplete tag =>
+      referenceList events { result with tag }
+    | .emptyQuery =>
+      referenceList events { result with tag := "EMPTY" }
+    | .errorResponse fields => .error (.server fields)
+    | _ => referenceList events result
+
+/-- Logical pre-optimization span-result interpretation. -/
+def reference (payload : SpanCallPayload) : Except Error SpanRows :=
+  referenceList payload.events.toList { rows := payload.rows }
+
+/-- Routing-completion interpretation used by production, projected as a pure
+complete-result function for differential tests and assurance. -/
+def candidate (payload : SpanCallPayload) : Except Error SpanRows :=
+  foldSpanCallResult payload.events payload.rows
+
+private def referenceFrom (state : SpanResultFoldState)
+    (events : List Machine.Event) (rows : Array Protocol.DataRowSpans) :
+    Except Error SpanRows :=
+  match state with
+  | .initial => referenceList events { rows }
+  | .value columns tag => referenceList events { columns, rows, tag }
+  | .serverError fields => .error (.server fields)
+
+private theorem referenceFrom_observe (state : SpanResultFoldState)
+    (event : Machine.Event) (events : List Machine.Event)
+    (rows : Array Protocol.DataRowSpans) :
+    referenceFrom (state.observe event) events rows =
+      referenceFrom state (event :: events) rows := by
+  cases state <;> cases event <;> rfl
+
+private theorem finish_foldl_eq_referenceFrom (events : List Machine.Event)
+    (state : SpanResultFoldState) (rows : Array Protocol.DataRowSpans) :
+    (events.foldl SpanResultFoldState.observe state).finish rows =
+      referenceFrom state events rows := by
+  induction events generalizing state with
+  | nil => cases state <;> rfl
+  | cons event events ih =>
+    simp only [List.foldl_cons]
+    rw [ih, referenceFrom_observe]
+
+/-- Folding metadata at routing completion is totally equal to the former
+post-Promise fold, including last-successful metadata and first-server-error
+precedence, for every ordinary event array and retained-row array. -/
+theorem candidate_eq_reference (payload : SpanCallPayload) :
+    candidate payload = reference payload := by
+  unfold candidate reference
+  unfold foldSpanCallResult
+  rw [← Array.foldl_toList]
+  simpa [referenceFrom] using
+    finish_foldl_eq_referenceFrom payload.events.toList
+      SpanResultFoldState.initial payload.rows
+
+end SpanResultFold
 
 def prepare (conn : Connection) (name sql : String) (paramTypeOids : Array UInt32 := #[]) :
     Async (Except Error Statement) := do
@@ -2102,7 +2205,7 @@ def prepare (conn : Connection) (name sql : String) (paramTypeOids : Array UInt3
     | some result => (Except.ok result : Except IO.Error SpanCallResult)
     | none => Except.error (IO.userError
         "PostgreSQL span call completion promise was dropped")
-  pure (result.bind foldExecuteSpans)
+  pure result
 
 /-- Execute a prepared statement with its proof-indexed statement-name bytes
 already cached, while retaining one payload owner per DataRow. -/

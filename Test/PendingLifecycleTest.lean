@@ -117,7 +117,7 @@ private def mixedSuccessLifecycleCheck (spanFirst : Bool) : IO Unit := do
       sample.detachedSpanResolutions == 0 &&
       sample.delayedOrdinaryCompletions == 1 &&
       sample.delayedSpanCompletions == 1 && completionModes == #[false, true] &&
-      sample.delayedEventCount == 11 && sample.delayedRowCount == 1 &&
+      sample.delayedEventCount == 6 && sample.delayedRowCount == 1 &&
       sample.sideActions == 0 && sample.next.life == .closed &&
       sample.next.nextOwner == 2 && sample.next.exclusiveOwner.isNone &&
       sample.next.routing.isEmpty && sample.next.pending.isEmpty &&
@@ -136,17 +136,12 @@ private def mixedSuccessLifecycleCheck (spanFirst : Bool) : IO Unit := do
   | some (.error error) =>
     throw (IO.userError s!"{label}: ordinary completion failed: {toString error}")
   | none => throw (IO.userError s!"{label}: ordinary promise dropped")
-  let expectedSpanEvents : Array Machine.Event := #[
-    .parseComplete,
-    .bindComplete,
-    .rowDescription #[],
-    .commandComplete "SELECT 1",
-    .ready .idle]
   match spanCompletion.result?.get with
-  | some (.ok payload) =>
-    expect (payload.events == expectedSpanEvents && payload.rows.size == 1)
+  | some (.ok result) =>
+    expect (result.columns.isEmpty && result.tag == "SELECT 1" &&
+        result.rows.size == 1)
       s!"{label}: span payload summary"
-    expect (payload.rows[0]!.materialize == #[some "delayed-prefix".toUTF8])
+    expect (result.rows[0]!.materialize == #[some "delayed-prefix".toUTF8])
       s!"{label}: retained span row"
   | some (.error error) =>
     throw (IO.userError s!"{label}: span completion failed: {toString error}")
@@ -179,14 +174,15 @@ def main : IO Unit := do
       sample.detachedSpanResolutions == 1 &&
       sample.delayedOrdinaryCompletions == 0 &&
       sample.delayedSpanCompletions == 1 &&
-      sample.delayedEventCount == 5 && sample.delayedRowCount == 1 &&
+      sample.delayedEventCount == 0 && sample.delayedRowCount == 1 &&
       sample.sideActions == 0 && sample.next.life == .closed &&
       sample.next.routing.isEmpty && sample.next.pending.isEmpty &&
       sample.next.activeEvents.isEmpty && sample.next.activeSpanRows.isEmpty)
     "delayed pending action summary"
   match firstSpan.result?.get with
-  | some (.ok payload) =>
-    expect (payload.events.size == 5 && payload.rows.size == 1)
+  | some (.ok result) =>
+    expect (result.columns.isEmpty && result.tag == "SELECT 1" &&
+        result.rows.size == 1)
       "delayed pending prefix payload"
   | some (.error error) =>
     throw (IO.userError s!"delayed pending prefix failed: {toString error}")

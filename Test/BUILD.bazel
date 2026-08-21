@@ -97,6 +97,15 @@ lean_test(
 )
 
 lean_test(
+    name = "pg_span_result_fold_test",
+    srcs = ["SpanResultFoldTest.lean"],
+    deps = [
+        "//Pg:connection",
+        "//Test/Support:pg_test_support",
+    ],
+)
+
+lean_test(
     name = "pg_pool_test",
     srcs = ["PoolTest.lean"],
     deps = [
