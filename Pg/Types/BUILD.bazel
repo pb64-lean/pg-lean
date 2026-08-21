@@ -35,6 +35,10 @@ lean_assurance_test(
         # Proof-indexed retained-row decoding removes only the impossible
         # missing-column branch after a caller has established row arity.
         "Pg.decodeDataRowValueAt_eq_decodeDataRowValue",
+        # A prepared batch may select its already-verified result formats
+        # once, then use these exact fixed-format branches for every row.
+        "Pg.decodeDataRowBinaryAt_eq_decodeDataRowValueAt",
+        "Pg.decodeDataRowTextAt_eq_decodeDataRowValueAt",
         "Pg.decode_encode_int2",
         "Pg.decode_encode_int4",
         "Pg.decode_encode_int8",

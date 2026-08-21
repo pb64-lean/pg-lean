@@ -61,6 +61,22 @@ def decodeRetainedAt (α : Type) [PgDecode α] [PgDecodeSpan α]
   else
     throw s!"test fixture has no retained column {index}"
 
+/-- Exercise the fixed binary entry point using a runtime fixture proof. -/
+def decodeRetainedBinaryAt (α : Type) [PgDecode α] [PgDecodeSpan α]
+    (oid : UInt32) (row : Protocol.DataRowSpans) (index : Nat) : Except String α :=
+  if h : index < row.size then
+    decodeDataRowBinaryAt (α := α) oid row index h
+  else
+    throw s!"test fixture has no retained column {index}"
+
+/-- Exercise the fixed text entry point using a runtime fixture proof. -/
+def decodeRetainedTextAt (α : Type) [PgDecode α]
+    (oid : UInt32) (row : Protocol.DataRowSpans) (index : Nat) : Except String α :=
+  if h : index < row.size then
+    decodeDataRowTextAt (α := α) oid row index h
+  else
+    throw s!"test fixture has no retained column {index}"
+
 /-- A downstream-style positional `PgDecode.mk` declaration. Its continued
 compilation pins the established three-field constructor shape, while the
 generic `PgDecodeSpan` instance supplies exact-cell fallback automatically. -/
@@ -72,6 +88,51 @@ instance : PgDecode LegacyBinary := PgDecode.mk
   (fun _ text => pure ⟨text.toUTF8⟩)
   (fun _ bytes => pure ⟨bytes⟩)
   (throw "legacy binary does not accept NULL")
+
+/-- Fixed-format entry points preserve the dynamic decoder's complete value
+or error after a prepared batch has selected format 1 or 0 once. -/
+def testFixedDataRowFormats (spanValues invalidUtf8Span : Protocol.DataRowSpans) :
+    IO Unit := do
+  expectSame
+    (decodeRetainedBinaryAt Int64 Oid.int8 spanValues 1)
+    (decodeRetainedAt Int64 Oid.int8 1 spanValues 1)
+    "fixed binary span int8"
+  expectSame
+    (decodeRetainedBinaryAt LegacyBinary Oid.bytea spanValues 4)
+    (decodeRetainedAt LegacyBinary Oid.bytea 1 spanValues 4)
+    "fixed binary span generic fallback"
+  expectSame
+    (decodeRetainedBinaryAt (Option Int) Oid.int8 spanValues 5)
+    (decodeRetainedAt (Option Int) Oid.int8 1 spanValues 5)
+    "fixed binary span NULL option"
+  expectSame
+    (decodeRetainedBinaryAt Int Oid.int8 spanValues 5)
+    (decodeRetainedAt Int Oid.int8 1 spanValues 5)
+    "fixed binary span rejected NULL"
+  expectSame
+    (decodeRetainedBinaryAt Int64 Oid.int8 spanValues 0)
+    (decodeRetainedAt Int64 Oid.int8 1 spanValues 0)
+    "fixed binary span codec error"
+  expectSame
+    (decodeRetainedTextAt String Oid.text spanValues 0)
+    (decodeRetainedAt String Oid.text 0 spanValues 0)
+    "fixed text span nonempty"
+  expectSame
+    (decodeRetainedTextAt LegacyBinary Oid.text spanValues 0)
+    (decodeRetainedAt LegacyBinary Oid.text 0 spanValues 0)
+    "fixed text span custom codec"
+  expectSame
+    (decodeRetainedTextAt String Oid.text spanValues 6)
+    (decodeRetainedAt String Oid.text 0 spanValues 6)
+    "fixed text span empty"
+  expectSame
+    (decodeRetainedTextAt (Option String) Oid.text spanValues 5)
+    (decodeRetainedAt (Option String) Oid.text 0 spanValues 5)
+    "fixed text span NULL option"
+  expectSame
+    (decodeRetainedTextAt String Oid.text invalidUtf8Span 0)
+    (decodeRetainedAt String Oid.text 0 invalidUtf8Span 0)
+    "fixed text span invalid UTF-8"
 
 def encText (α : Type) [PgEncode α] (x : α) : String :=
   match PgEncode.encode x with
@@ -270,6 +331,8 @@ def main : IO Unit := do
     (decodeRetainedAt String Oid.text 0 invalidUtf8Span 0)
     (decodeDataRowValue (α := String) Oid.text 0 invalidUtf8Span 0)
     "proof-indexed span invalid UTF-8"
+
+  testFixedDataRowFormats spanValues invalidUtf8Span
 
   -- ── NULL and Option ─────────────────────────────────────────────────────
   expectOk (decodeValue (α := Option Int) 0 0 none) none "null option"

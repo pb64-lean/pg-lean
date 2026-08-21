@@ -117,6 +117,60 @@ def decodeDataRowValueAt [PgDecode α] [PgDecodeSpan α] (oid : UInt32)
       | some value => PgDecode.decodeText oid value
       | none => throw "text value is not valid UTF-8"
 
+/-- Decode a retained binary-format DataRow cell after the caller has proved
+the index is present and selected the wire format for the batch.  This is the
+binary branch of `decodeDataRowValueAt`, without its per-cell format test. -/
+@[inline] def decodeDataRowBinaryAt [PgDecode α] [PgDecodeSpan α]
+    (oid : UInt32) (row : @& Protocol.DataRowSpans) (index : Nat)
+    (h : index < row.size) : Except String α := do
+  let span := row.spanAt index h
+  if span == Protocol.DataRowSpans.nullSpan then
+    PgDecode.decodeNull
+  else
+    let offset := Protocol.DataRowSpans.spanOffset span
+    let length := Protocol.DataRowSpans.spanLength span
+    unless offset + length ≤ row.payload.size do
+      throw s!"column {index} has an invalid payload span"
+    PgDecodeSpan.decodeBinarySpan oid row.payload offset length
+
+/-- Decode a retained text-format DataRow cell after the caller has proved the
+index is present and selected the wire format for the batch.  This is the text
+branch of `decodeDataRowValueAt`, without its per-cell format test. -/
+@[inline] def decodeDataRowTextAt [PgDecode α] (oid : UInt32)
+    (row : @& Protocol.DataRowSpans) (index : Nat)
+    (h : index < row.size) : Except String α := do
+  let span := row.spanAt index h
+  if span == Protocol.DataRowSpans.nullSpan then
+    PgDecode.decodeNull
+  else
+    let offset := Protocol.DataRowSpans.spanOffset span
+    let length := Protocol.DataRowSpans.spanLength span
+    unless offset + length ≤ row.payload.size do
+      throw s!"column {index} has an invalid payload span"
+    match String.fromUTF8? (row.payload.extract offset (offset + length)) with
+    | some value => PgDecode.decodeText oid value
+    | none => throw "text value is not valid UTF-8"
+
+/-- Selecting PostgreSQL's binary format once per batch changes no decoding
+result or error; it removes only the dynamic format test from each cell. -/
+theorem decodeDataRowBinaryAt_eq_decodeDataRowValueAt
+    [PgDecode α] [PgDecodeSpan α] (oid : UInt32)
+    (row : Protocol.DataRowSpans) (index : Nat) (h : index < row.size) :
+    decodeDataRowBinaryAt (α := α) oid row index h =
+      decodeDataRowValueAt (α := α) oid 1 row index h := by
+  unfold decodeDataRowBinaryAt decodeDataRowValueAt
+  simp
+
+/-- Selecting PostgreSQL's text format once per batch changes no decoding
+result or error; it removes only the dynamic format test from each cell. -/
+theorem decodeDataRowTextAt_eq_decodeDataRowValueAt
+    [PgDecode α] [PgDecodeSpan α] (oid : UInt32)
+    (row : Protocol.DataRowSpans) (index : Nat) (h : index < row.size) :
+    decodeDataRowTextAt (α := α) oid row index h =
+      decodeDataRowValueAt (α := α) oid 0 row index h := by
+  unfold decodeDataRowTextAt decodeDataRowValueAt
+  simp
+
 /-- Supplying a valid index changes only how the packed descriptor is reached;
 the proof-indexed decoder has exactly the compatibility decoder's result. -/
 theorem decodeDataRowValueAt_eq_decodeDataRowValue [PgDecode α] [PgDecodeSpan α]

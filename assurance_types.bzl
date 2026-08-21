@@ -103,6 +103,8 @@ PG_SASL_PRINCIPAL_TYPES = {
 PG_TYPES_PRINCIPAL_TYPES = {
     "Pg.decodeValue_text": "∀ (α : Type) [inst : Pg.PgDecode α] (oid : UInt32) (s : String), Pg.decodeValue oid 0 (some s.toUTF8) = Pg.PgDecode.decodeText oid s",
     "Pg.decodeDataRowValueAt_eq_decodeDataRowValue": "∀ (α : Type) [inst : Pg.PgDecode α] [inst_1 : Pg.PgDecodeSpan α] (oid : UInt32) (format : UInt16) (row : Pg.Protocol.DataRowSpans) (index : Nat) (h : index < row.size), Pg.decodeDataRowValueAt (α := α) oid format row index h = Pg.decodeDataRowValue (α := α) oid format row index",
+    "Pg.decodeDataRowBinaryAt_eq_decodeDataRowValueAt": "∀ (α : Type) [inst : Pg.PgDecode α] [inst_1 : Pg.PgDecodeSpan α] (oid : UInt32) (row : Pg.Protocol.DataRowSpans) (index : Nat) (h : index < row.size), Pg.decodeDataRowBinaryAt (α := α) oid row index h = Pg.decodeDataRowValueAt (α := α) oid 1 row index h",
+    "Pg.decodeDataRowTextAt_eq_decodeDataRowValueAt": "∀ (α : Type) [inst : Pg.PgDecode α] [inst_1 : Pg.PgDecodeSpan α] (oid : UInt32) (row : Pg.Protocol.DataRowSpans) (index : Nat) (h : index < row.size), Pg.decodeDataRowTextAt (α := α) oid row index h = Pg.decodeDataRowValueAt (α := α) oid 0 row index h",
     "Pg.decode_encode_int2": "∀ (oid : UInt32) (x : Int16), Pg.decodeValue oid (Pg.PgEncode.format Int16) (Pg.PgEncode.encode x) = Except.ok x",
     "Pg.decode_encode_int4": "∀ (oid : UInt32) (x : Int32), Pg.decodeValue oid (Pg.PgEncode.format Int32) (Pg.PgEncode.encode x) = Except.ok x",
     "Pg.decode_encode_int8": "∀ (oid : UInt32) (x : Int64), Pg.decodeValue oid (Pg.PgEncode.format Int64) (Pg.PgEncode.encode x) = Except.ok x",
