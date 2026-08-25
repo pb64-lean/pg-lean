@@ -195,6 +195,8 @@ structure ConnState where
   /-- Row-owned DataRows accumulated only for an opt-in span call. -/
   activeSpanRows : Array Protocol.DataRowSpans := #[]
   nextOwner : Machine.OwnerId := 0
+  /-- Monotone source for internally generated transaction savepoint names. -/
+  nextSavepoint : Nat := 0
   life : Life := .open
   /-- COPY reverses or streams the wire direction.  No later batch is admitted
   until its ReadyForQuery boundary has retired this owner. -/
@@ -2426,6 +2428,15 @@ def quiescentTransactionStatus? (conn : Connection) :
         else
           pure none
       | .startup _ | .closed => pure none
+
+/-- Allocate a valid, connection-local, never caller-controlled savepoint
+identifier.  Transaction combinators use this instead of interpolating user
+input into SQL. -/
+def nextSavepointName (conn : Connection) : Async String :=
+  conn.state.atomically do
+    let st ← get
+    set { st with nextSavepoint := st.nextSavepoint + 1 }
+    pure s!"pg_lean_sp_{st.nextSavepoint}"
 
 def usesTls (conn : Connection) : Bool := conn.tls.isSome
 

@@ -49,3 +49,12 @@ lean_library(
         "//Pg/Protocol:protocol",
     ],
 )
+
+lean_library(
+    name = "transaction",
+    srcs = ["Transaction.lean"],
+    deps = [
+        ":pool",
+        "//Pg/Protocol:protocol",
+    ],
+)

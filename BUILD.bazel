@@ -18,6 +18,7 @@ lean_library(
         "//Pg:connection",
         "//Pg:error",
         "//Pg:pool",
+        "//Pg:transaction",
         "//Pg/Crypto:crypto",
         "//Pg/Protocol:protocol",
         "//Pg/Sasl:sasl",

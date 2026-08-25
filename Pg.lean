@@ -21,3 +21,4 @@ public import Pg.Types.Interval
 public import Pg.Types.Codec
 public import Pg.Connection
 public import Pg.Pool
+public import Pg.Transaction

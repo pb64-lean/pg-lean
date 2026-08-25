@@ -117,6 +117,28 @@ multiple physical connections, so shared callback state must be concurrency
 safe. `Pool.stats` exposes configured, idle, active, opening, retiring, and
 queued counts for diagnostics.
 
+Transactions use typed options and keep the lease scoped automatically:
+
+```lean
+let outcome ← pool.withTransaction {
+    isolation := .serializable, readOnly := false } fun conn => do
+  conn.exec "UPDATE accounts SET balance = balance - 10 WHERE id = 1"
+```
+
+`Connection.withTransaction` is the corresponding entry point when a session
+is already leased. Nested transactions become scoped savepoints.
+`Connection.withSavepoint` returns `.actionFailed error` only after rolling
+back to and releasing its internally named savepoint, so the caller can inspect
+`error.sqlState?` and continue the outer transaction. Transaction failures
+distinguish action, cleanup, connection-loss, and unknown-outcome COMMIT errors.
+
+`Pool.withTransactionRetry` retries the entire callback outside the lease for
+serialization failures, deadlocks, selected resource/operator SQLSTATEs, and
+connection loss. Its result includes the exact attempt count. The callback may
+run more than once: it must not perform observable side effects outside the
+database. Set `jitter := false` (the default) for deterministic capped
+exponential backoff; replace `retryable` to narrow or extend classification.
+
 `pg_lean` (`Cmd/PgLean.lean`) is the command-line query client — a minimal
 non-interactive psql that works against any supported connection (all auth
 modes, TLS options, protocol 3.2). One-shot statements via the simple
