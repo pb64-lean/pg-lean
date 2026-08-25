@@ -123,6 +123,15 @@ lean_test(
 )
 
 lean_test(
+    name = "pg_transaction_combinator_test",
+    srcs = ["TransactionCombinatorTest.lean"],
+    deps = [
+        "//Pg:transaction",
+        "//Test/Support:pg_test_support",
+    ],
+)
+
+lean_test(
     name = "pg_tls_test",
     srcs = ["TlsTest.lean"],
     data = glob(["Fixtures/TlsCertificateVerify/*.pem"]),

@@ -1,6 +1,7 @@
 import Pg.Connection
 import Pg.Config
 import Pg.Pool
+import Pg.Transaction
 import Pg.Types.Codec
 import Pg.Crypto.Hex
 
@@ -55,6 +56,59 @@ def serverErrors (events : Array Machine.Event) : Array ErrorFields :=
   events.filterMap fun
     | .errorResponse fields => some fields
     | _ => none
+
+def combineWhy (first second : Option String) : Option String :=
+  match first, second with
+  | none, other | other, none => other
+  | some a, some b => some s!"{a}; {b}"
+
+def freshTableName (stem : String) : IO String := do
+  pure s!"pg_lean_{stem}_{← IO.monoNanosNow}"
+
+/-- Check both pool accounting and every physical session's reported state.
+The short server sleep keeps all checkouts live at once, so a pool of size N
+cannot satisfy this check repeatedly with only one healthy LIFO entry. -/
+def poolIsIdle (pool : Pool) (size : Nat) : Async (Option String) := do
+  let before ← pool.stats
+  let mut tasks : Array
+      (AsyncTask (Except Pool.Error (Except Pg.Error (Option TxStatus)))) := #[]
+  for _ in [:size] do
+    tasks := tasks.push (← Async.toIO <| pool.withConnection fun conn => do
+      let status ← conn.quiescentTransactionStatus?
+      match ← conn.query "SELECT pg_sleep(0.05)" with
+      | .ok _ => pure (.ok status)
+      | .error error => pure (.error error))
+  let mut statuses : Array (Option TxStatus) := #[]
+  let mut checkoutFailure : Option String := none
+  for task in tasks do
+    match ← Async.ofAsyncTask task with
+    | .error error => checkoutFailure := some s!"health checkout: {error}"
+    | .ok (.error error) => checkoutFailure := some s!"health query: {error}"
+    | .ok (.ok status) => statuses := statuses.push status
+  let after ← pool.stats
+  let accountingOk :=
+    before.idle == size && before.active == 0 && before.opening == 0 &&
+    before.retiring == 0 && before.queuedWaiters == 0 && !before.closing &&
+    after.idle == size && after.active == 0 && after.opening == 0 &&
+    after.retiring == 0 && after.queuedWaiters == 0 && !after.closing
+  let statusesOk :=
+    statuses.size == size && statuses.all (fun status => status == some .idle)
+  if let some why := checkoutFailure then
+    pure (some why)
+  else if !accountingOk then
+    pure (some s!"pool accounting before={repr before} after={repr after}")
+  else if !statusesOk then
+    pure (some s!"session statuses {repr statuses}")
+  else
+    pure none
+
+def adminExec (ctx : Ctx) (sql : String) : Async (Option String) := do
+  let conn ← connectUri ctx.url
+  let result ← conn.exec sql
+  conn.close
+  match result with
+  | .ok _ => pure none
+  | .error error => pure (some (toString error))
 
 -- ── items ──────────────────────────────────────────────────────────────────
 
@@ -404,6 +458,246 @@ def poolReplacesTerminatedBackend (ctx : Ctx) : Async (Option String) := do
   pool.close
   pure result
 
+def transactionSavepointRecovery (ctx : Ctx) : Async (Option String) := do
+  let pool ← match ← Pool.connectUri ctx.url { size := 1 } with
+    | .ok pool => pure pool
+    | .error e => return some s!"pool startup: {e}"
+  let tx ← pool.withTransaction {} fun conn => do
+    match ← conn.exec
+        "CREATE TEMP TABLE pg_lean_tx_savepoint (id int4 PRIMARY KEY)" with
+    | .error error => return .error error
+    | .ok _ => pure ()
+    match ← conn.exec "INSERT INTO pg_lean_tx_savepoint VALUES (1)" with
+    | .error error => return .error error
+    | .ok _ => pure ()
+    let duplicate ← conn.withSavepoint fun nested =>
+      nested.exec "INSERT INTO pg_lean_tx_savepoint VALUES (1)"
+    let duplicateWhy := match duplicate with
+      | .error (.actionFailed error) =>
+        if error.sqlState? == some "23505" then none
+        else some s!"savepoint SQLSTATE {repr error.sqlState?}"
+      | .error failure => some s!"savepoint failure {repr failure}"
+      | .ok _ => some "duplicate insert unexpectedly succeeded"
+    -- This statement can succeed only if ROLLBACK TO SAVEPOINT restored the
+    -- transaction from PostgreSQL's failed state before the error returned.
+    match ← conn.exec "INSERT INTO pg_lean_tx_savepoint VALUES (2)" with
+    | .error error => return .error error
+    | .ok _ => pure (.ok duplicateWhy)
+  let txWhy := match tx with
+    | .error error => some s!"pool transaction: {error}"
+    | .ok (.error failure) => some s!"transaction: {repr failure}"
+    | .ok (.ok why) => why
+  let landed ← pool.withConnection fun conn =>
+    conn.query "SELECT count(*)::int8, sum(id)::int8 FROM pg_lean_tx_savepoint"
+  let landedWhy := match landed with
+    | .error error => some s!"landing checkout: {error}"
+    | .ok (.error error) => some s!"landing query: {error}"
+    | .ok (.ok rows) =>
+      let count := rows[0]?.bind fun row => (row.get (α := Int) 0 0).toOption
+      let sum := rows[0]?.bind fun row => (row.get (α := Int) 0 1).toOption
+      if count == some 2 && sum == some 3 then none
+      else some s!"committed rows count={repr count} sum={repr sum}"
+  let _ ← pool.withConnection fun conn =>
+    conn.exec "DROP TABLE IF EXISTS pg_lean_tx_savepoint"
+  let healthWhy ← poolIsIdle pool 1
+  pool.close
+  pure (combineWhy (combineWhy txWhy landedWhy) healthWhy)
+
+def transactionNonretryableOnce (ctx : Ctx) : Async (Option String) := do
+  let pool ← match ← Pool.connectUri ctx.url { size := 1 } with
+    | .ok pool => pure pool
+    | .error e => return some s!"pool startup: {e}"
+  let calls ← IO.mkRef 0
+  let retried ← pool.withTransactionRetry {} {
+      maxAttempts := 5, initialBackoffMs := 0, maxBackoffMs := 0 } fun conn => do
+    calls.modify (· + 1)
+    conn.exec "SELECT 1 / 0"
+  let callCount ← calls.get
+  let resultWhy := match retried.result with
+    | .error (.transaction (.actionFailed error)) =>
+      if error.sqlState? == some "22012" then none
+      else some s!"nonretryable SQLSTATE {repr error.sqlState?}"
+    | other => some s!"nonretryable result {repr other}"
+  let attemptsWhy :=
+    if retried.attempts == 1 && callCount == 1 then none
+    else some s!"reported attempts={retried.attempts}, callback calls={callCount}"
+  let healthWhy ← poolIsIdle pool 1
+  pool.close
+  pure (combineWhy (combineWhy resultWhy attemptsWhy) healthWhy)
+
+def transactionConnectionFatalRetry (ctx : Ctx) : Async (Option String) := do
+  let pool ← match ← Pool.connectUri ctx.url { size := 1 } with
+    | .ok pool => pure pool
+    | .error e => return some s!"pool startup: {e}"
+  let calls ← IO.mkRef 0
+  let pids ← IO.mkRef (#[] : Array Int)
+  let killProblem ← IO.mkRef (none : Option String)
+  let retried ← pool.withTransactionRetry {} {
+      maxAttempts := 3, initialBackoffMs := 0, maxBackoffMs := 0 } fun conn => do
+    calls.modify (· + 1)
+    let attempt ← calls.get
+    match ← conn.query "SELECT pg_backend_pid()" with
+    | .error error => return .error error
+    | .ok rows =>
+      let some pid := rows[0]?.bind fun row =>
+          (row.get (α := Int) 0 0).toOption
+        | return .ok (-1)
+      pids.modify (·.push pid)
+      if attempt == 1 then
+        let killer ← connectUri ctx.url
+        let killed ← killer.query s!"SELECT pg_terminate_backend({pid})"
+        killer.close
+        match killed with
+        | .ok rows =>
+          unless rows[0]?.bind (fun row =>
+              (row.get (α := Bool) 0 0).toOption) == some true do
+            killProblem.set (some "pg_terminate_backend returned false")
+        | .error error =>
+          killProblem.set (some s!"pg_terminate_backend: {error}")
+        -- The action reports the dead session.  The retry loop must release
+        -- this lease before acquiring the next physical backend.
+        match ← conn.query "SELECT 1" with
+        | .error error => pure (.error error)
+        | .ok _ =>
+          killProblem.set (some "terminated backend accepted another query")
+          pure (.ok pid)
+      else
+        pure (.ok pid)
+  let callbackCount ← calls.get
+  let seen ← pids.get
+  let resultWhy := match retried.result with
+    | .ok finalPid =>
+      if seen.size == 2 && seen[0]? != seen[1]? && seen[1]? == some finalPid then none
+      else some s!"backend sequence {repr seen}, final={finalPid}"
+    | .error error => some s!"fatal retry result {repr error}"
+  let attemptsWhy :=
+    if retried.attempts == 2 && callbackCount == 2 then none
+    else some s!"reported attempts={retried.attempts}, callback calls={callbackCount}"
+  let healthWhy ← poolIsIdle pool 1
+  pool.close
+  pure (combineWhy
+    (combineWhy (combineWhy resultWhy attemptsWhy) (← killProblem.get)) healthWhy)
+
+def transactionSerializationRetry (ctx : Ctx) : Async (Option String) := do
+  let table ← freshTableName "tx_serial"
+  if let some why ← adminExec ctx
+      s!"CREATE TABLE {table} (id int4 PRIMARY KEY, value int4 NOT NULL); \
+         INSERT INTO {table} VALUES (1, 0)" then
+    return some s!"fixture setup: {why}"
+  let pool ← match ← Pool.connectUri ctx.url { size := 2 } with
+    | .ok pool => pure pool
+    | .error e =>
+      discard <| adminExec ctx s!"DROP TABLE IF EXISTS {table}"
+      return some s!"pool startup: {e}"
+  let snapshotTaken : IO.Promise Unit ← IO.Promise.new
+  let competitorDone : IO.Promise Unit ← IO.Promise.new
+  let calls ← IO.mkRef 0
+  let transientStates ← IO.mkRef (#[] : Array String)
+  let options : Transaction.Options := { isolation := .serializable }
+  let retryTask ← Async.toIO <| pool.withTransactionRetry options {
+      maxAttempts := 3, initialBackoffMs := 0, maxBackoffMs := 0 } fun conn => do
+    calls.modify (· + 1)
+    let attempt ← calls.get
+    if attempt == 1 then
+      -- Establish the losing transaction's serializable snapshot before the
+      -- competitor changes and commits the row.
+      match ← conn.query s!"SELECT value FROM {table} WHERE id = 1" with
+      | .error error => return .error error
+      | .ok _ => pure ()
+      discard <| snapshotTaken.resolve ()
+      await competitorDone
+    let update ← conn.exec s!"UPDATE {table} SET value = value + 1 WHERE id = 1"
+    if let .error error := update then
+      if let some state := error.sqlState? then
+        transientStates.modify (·.push state)
+    pure update
+  await snapshotTaken
+  let competitor ← pool.withTransaction options fun conn => do
+    match ← conn.query s!"SELECT value FROM {table} WHERE id = 1" with
+    | .error error => return .error error
+    | .ok _ => conn.exec s!"UPDATE {table} SET value = value + 1 WHERE id = 1"
+  discard <| competitorDone.resolve ()
+  let retried ← Async.ofAsyncTask retryTask
+  let callCount ← calls.get
+  let states ← transientStates.get
+  let competitorWhy := match competitor with
+    | .ok (.ok _) => none
+    | other => some s!"serialization competitor {repr other}"
+  let retryWhy := match retried.result with
+    | .ok _ =>
+      if retried.attempts == 2 && callCount == 2 && states.contains "40001" then none
+      else some s!"attempts={retried.attempts}, calls={callCount}, states={repr states}"
+    | .error error => some s!"serialization retry {repr error}; states={repr states}"
+  let valueResult ← pool.withConnection fun conn =>
+    conn.query s!"SELECT value FROM {table} WHERE id = 1"
+  let valueWhy := match valueResult with
+    | .error error => some s!"value checkout: {error}"
+    | .ok (.error error) => some s!"value query: {error}"
+    | .ok (.ok rows) =>
+      let value := rows[0]?.bind fun row => (row.get (α := Int) 0 0).toOption
+      if value == some 2 then none else some s!"final value {repr value}"
+  let healthWhy ← poolIsIdle pool 2
+  pool.close
+  let cleanupWhy ← adminExec ctx s!"DROP TABLE IF EXISTS {table}"
+  pure (combineWhy
+    (combineWhy (combineWhy (combineWhy competitorWhy retryWhy) valueWhy) healthWhy)
+    (cleanupWhy.map ("fixture cleanup: " ++ ·)))
+
+def transactionDeadlock (ctx : Ctx) : Async (Option String) := do
+  let table ← freshTableName "tx_deadlock"
+  if let some why ← adminExec ctx
+      s!"CREATE TABLE {table} (id int4 PRIMARY KEY, value int4 NOT NULL); \
+         INSERT INTO {table} VALUES (1, 0), (2, 0)" then
+    return some s!"fixture setup: {why}"
+  let pool ← match ← Pool.connectUri ctx.url { size := 2 } with
+    | .ok pool => pure pool
+    | .error e =>
+      discard <| adminExec ctx s!"DROP TABLE IF EXISTS {table}"
+      return some s!"pool startup: {e}"
+  let firstLocked : IO.Promise Unit ← IO.Promise.new
+  let secondLocked : IO.Promise Unit ← IO.Promise.new
+  let firstTask ← Async.toIO <| pool.withTransaction {} fun conn => do
+    match ← conn.exec s!"UPDATE {table} SET value = value + 1 WHERE id = 1" with
+    | .error error => return .error error
+    | .ok _ => pure ()
+    discard <| firstLocked.resolve ()
+    await secondLocked
+    conn.exec s!"UPDATE {table} SET value = value + 1 WHERE id = 2"
+  let secondTask ← Async.toIO <| pool.withTransaction {} fun conn => do
+    match ← conn.exec s!"UPDATE {table} SET value = value + 1 WHERE id = 2" with
+    | .error error => return .error error
+    | .ok _ => pure ()
+    discard <| secondLocked.resolve ()
+    await firstLocked
+    conn.exec s!"UPDATE {table} SET value = value + 1 WHERE id = 1"
+  let first ← Async.ofAsyncTask firstTask
+  let second ← Async.ofAsyncTask secondTask
+  let stateOf := fun result => match result with
+    | .ok (.error failure) => failure.error?.bind Error.sqlState?
+    | _ => none
+  let firstState := stateOf first
+  let secondState := stateOf second
+  let successCount :=
+    (if first matches .ok (.ok _) then 1 else 0) +
+    (if second matches .ok (.ok _) then 1 else 0)
+  let outcomeWhy :=
+    if successCount == 1 &&
+        ((firstState == some "40P01") != (secondState == some "40P01")) then none
+    else some s!"deadlock first={repr first}, second={repr second}"
+  let values ← pool.withConnection fun conn =>
+    conn.query s!"SELECT sum(value)::int8 FROM {table}"
+  let valueWhy := match values with
+    | .error error => some s!"value checkout: {error}"
+    | .ok (.error error) => some s!"value query: {error}"
+    | .ok (.ok rows) =>
+      let sum := rows[0]?.bind fun row => (row.get (α := Int) 0 0).toOption
+      if sum == some 2 then none else some s!"committed value sum {repr sum}"
+  let healthWhy ← poolIsIdle pool 2
+  pool.close
+  let cleanupWhy ← adminExec ctx s!"DROP TABLE IF EXISTS {table}"
+  pure (combineWhy (combineWhy (combineWhy outcomeWhy valueWhy) healthWhy)
+    (cleanupWhy.map ("fixture cleanup: " ++ ·)))
+
 def protocolNegotiation (ctx : Ctx) : Async (Option String) := do
   let cfg ← match ConnectConfig.parseUri ctx.url with
     | .ok cfg => pure cfg
@@ -467,6 +761,11 @@ def runChecklist : Async UInt32 := do
   item ctx "cancel.pg_sleep" (cancelSleep ctx)
   item ctx "pool.parallel_four_backends" (poolParallelBackends ctx)
   item ctx "pool.replaces_terminated_backend" (poolReplacesTerminatedBackend ctx)
+  item ctx "transaction.savepoint_unique_recovery" (transactionSavepointRecovery ctx)
+  item ctx "transaction.nonretryable_once" (transactionNonretryableOnce ctx)
+  item ctx "transaction.serialization_retry" (transactionSerializationRetry ctx)
+  item ctx "transaction.deadlock_40P01" (transactionDeadlock ctx)
+  item ctx "transaction.connection_fatal_retry" (transactionConnectionFatalRetry ctx)
   item ctx "protocol.negotiate_3_2" (protocolNegotiation ctx)
   let failures ← ctx.failures.get
   if failures == 0 then

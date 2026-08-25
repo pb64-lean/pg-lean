@@ -134,10 +134,13 @@ distinguish action, cleanup, connection-loss, and unknown-outcome COMMIT errors.
 
 `Pool.withTransactionRetry` retries the entire callback outside the lease for
 serialization failures, deadlocks, selected resource/operator SQLSTATEs, and
-connection loss. Its result includes the exact attempt count. The callback may
-run more than once: it must not perform observable side effects outside the
-database. Set `jitter := false` (the default) for deterministic capped
-exponential backoff; replace `retryable` to narrow or extend classification.
+connection loss before commit. A disconnect while `COMMIT` is in flight is
+not retried by default because the transaction may already have landed;
+idempotent callers can opt in with a custom classifier. The result includes
+the exact attempt count. The callback may run more than once: it must not
+perform observable side effects outside the database. Set `jitter := false`
+(the default) for deterministic capped exponential backoff; replace
+`retryable` to narrow or extend classification.
 
 `pg_lean` (`Cmd/PgLean.lean`) is the command-line query client — a minimal
 non-interactive psql that works against any supported connection (all auth

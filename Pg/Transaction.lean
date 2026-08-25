@@ -65,6 +65,16 @@ private def isolationSql : IsolationLevel → String
 def beginSql (options : Options) : String :=
   s!"BEGIN ISOLATION LEVEL {isolationSql options.isolation} {if options.readOnly then "READ ONLY" else "READ WRITE"} {if options.deferrable then "DEFERRABLE" else "NOT DEFERRABLE"}"
 
+@[simp] theorem beginSql_default :
+    beginSql {} =
+      "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE NOT DEFERRABLE" := by
+  rfl
+
+@[simp] theorem beginSql_serializable_readOnly_deferrable :
+    beginSql { isolation := .serializable, readOnly := true, deferrable := true } =
+      "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE" := by
+  rfl
+
 private def stageFailure (stage : Stage) (error : Error) : Failure :=
   if isConnectionLost error then .connectionLost stage error
   else .commandFailed stage error
@@ -96,14 +106,21 @@ def withSavepoint (conn : Connection)
     (action : Connection → Async (Except Error α)) :
     Async (Except Failure α) := do
   let initial ← conn.quiescentTransactionStatus?
+  if initial == some .idle then
+    return .error (.invalidState initial)
   unless initial == some .inTransaction do
+    conn.close
     return .error (.invalidState initial)
   let name ← conn.nextSavepointName
   match ← execStage conn .savepoint s!"SAVEPOINT {name}" with
   | .error failure =>
     unless (← conn.quiescentTransactionStatus?) == some .inTransaction do conn.close
     return .error failure
-  | .ok () => pure ()
+  | .ok () =>
+    let status ← conn.quiescentTransactionStatus?
+    unless status == some .inTransaction do
+      conn.close
+      return .error (.invalidState status)
   let result : Except IO.Error (Except Error α) ←
     try pure (Except.ok (← action conn)) catch e => pure (Except.error e)
   match result with
@@ -118,7 +135,12 @@ def withSavepoint (conn : Connection)
     throw exception
   | .ok (.ok value) =>
     match ← execStage conn .releaseSavepoint s!"RELEASE SAVEPOINT {name}" with
-    | .ok () => pure (.ok value)
+    | .ok () =>
+      let status ← conn.quiescentTransactionStatus?
+      if status == some .inTransaction then pure (.ok value)
+      else
+        conn.close
+        pure (.error (.invalidState status))
     | .error failure =>
       conn.close
       pure (.error failure)
@@ -131,6 +153,7 @@ def withSavepoint (conn : Connection)
     | .ok _ => pure ()
     let status ← conn.quiescentTransactionStatus?
     unless status == some .inTransaction do
+      conn.close
       return .error (.invalidState status)
     match ← conn.exec s!"RELEASE SAVEPOINT {name}" with
     | .error cleanup =>
@@ -138,7 +161,12 @@ def withSavepoint (conn : Connection)
       else
         conn.close
         pure (.error (.cleanupFailed .releaseSavepoint primary cleanup))
-    | .ok _ => pure (.error (.actionFailed primary))
+    | .ok _ =>
+      let status ← conn.quiescentTransactionStatus?
+      if status == some .inTransaction then pure (.error (.actionFailed primary))
+      else
+        conn.close
+        pure (.error (.invalidState status))
 
 /-- Run a transaction on an already leased physical connection.  Calling it
 inside a transaction nests through `withSavepoint`. -/
@@ -149,12 +177,17 @@ def withTransaction (conn : Connection) (options : Options := {})
   if initial == some .inTransaction then
     return ← withSavepoint conn action
   unless initial == some .idle do
+    conn.close
     return .error (.invalidState initial)
   match ← execStage conn .begin (beginSql options) with
   | .error failure =>
     unless (← conn.quiescentTransactionStatus?) == some .idle do conn.close
     return .error failure
-  | .ok () => pure ()
+  | .ok () =>
+    let status ← conn.quiescentTransactionStatus?
+    unless status == some .inTransaction do
+      conn.close
+      return .error (.invalidState status)
   let result : Except IO.Error (Except Error α) ←
     try pure (Except.ok (← action conn)) catch e => pure (Except.error e)
   match result with
@@ -202,12 +235,50 @@ def defaultRetryableSqlState (state : String) : Bool :=
   state == "57P02" || state == "57P03" || state == "55P03" ||
   state.startsWith "08" || state.startsWith "53"
 
+theorem requiredRetryableSqlStates :
+    defaultRetryableSqlState "40001" = true ∧
+    defaultRetryableSqlState "40P01" = true ∧
+    defaultRetryableSqlState "08006" = true ∧
+    defaultRetryableSqlState "57P01" = true ∧
+    defaultRetryableSqlState "57P02" = true ∧
+    defaultRetryableSqlState "57P03" = true ∧
+    defaultRetryableSqlState "55P03" = true ∧
+    defaultRetryableSqlState "53000" = true := by
+  simp [defaultRetryableSqlState]
+
+theorem representativeNonRetryableSqlStates :
+    defaultRetryableSqlState "23505" = false ∧
+    defaultRetryableSqlState "22000" = false ∧
+    defaultRetryableSqlState "42601" = false := by
+  simp [defaultRetryableSqlState]
+
+theorem connectionExceptionClassRetryable (suffix : String) :
+    defaultRetryableSqlState ("08" ++ suffix) = true := by
+  simp [defaultRetryableSqlState]
+
+theorem resourceClassRetryable (suffix : String) :
+    defaultRetryableSqlState ("53" ++ suffix) = true := by
+  simp [defaultRetryableSqlState]
+
 abbrev RetryClassifier := Failure → Bool
 
 def defaultRetryClassifier : RetryClassifier := fun failure =>
   match failure with
+  -- Losing the connection while COMMIT is in flight has an ambiguous outcome:
+  -- the server may have committed before the response was lost.  Retrying such
+  -- a transaction is opt-in through a caller-supplied classifier.
+  | .connectionLost .commit _ => false
   | .connectionLost _ _ => true
   | _ => failure.error?.bind Error.sqlState? |>.any defaultRetryableSqlState
+
+@[simp] theorem defaultRetryClassifier_connectionLost_commit (error : Error) :
+    defaultRetryClassifier (.connectionLost .commit error) = false := by
+  rfl
+
+theorem defaultRetryClassifier_connectionLost_of_ne_commit
+    (stage : Stage) (error : Error) (h : stage ≠ .commit) :
+    defaultRetryClassifier (.connectionLost stage error) = true := by
+  cases stage <;> simp_all [defaultRetryClassifier]
 
 structure RetryPolicy where
   maxAttempts : Nat := 3
@@ -215,6 +286,31 @@ structure RetryPolicy where
   maxBackoffMs : Nat := 1000
   jitter : Bool := false
   retryable : RetryClassifier := defaultRetryClassifier
+
+/-- The effective attempt limit.  A policy always makes at least one attempt,
+even when `maxAttempts` is configured as zero. -/
+def RetryPolicy.attemptLimit (policy : RetryPolicy) : Nat :=
+  max 1 policy.maxAttempts
+
+@[simp] theorem RetryPolicy.one_le_attemptLimit (policy : RetryPolicy) :
+    1 ≤ policy.attemptLimit := by
+  exact Nat.le_max_left _ _
+
+@[simp] theorem RetryPolicy.maxAttempts_le_attemptLimit (policy : RetryPolicy) :
+    policy.maxAttempts ≤ policy.attemptLimit := by
+  exact Nat.le_max_right _ _
+
+@[simp] theorem RetryPolicy.attemptLimit_zero (policy : RetryPolicy)
+    (h : policy.maxAttempts = 0) : policy.attemptLimit = 1 := by
+  simp [RetryPolicy.attemptLimit, h]
+
+@[simp] theorem RetryPolicy.default_attemptLimit :
+    ({} : RetryPolicy).attemptLimit = 3 := by
+  rfl
+
+@[simp] theorem RetryPolicy.default_jitter_disabled :
+    ({} : RetryPolicy).jitter = false := by
+  rfl
 
 inductive RetryFailure where
   | pool (error : Pool.Error)
@@ -225,8 +321,21 @@ structure RetryResult (α : Type) where
   attempts : Nat
   result : Except RetryFailure α
 
-private def backoffMs (policy : RetryPolicy) (attempt : Nat) : Nat :=
+/-- Deterministic capped exponential delay after `attempt`. -/
+def backoffMs (policy : RetryPolicy) (attempt : Nat) : Nat :=
   min policy.maxBackoffMs (policy.initialBackoffMs * 2 ^ (attempt - 1))
+
+theorem backoffMs_le_maxBackoffMs (policy : RetryPolicy) (attempt : Nat) :
+    backoffMs policy attempt ≤ policy.maxBackoffMs := by
+  exact Nat.min_le_left _ _
+
+@[simp] theorem backoffMs_firstAttempt (policy : RetryPolicy) :
+    backoffMs policy 1 = min policy.maxBackoffMs policy.initialBackoffMs := by
+  simp [backoffMs]
+
+@[simp] theorem backoffMs_zeroCap (policy : RetryPolicy) (attempt : Nat)
+    (h : policy.maxBackoffMs = 0) : backoffMs policy attempt = 0 := by
+  simp [backoffMs, h]
 
 private def sleepBeforeRetry (policy : RetryPolicy) (attempt : Nat) : Async Unit := do
   let delay := backoffMs policy attempt
@@ -242,7 +351,7 @@ private def sleepBeforeRetry (policy : RetryPolicy) (attempt : Nat) : Async Unit
 than once and therefore must not perform observable non-database side effects. -/
 def withRetry (pool : Pool) (options : Options := {}) (policy : RetryPolicy := {})
     (action : Connection → Async (Except Error α)) : Async (RetryResult α) := do
-  let limit := max 1 policy.maxAttempts
+  let limit := policy.attemptLimit
   for attempt in [1:limit + 1] do
     match ← withPoolTransaction pool options action with
     | .error error =>

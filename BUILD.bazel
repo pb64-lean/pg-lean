@@ -96,6 +96,11 @@ lean_assurance_test(
         # Folding a retained-span result before Promise resolution preserves
         # the former post-Promise result for every event and retained-row array.
         "Pg.Connection.SpanResultFold.candidate_eq_reference",
+        # Transaction retry safety: an in-flight COMMIT can have landed even
+        # when its response is lost, and deterministic policy bounds hold.
+        "Pg.Transaction.defaultRetryClassifier_connectionLost_commit",
+        "Pg.Transaction.RetryPolicy.one_le_attemptLimit",
+        "Pg.Transaction.backoffMs_le_maxBackoffMs",
     ],
     principal_theorem_types = PG_ROOT_PRINCIPAL_TYPES,
     expected_unsafe_constants = [],

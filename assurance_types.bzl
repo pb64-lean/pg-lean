@@ -28,6 +28,9 @@ PG_ROOT_PRINCIPAL_TYPES = {
     "Pg.PreparedAdmissionBenchmark.candidate_eq_reference": "∀ (machine : Pg.Protocol.Machine.State) (routing : Pg.Protocol.CursorQueue Pg.Protocol.Machine.TaggedOp) (owner : Pg.Protocol.Machine.OwnerId) (statement : String) (paramFormats : Array UInt16) (params : Array (Option ByteArray)) (resultFormats : Array UInt16), Pg.PreparedAdmissionBenchmark.candidate machine routing owner statement paramFormats params resultFormats = Pg.PreparedAdmissionBenchmark.reference machine routing owner statement paramFormats params resultFormats",
     "Pg.PreparedAdmissionBenchmark.candidateUtf8_eq_candidate": "∀ {statement : String} (machine : Pg.Protocol.Machine.State) (routing : Pg.Protocol.CursorQueue Pg.Protocol.Machine.TaggedOp) (owner : Pg.Protocol.Machine.OwnerId) (encoded : Pg.Protocol.Frontend.EncodedUtf8 statement) (paramFormats : Array UInt16) (params : Array (Option ByteArray)) (resultFormats : Array UInt16), Pg.PreparedAdmissionBenchmark.candidateUtf8 machine routing owner encoded paramFormats params resultFormats = Pg.PreparedAdmissionBenchmark.candidate machine routing owner statement paramFormats params resultFormats",
     "Pg.Connection.SpanResultFold.candidate_eq_reference": "∀ (payload : Pg.SpanCallPayload), Pg.Connection.SpanResultFold.candidate payload = Pg.Connection.SpanResultFold.reference payload",
+    "Pg.Transaction.defaultRetryClassifier_connectionLost_commit": "∀ (error : Pg.Error), Pg.Transaction.defaultRetryClassifier (Pg.Transaction.Failure.connectionLost Pg.Transaction.Stage.commit error) = false",
+    "Pg.Transaction.RetryPolicy.one_le_attemptLimit": "∀ (policy : Pg.Transaction.RetryPolicy), 1 ≤ policy.attemptLimit",
+    "Pg.Transaction.backoffMs_le_maxBackoffMs": "∀ (policy : Pg.Transaction.RetryPolicy) (attempt : Nat), Pg.Transaction.backoffMs policy attempt ≤ policy.maxBackoffMs",
 }
 
 PG_PROTOCOL_PRINCIPAL_TYPES = {

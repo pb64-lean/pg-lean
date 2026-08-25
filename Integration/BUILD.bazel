@@ -12,6 +12,7 @@ lean_binary(
         "//Pg:config",
         "//Pg:connection",
         "//Pg:pool",
+        "//Pg:transaction",
         "//Pg/Crypto:crypto",
         "//Pg/Types:types",
     ],
