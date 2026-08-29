@@ -248,7 +248,7 @@ private theorem get!_eq_getElem_early {a : ByteArray} {i : Nat} (h : i < a.size)
     a.get! i = a[i] := by
   rcases a with ⟨data⟩
   show data[i]! = _
-  rw [getElem!_pos data i (by simpa using h)]
+  rw [getElem!_pos data i (by exact h)]
   simp [ByteArray.getElem_eq_getElem_data]
 
 private theorem getUInt32?_extract_suffix (bytes : ByteArray) (off i : Nat)
@@ -550,7 +550,7 @@ theorem get!_eq_getElem {a : ByteArray} {i : Nat} (h : i < a.size) :
     a.get! i = a[i] := by
   rcases a with ⟨data⟩
   show data[i]! = _
-  rw [getElem!_pos data i (by simpa using h)]
+  rw [getElem!_pos data i (by exact h)]
   simp [ByteArray.getElem_eq_getElem_data]
 
 theorem getUInt32?_bound {bytes : ByteArray} {off : Nat} {v : UInt32}

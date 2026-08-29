@@ -604,7 +604,7 @@ instance : PgDecode PlainDate where
     let days := (← rdInt32 b).toInt
     if days == 2147483647 || days == -2147483648 then
       throw "date infinity is not representable"
-    pure (PlainDate.ofDaysSinceUNIXEpoch (uv (days + pgEpochDays)))
+    pure (PlainDate.ofEpochDay (uv (days + pgEpochDays)))
 
 instance : PgEncode PlainDate where
   typeOid := Oid.date
@@ -626,8 +626,9 @@ def timestampSentinel (micros : Int) : Except String Unit := do
 
 /-- Microseconds since 2000-01-01 → PlainDateTime (no zone). -/
 def dateTimeOfPgMicros (micros : Int) : PlainDateTime :=
-  PlainDateTime.ofTimestampAssumingUTC
-    (Timestamp.ofNanosecondsSinceUnixEpoch (uv ((micros + pgEpochSeconds * 1000000) * 1000)))
+  PlainDateTime.ofWallTime
+    ((Timestamp.ofNanosecondsSinceUnixEpoch
+        (uv ((micros + pgEpochSeconds * 1000000) * 1000))).toWallTime TimeZone.Offset.zero)
 
 /-- The calendar date and the nanoseconds-since-midnight of a `YYYY-MM-DD
 HH:MM:SS[.ffffff]` timestamp. Both halves are pg-lean's own text codecs;
@@ -705,7 +706,7 @@ instance : PgDecode Timestamp where
       let date ← parseDate d
       let nanos ← parseTimeNanos t
       let local' : PlainDateTime := { date, time := PlainTime.ofNanoseconds (uv nanos) }
-      let localNanos := local'.toTimestampAssumingUTC.toNanosecondsSinceUnixEpoch.toInt
+      let localNanos := (local'.toWallTime.toTimestamp TimeZone.Offset.zero).toNanosecondsSinceUnixEpoch.toInt
       pure (Timestamp.ofNanosecondsSinceUnixEpoch (uv (localNanos - offsetSecs * 1000000000)))
     | _ => throw s!"cannot parse timestamptz {s}"
   decodeBinary _ b := do
@@ -716,7 +717,7 @@ instance : PgDecode Timestamp where
 instance : PgEncode Timestamp where
   typeOid := Oid.timestamptz
   encode ts :=
-    let dt := PlainDateTime.ofTimestampAssumingUTC ts
+    let dt := PlainDateTime.ofWallTime (ts.toWallTime TimeZone.Offset.zero)
     some s!"{renderDate dt.date} {renderTimeNanos dt.time.toNanoseconds.toInt.toNat}+00".toUTF8
 
 -- ── numeric and interval ───────────────────────────────────────────────────
@@ -1733,16 +1734,16 @@ theorem PgNumeric.fromBinary_toBinary {neg : Bool} {digits : Array UInt16}
   -- The four header words read back.
   have h0 : Protocol.getUInt16? (PgNumeric.toBinary ⟨neg, digits, weight, dscale, none⟩) 0
       = some (UInt16.ofNat digits.size) := by
-    rw [hbin]; simpa using getUInt16?_putUInt16s_prefix _ _ 0 (by simp)
+    rw [hbin]; exact getUInt16?_putUInt16s_prefix _ _ 0 (by simp)
   have h2 : Protocol.getUInt16? (PgNumeric.toBinary ⟨neg, digits, weight, dscale, none⟩) 2
       = some (Int16.ofInt weight).toUInt16 := by
-    rw [hbin]; simpa using getUInt16?_putUInt16s_prefix _ _ 1 (by simp)
+    rw [hbin]; exact getUInt16?_putUInt16s_prefix _ _ 1 (by simp)
   have h4 : Protocol.getUInt16? (PgNumeric.toBinary ⟨neg, digits, weight, dscale, none⟩) 4
       = some (if neg then 0x4000 else 0) := by
-    rw [hbin]; simpa using getUInt16?_putUInt16s_prefix _ _ 2 (by simp)
+    rw [hbin]; exact getUInt16?_putUInt16s_prefix _ _ 2 (by simp)
   have h6 : Protocol.getUInt16? (PgNumeric.toBinary ⟨neg, digits, weight, dscale, none⟩) 6
       = some (UInt16.ofNat dscale) := by
-    rw [hbin]; simpa using getUInt16?_putUInt16s_prefix _ _ 3 (by simp)
+    rw [hbin]; exact getUInt16?_putUInt16s_prefix _ _ 3 (by simp)
   -- The digits read back.
   have hdig : readNumericDigits (PgNumeric.toBinary ⟨neg, digits, weight, dscale, none⟩) 8
       digits.size #[] = .ok digits := by
