@@ -270,7 +270,7 @@ def codecParamRoundtrip (ctx : Ctx) : Async (Option String) := do
   roundtrip String "text" "héllo — 世界"
   roundtrip ByteArray "bytea" ((Crypto.ofHex? "deadbeef00ff").getD ByteArray.empty)
   roundtrip Std.Time.PlainDate "date"
-    (Std.Time.PlainDate.ofDaysSinceUNIXEpoch (uv (8780 + pgEpochDays)))
+    (Std.Time.PlainDate.ofEpochDay (uv (8780 + pgEpochDays)))
   roundtrip Std.Time.PlainTime "time" (Std.Time.PlainTime.ofNanoseconds (uv 47045500000000))
   roundtrip Std.Time.PlainDateTime "timestamp" (dateTimeOfPgMicros 758966400000000)
   roundtrip Std.Time.Timestamp "timestamptz"

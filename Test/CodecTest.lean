@@ -342,10 +342,10 @@ def main : IO Unit := do
 
   -- ── temporal ────────────────────────────────────────────────────────────
   expectOk (dText PlainDate 0 "2024-01-15")
-    (PlainDate.ofDaysSinceUNIXEpoch (uv (8780 + pgEpochDays))) "date text"
+    (PlainDate.ofEpochDay (uv (8780 + pgEpochDays))) "date text"
   expectOk (dBin PlainDate 0 (hex "00 00 22 4c"))
-    (PlainDate.ofDaysSinceUNIXEpoch (uv (8780 + pgEpochDays))) "date binary"
-  expect (encText PlainDate (PlainDate.ofDaysSinceUNIXEpoch (uv (8780 + pgEpochDays)))
+    (PlainDate.ofEpochDay (uv (8780 + pgEpochDays))) "date binary"
+  expect (encText PlainDate (PlainDate.ofEpochDay (uv (8780 + pgEpochDays)))
     == "2024-01-15") "date render"
   expectErr (dText PlainDate 0 "infinity") "date infinity text"
   expectErr (dBin PlainDate 0 (hex "7f ff ff ff")) "date infinity binary"
