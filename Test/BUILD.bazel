@@ -3,6 +3,12 @@ package(default_visibility = ["//visibility:public"])
 load("@rules_lean//lean:defs.bzl", "lean_test")
 
 lean_test(
+    name = "pg_error_test",
+    srcs = ["ErrorTest.lean"],
+    deps = ["//Pg:error"],
+)
+
+lean_test(
     name = "pg_message_test",
     srcs = ["MessageTest.lean"],
     deps = ["//Pg/Protocol:protocol"],

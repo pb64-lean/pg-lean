@@ -50,6 +50,7 @@ private def chainFailureCategory : TLS13.X509.Chain.Failure → String
   | .notCA _ => "issuer is not a CA"
   | .keyCertSignMissing _ => "issuer cannot sign certificates"
   | .leafDigitalSignatureMissing _ => "leaf certificate cannot sign TLS handshakes"
+  | .purposeNotPermitted .. => "certificate purpose not permitted"
   | .pathLenExceeded .. => "path length exceeded"
   | .unhandledCriticalExtension .. => "unhandled critical extension"
   | .loop _ => "certificate path loop"
@@ -70,6 +71,8 @@ def toMessage : Error → String
   | .disconnected => "server closed the connection"
   | .transport message => s!"transport error: {message}"
   | .closed => "connection is closed"
+  | .tlsChainVerification (.purposeNotPermitted ..) =>
+    "TLS certificate verification failed (certificate purpose not permitted)"
   | .tlsChainVerification failure =>
     s!"TLS certificate verification failed ({chainFailureCategory failure}): {failure}"
   | .tlsHostnameVerification failure =>
