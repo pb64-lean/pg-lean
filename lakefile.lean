@@ -18,7 +18,7 @@ package «pg-lean» where
 
 require «tls13-lean» from git
   "https://github.com/pb64-lean/tls13-lean.git" @
-    "4fd842088c687cde8316a11be9416e08dc5b6186"
+    "0c61f21f3f0e46aa8789cd10f4e03871d1c002db"
 
 lean_lib «Pg» where
   srcDir := "."

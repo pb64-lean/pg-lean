@@ -18,4 +18,4 @@ jobs:
   test:
     uses: pb64-lean/.github/.github/workflows/bazel-ci.yml@main
     with:
-      siblings: rules_lean tls13-lean grpc-lean
+      siblings: grpc-lean

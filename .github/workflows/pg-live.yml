@@ -34,7 +34,7 @@ jobs:
           - { v: 18, auth: scram, tr: tls-verify }
     uses: pb64-lean/.github/.github/workflows/integration.yml@main
     with:
-      siblings: rules_lean tls13-lean grpc-lean
+      siblings: grpc-lean
       run: scripts/pg-live.sh ${{ matrix.v }} ${{ matrix.auth }} ${{ matrix.tr }}
       timeout_minutes: 30
 
@@ -55,6 +55,6 @@ jobs:
           - { auth: md5, tr: tls-cb }
     uses: pb64-lean/.github/.github/workflows/integration.yml@main
     with:
-      siblings: rules_lean tls13-lean grpc-lean
+      siblings: grpc-lean
       run: scripts/pg-live.sh ${{ matrix.v }} ${{ matrix.auth }} ${{ matrix.tr }}
       timeout_minutes: 30
