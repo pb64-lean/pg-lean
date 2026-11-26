@@ -11,7 +11,7 @@ module(
 bazel_dep(name = "rules_lean", version = "0.1.0")
 git_override(
     module_name = "rules_lean",
-    commit = "745d47536de57720ed4e3e92a908bce94dcacbeb",
+    commit = "5843c89c6b7c66f363bc91ead3eff03a7c214915",
     remote = "https://github.com/pb64-lean/rules_lean-priv.git",
 )
 
@@ -20,7 +20,7 @@ git_override(
 bazel_dep(name = "tls13-lean", version = "0.1.0", repo_name = "tls13_lean")
 git_override(
     module_name = "tls13-lean",
-    commit = "e03f7f58c0f5edd57643f04633da349ca9b759ee",
+    commit = "8c434ee6d7915489a522667aa6f409e39cd38f61",
     remote = "https://github.com/pb64-lean/tls13-lean-priv.git",
 )
 
