@@ -97,6 +97,17 @@ lean_test(
 )
 
 lean_test(
+    name = "pg_statement_cache_test",
+    srcs = ["StatementCacheTest.lean"],
+    deps = [
+        "//Pg:config",
+        "//Pg:connection",
+        "//Pg:statement_cache",
+        "//Test/Support:pg_test_support",
+    ],
+)
+
+lean_test(
     name = "pg_pending_lifecycle_test",
     srcs = ["PendingLifecycleTest.lean"],
     deps = ["//Pg:connection"],

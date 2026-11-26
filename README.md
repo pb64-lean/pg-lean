@@ -60,6 +60,10 @@ def demo : Async Unit := do
   -- extended protocol with typed parameters
   let _ ← conn.prepare "by_id" "SELECT name FROM users WHERE id = $1"
   let _ ← conn.execute "by_id" #[some "42".toUTF8]
+  -- same, with the statement cached per connection: Parse is sent on first
+  -- use only, later calls bind the server-side statement (bounded LRU cache;
+  -- see `Connection.executeCached` for invalidation and pooler caveats)
+  let _ ← conn.executeCached "SELECT name FROM users WHERE id = $1" #[some "42".toUTF8]
   -- COPY, LISTEN/NOTIFY, cancellation
   let _ ← conn.copyInChunks "COPY t FROM STDIN" #["1\ta\n".toUTF8]
   let _ ← conn.listen "events"

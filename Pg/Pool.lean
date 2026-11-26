@@ -19,6 +19,8 @@ structure PoolConfig where
   size : Nat := 8
   acquireTimeoutMs : Nat := 15000
   maxWaiters : Nat := 1024
+  /-- Prepared statements each session keeps for `Connection.executeCached`. -/
+  statementCacheCapacity : Nat := StatementCache.defaultCapacity
   deriving Repr, BEq, Inhabited
 
 namespace Pool
@@ -102,9 +104,10 @@ private def State.invariant (cfg : PoolConfig) (st : State) : Bool :=
     (st.life == .open || (st.waiters.isEmpty && st.idle.isEmpty))
 
 private def openOne (connectConfig : ConnectConfig)
-    (onNotice : ErrorFields → IO Unit) : Async (Except Error Connection) := do
+    (onNotice : ErrorFields → IO Unit) (statementCacheCapacity : Nat) :
+    Async (Except Error Connection) := do
   try
-    pure (.ok (← Pg.connect connectConfig onNotice))
+    pure (.ok (← Pg.connect connectConfig onNotice statementCacheCapacity))
   catch e =>
     pure (.error (.connect (toString e)))
 
@@ -302,7 +305,8 @@ private def acquire (pool : Pool) : Async (Except Error Connection) := do
   match ← beginAcquire pool with
   | .ready conn => pure (.ok conn)
   | .wait waiter => waitForTicket pool waiter
-  | .open => finishOpeningForCaller pool (← openOne pool.connectConfig pool.onNotice)
+  | .open => finishOpeningForCaller pool (← openOne pool.connectConfig pool.onNotice
+        pool.config.statementCacheCapacity)
   | .error error => pure (.error error)
 
 private def reusable (conn : Connection) : Async Bool := do
@@ -400,7 +404,8 @@ private def release (pool : Pool) (conn : Connection) : Async Unit := do
       pure doReplace
     finishCloseIfDrained pool
     if shouldReplace then
-      finishReplacement pool (← openOne pool.connectConfig pool.onNotice)
+      finishReplacement pool (← openOne pool.connectConfig pool.onNotice
+        pool.config.statementCacheCapacity)
 
 /-- An idle socket can be closed by its peer between release and its next
 checkout.  Validate immediately before exposing it to user code; a stale
@@ -427,7 +432,8 @@ def connect (connectConfig : ConnectConfig) (poolConfig : PoolConfig := {})
   if poolConfig.size == 0 then return .error .invalidSize
   let mut tasks : Array (AsyncTask (Except Error Connection)) := #[]
   for _ in [:poolConfig.size] do
-    tasks := tasks.push (← Async.toIO (openOne connectConfig onNotice))
+    tasks := tasks.push (← Async.toIO (openOne connectConfig onNotice
+      poolConfig.statementCacheCapacity))
   let mut connections : Array Connection := #[]
   let mut firstError : Option Error := none
   for task in tasks do

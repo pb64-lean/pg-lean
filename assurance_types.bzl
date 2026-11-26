@@ -31,6 +31,13 @@ PG_ROOT_PRINCIPAL_TYPES = {
     "Pg.Transaction.defaultRetryClassifier_connectionLost_commit": "∀ (error : Pg.Error), Pg.Transaction.defaultRetryClassifier (Pg.Transaction.Failure.connectionLost Pg.Transaction.Stage.commit error) = false",
     "Pg.Transaction.RetryPolicy.one_le_attemptLimit": "∀ (policy : Pg.Transaction.RetryPolicy), 1 ≤ policy.attemptLimit",
     "Pg.Transaction.backoffMs_le_maxBackoffMs": "∀ (policy : Pg.Transaction.RetryPolicy) (attempt : Nat), Pg.Transaction.backoffMs policy attempt ≤ policy.maxBackoffMs",
+    "Pg.StatementCache.plan_length_le": "∀ (cache : Pg.StatementCache) (sql : String), cache.entries.length ≤ cache.capacity → (cache.plan sql).fst.entries.length ≤ (cache.plan sql).fst.capacity",
+    "Pg.StatementCache.settle_length_le": "∀ (cache : Pg.StatementCache) (use : Pg.StatementCache.Use) (outcome : Pg.StatementCache.Outcome), (cache.settle use outcome).entries.length ≤ cache.entries.length",
+    "Pg.StatementCache.plan_reuse_sound": "∀ (cache : Pg.StatementCache) (sql : String) (id : Nat), (cache.plan sql).snd.use = Pg.StatementCache.Use.reuse id → ∃ entry, entry ∈ cache.entries ∧ entry.id = id ∧ entry.sql = sql ∧ entry.ready = true",
+    "Pg.StatementCache.plan_prepare_fresh": "∀ (cache : Pg.StatementCache) (sql : String) (id : Nat), (cache.plan sql).snd.use = Pg.StatementCache.Use.prepare id → id = cache.nextId ∧ (cache.plan sql).fst.nextId = cache.nextId + 1",
+    "Pg.StatementCache.plan_ids_lt": "∀ (cache : Pg.StatementCache) (sql : String), (∀ (entry : Pg.StatementCache.Entry), entry ∈ cache.entries → entry.id < cache.nextId) → ∀ (entry : Pg.StatementCache.Entry), entry ∈ (cache.plan sql).fst.entries → entry.id < (cache.plan sql).fst.nextId",
+    "Pg.StatementCache.settle_ids_lt": "∀ (cache : Pg.StatementCache) (use : Pg.StatementCache.Use) (outcome : Pg.StatementCache.Outcome), (∀ (entry : Pg.StatementCache.Entry), entry ∈ cache.entries → entry.id < cache.nextId) → ∀ (entry : Pg.StatementCache.Entry), entry ∈ (cache.settle use outcome).entries → entry.id < (cache.settle use outcome).nextId",
+    "Pg.StatementCache.plan_close_idle": "∀ (cache : Pg.StatementCache) (sql : String) (id : Nat), id ∈ (cache.plan sql).snd.close → id ∈ cache.garbage ∨ ∃ entry, entry ∈ cache.entries ∧ entry.id = id ∧ entry.users = 0",
 }
 
 PG_PROTOCOL_PRINCIPAL_TYPES = {

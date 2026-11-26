@@ -15,6 +15,7 @@ public import Pg.Sasl.Scram
 public import Pg.Tls.TrustStore
 public import Pg.Error
 public import Pg.Config
+public import Pg.StatementCache
 public import Pg.Types.Oid
 public import Pg.Types.Numeric
 public import Pg.Types.Interval

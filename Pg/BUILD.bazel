@@ -24,6 +24,12 @@ lean_library(
     ],
 )
 
+# Pure bookkeeping for per-connection named prepared statements.
+lean_library(
+    name = "statement_cache",
+    srcs = ["StatementCache.lean"],
+)
+
 # The async IO shell.
 lean_library(
     name = "connection",
@@ -31,6 +37,7 @@ lean_library(
     deps = [
         ":config",
         ":error",
+        ":statement_cache",
         "//Pg/Protocol:protocol",
         "//Pg/Sasl:sasl",
         "@tls13_lean//Tls:tls",

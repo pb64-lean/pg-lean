@@ -18,6 +18,7 @@ lean_library(
         "//Pg:connection",
         "//Pg:error",
         "//Pg:pool",
+        "//Pg:statement_cache",
         "//Pg:transaction",
         "//Pg/Crypto:crypto",
         "//Pg/Protocol:protocol",
@@ -101,6 +102,16 @@ lean_assurance_test(
         "Pg.Transaction.defaultRetryClassifier_connectionLost_commit",
         "Pg.Transaction.RetryPolicy.one_le_attemptLimit",
         "Pg.Transaction.backoffMs_le_maxBackoffMs",
+        # Prepared-statement cache: bounded, reuse only of an acknowledged
+        # statement for the same SQL text, fresh names, and no Close of a
+        # statement an in-flight batch refers to.
+        "Pg.StatementCache.plan_length_le",
+        "Pg.StatementCache.settle_length_le",
+        "Pg.StatementCache.plan_reuse_sound",
+        "Pg.StatementCache.plan_prepare_fresh",
+        "Pg.StatementCache.plan_ids_lt",
+        "Pg.StatementCache.settle_ids_lt",
+        "Pg.StatementCache.plan_close_idle",
     ],
     principal_theorem_types = PG_ROOT_PRINCIPAL_TYPES,
     expected_unsafe_constants = [],

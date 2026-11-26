@@ -13,6 +13,7 @@ public import Tls.Client
 public import Pg.Tls.TrustStore
 public import Pg.Config
 public import Pg.Error
+public import Pg.StatementCache
 public import Pg.Types.Codec
 
 public section
@@ -236,6 +237,10 @@ structure Connection where
   /-- BackendKeyData is immutable after startup and may be read by a fresh
   cancellation connection without touching the coordinator. -/
   cancelKey : Option Machine.BackendKey
+  /-- Named statements this session has prepared for `executeCached`.  It is
+  created empty with the connection and dies with it, so a replacement
+  connection prepares again. -/
+  statements : IO.Ref StatementCache
 
 /-!
 `Std.Async.TCP.recv?` allocates a `ByteArray` with the full requested capacity
@@ -1492,7 +1497,8 @@ private def connectSocket (host : String) (port : UInt16) : Async TCP.Socket.Cli
   throw (lastError.getD (IO.userError s!"could not connect to {host}:{port.toNat}"))
 
 private def connectAttempt (cfg : ConnectConfig) (onNotice : ErrorFields → IO Unit)
-    (policy : ConnectPolicy) : Async (Except Machine.PgError Connection) := do
+    (policy : ConnectPolicy) (statementCacheCapacity : Nat) :
+    Async (Except Machine.PgError Connection) := do
   let deadline ← deadlineFromNow cfg.connectTimeoutMs
   let some socket ← timedIOUntil deadline (connectSocket cfg.host cfg.port)
     | throw (IO.userError s!"connecting to {cfg.host}:{cfg.port.toNat} timed out")
@@ -1555,7 +1561,8 @@ private def connectAttempt (cfg : ConnectConfig) (onNotice : ErrorFields → IO 
       connectTimeoutMs := cfg.connectTimeoutMs
       sslMode := cfg.sslMode
       sslRootCert := cfg.sslRootCert
-      cancelKey := m.cancelKey? }
+      cancelKey := m.cancelKey?
+      statements := ← IO.mkRef { capacity := statementCacheCapacity } }
     for notification in notifications do
       discard <| conn.notifications.trySend notification
     startBackgroundTasks conn
@@ -1636,9 +1643,10 @@ Both transport decisions come from the pure tables `SslMode.initialAttempt`
 and `SslMode.fallbackAttempt`, which are proved to follow `SslMode.policy` —
 in particular no encryption-requiring mode has any retry
 (`fallbackAttempt_of_requireEncryption`). -/
-def connect (cfg : ConnectConfig) (onNotice : ErrorFields → IO Unit := fun _ => pure ()) :
+def connect (cfg : ConnectConfig) (onNotice : ErrorFields → IO Unit := fun _ => pure ())
+    (statementCacheCapacity : Nat := StatementCache.defaultCapacity) :
     Async Connection := do
-  match ← connectAttempt cfg onNotice cfg.sslMode.initialAttempt with
+  match ← connectAttempt cfg onNotice cfg.sslMode.initialAttempt statementCacheCapacity with
   | .ok conn => pure conn
   | .error e =>
     match cfg.sslMode.fallbackAttempt with
@@ -1647,7 +1655,8 @@ def connect (cfg : ConnectConfig) (onNotice : ErrorFields → IO Unit := fun _ =
       match e with
       | .serverFatal fields =>
         if cfg.sslMode.fallbackTriggered fields then
-          finishConnectAttempt (← connectAttempt cfg onNotice fallback)
+          finishConnectAttempt
+            (← connectAttempt cfg onNotice fallback statementCacheCapacity)
         else
           finishConnectAttempt (.error e)
       | _ => finishConnectAttempt (.error e)
@@ -2266,6 +2275,112 @@ private def commandTag (events : Array Machine.Event) : String :=
   (events.findSome? fun
     | .commandComplete tag => some tag
     | _ => none).getD ""
+
+/-- The request batch for one cached execution: leftover closes, a `Parse`
+unless the statement is reused, then the same portal sequence as `execute`. -/
+private def cachedRequests (plan : StatementCache.Plan) (sql : String)
+    (params : Array (Option ByteArray)) (paramFormats resultFormats : Array UInt16) :
+    Array Machine.Request :=
+  let closes := plan.close.toArray.map fun id =>
+    Machine.Request.closeStatement (StatementCache.statementName id)
+  let (name, parse) : String × Array Machine.Request := match plan.use with
+    | .reuse id => (StatementCache.statementName id, #[])
+    | .prepare id =>
+      (StatementCache.statementName id, #[.parse (StatementCache.statementName id) sql])
+    | .unnamed => ("", #[.parse "" sql])
+  closes ++ parse ++ #[
+    .bind "" name paramFormats params resultFormats,
+    .describePortal "",
+    .execute "" 0,
+    .sync]
+
+/-- A reused name the server refused before binding it: the statement is gone
+(`26000`, for example after `DEALLOCATE ALL` or `DISCARD ALL`) or can no longer
+run as parsed (`0A000`, raised when a schema change alters its result type).
+The SQLSTATE is used, not the message text, which the server localizes.  Other
+`0A000` failures at `Bind` are treated the same way; they cost one re-`Parse`
+and then fail again with the server's own error. -/
+private def staleReuse (use : StatementCache.Use) (events : Array Machine.Event) : Bool :=
+  match use, firstServerError events with
+  | .reuse _, some fields =>
+    !events.contains .bindComplete &&
+      (fields.sqlState? == some "26000" || fields.sqlState? == some "0A000")
+  | _, _ => false
+
+/-- One planned batch.  The plan is settled exactly once on every path,
+including a rejected admission and an exception from the completion promise.
+The flag reports a stale reuse that failed outside a transaction block, where
+the failed batch changed nothing and may be run again. -/
+private def cachedAttempt (conn : Connection) (sql : String)
+    (params : Array (Option ByteArray)) (paramFormats resultFormats : Array UInt16) :
+    Async (Except Error Rows × Bool) := do
+  let plan ← conn.statements.modifyGet fun cache =>
+    let (cache, plan) := cache.plan sql
+    (plan, cache)
+  -- A batch that never reached the server created nothing and closed nothing.
+  let unsent : BaseIO Unit := conn.statements.modify fun cache =>
+    let outcome : StatementCache.Outcome := match plan.use with
+      | .reuse _ => .kept
+      | _ => .absent
+    (cache.settle plan.use outcome).requeue plan.close
+  let result ← try
+      conn.run (cachedRequests plan sql params paramFormats resultFormats)
+    catch error =>
+      unsent
+      throw error
+  match result with
+  | .error error =>
+    unsent
+    pure (.error error, false)
+  | .ok events =>
+    let stale := staleReuse plan.use events
+    let outcome : StatementCache.Outcome := match plan.use with
+      -- Named statements are not transactional: once `ParseComplete` arrives
+      -- the name exists even if the same batch then fails.
+      | .prepare _ => if events.contains .parseComplete then .kept else .absent
+      | _ => if stale then .stale else .kept
+    conn.statements.modify (·.settle plan.use outcome)
+    pure (foldExecute events, stale && events.back? == some (.ready .idle))
+
+/-- Execute parameterized SQL through this connection's prepared-statement
+cache.  The first call for a SQL text sends `Parse` under a connection-local
+name together with the execution, in one round trip; later calls send only
+`Bind`/`Describe`/`Execute`.  Results and errors are those of `execute`.
+
+* The cache key is the exact SQL text.  Use it for constant SQL with
+  parameters, not for text assembled per call.
+* At most `statementCacheCapacity` statements (64 unless `connect` is told
+  otherwise) stay prepared.  The least recently used idle statement is closed
+  to make room.  When no entry may be displaced, or the same text is being
+  prepared by a concurrent caller, the call uses the unnamed statement.
+* Parameter types are inferred by the server, as with `prepare` without OIDs.
+  After several executions the server may switch a named statement to a
+  generic plan (`plan_cache_mode`).
+* If the server no longer has a usable statement (`DEALLOCATE`, `DISCARD ALL`,
+  a schema change that alters the result type), the entry is dropped.  Outside
+  a transaction block the call is transparently run once more with a fresh
+  `Parse`.  Inside one the server has already aborted the transaction, so the
+  server error is returned and the next use prepares again.
+* Names starting with `pg_lean_s` are reserved for the cache.
+* A connection pooler that shares server sessions between clients in
+  transaction mode breaks named statements; use `execute` there. -/
+def executeCached (conn : Connection) (sql : String)
+    (params : Array (Option ByteArray) := #[])
+    (paramFormats : Array UInt16 := #[])
+    (resultFormats : Array UInt16 := #[]) : Async (Except Error Rows) := do
+  let (result, retry) ← cachedAttempt conn sql params paramFormats resultFormats
+  if retry then
+    pure (← cachedAttempt conn sql params paramFormats resultFormats).1
+  else
+    pure result
+
+/-- Counters of this connection's prepared-statement cache. -/
+def statementCacheStats (conn : Connection) : BaseIO StatementCache.Stats :=
+  return (← conn.statements.get).stats
+
+/-- Number of statements this connection currently keeps prepared. -/
+def statementCacheSize (conn : Connection) : BaseIO Nat :=
+  return (← conn.statements.get).size
 
 /-- `COPY ... FROM STDIN`.  The producer is cooperative and runs outside the
 reader/coordinator; an exception submits best-effort CopyFail before the final
