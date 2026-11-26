@@ -2,6 +2,8 @@ name: ci
 
 # Hermetic Bazel tests on the self-hosted NixOS runners.
 # NEVER add pull_request here: these jobs run on self-hosted runners.
+# rules_lean and tls13-lean are fetched from private repositories, so the
+# runner needs git credentials that can read them.
 
 on:
   push:
@@ -17,5 +19,3 @@ concurrency:
 jobs:
   test:
     uses: pb64-lean/.github/.github/workflows/bazel-ci.yml@main
-    with:
-      siblings: grpc-lean

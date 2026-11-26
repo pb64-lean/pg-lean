@@ -4,55 +4,35 @@ module(
     compatibility_level = 1,
 )
 
-# Base Lean build rules. Overrides are honored only in the root module, so pin
-# standalone pg-lean builds to the current public rules_lean main revision.
-# Downstream consumers select their own override or registry version.
+# Base Lean build rules. Overrides are honored only in the root module, so
+# these pin standalone pg-lean builds; downstream consumers select their own
+# overrides or registry versions. Both repositories are private and fetched
+# with the local git credentials.
 bazel_dep(name = "rules_lean", version = "0.1.0")
-archive_override(
+git_override(
     module_name = "rules_lean",
-    integrity = "sha256-R04+5hNuca2KRdLDQDnQ68hZYjpKcw6p6kz/aU/fmAc=",
-    strip_prefix = "rules_lean-fbc2dd0626da1dee86348ff4841798ea8c8cbb34",
-    urls = [
-        "https://github.com/pb64-lean/rules_lean/archive/fbc2dd0626da1dee86348ff4841798ea8c8cbb34.tar.gz",
-    ],
+    commit = "767cb45fdfd7019193caf726be619c13299fcf58",
+    remote = "https://github.com/pb64-lean/rules_lean-priv.git",
 )
 
 # TLS 1.3 protocol/crypto foundation, including X.509 certificate-purpose
-# validation. Downstream roots choose their own override or registry version.
+# validation.
 bazel_dep(name = "tls13-lean", version = "0.1.0", repo_name = "tls13_lean")
-archive_override(
+git_override(
     module_name = "tls13-lean",
-    integrity = "sha256-vgargdfA7hhiIIaXP14okda2Zo4nFRLus1nPVTfRvsc=",
-    strip_prefix = "tls13-lean-0c61f21f3f0e46aa8789cd10f4e03871d1c002db",
-    urls = [
-        "https://github.com/pb64-lean/tls13-lean/archive/0c61f21f3f0e46aa8789cd10f4e03871d1c002db.tar.gz",
-    ],
+    commit = "f475373f5c46b9917d72089f37d1ee1062e58756",
+    remote = "https://github.com/pb64-lean/tls13-lean-priv.git",
 )
 
-# The lean4_upstream_std nix overlay (pinned lean + upstream Std) lives in the
-# grpc_lean_protobuf module; depend on it (dev-only) purely for those nix files.
-bazel_dep(name = "grpc_lean_protobuf", version = "0.1.0", dev_dependency = True)
-local_path_override(
-    module_name = "grpc_lean_protobuf",
-    path = "../grpc-lean/third_party/Lean-zh/protobuf",
-)
-
-# Transitive dep of grpc_lean_protobuf; its own local_path_override is ignored
-# when it is not the root module, so supply it here.
-local_path_override(
-    module_name = "grpc_lean_protobuf_binary",
-    path = "../grpc-lean/third_party/Lean-zh/binary",
-)
-
-# Lean toolchain for pg-lean's OWN builds/tests only (dev_dependency,
-# so it is not forced on consumers). Reuses the pinned nixpkgs + lean overlay
-# from grpc_lean_protobuf, matching the grpc-lean setup.
+# Lean 4.35.0 compiler and standard library, built by Nix from the pin under
+# //nix. The toolchain serves pg-lean's own builds and tests only
+# (dev_dependency), so it is not forced on consumers.
 lean = use_extension("@rules_lean//lean:extensions.bzl", "lean", dev_dependency = True)
 lean.nix_toolchain(
     name = "lean4",
     attr = "lean4_upstream_std",
-    nix_file = "@grpc_lean_protobuf//:nixpkgs.nix",
-    nix_file_deps = ["@grpc_lean_protobuf//:nixpkgs.json"],
+    nix_file = "//nix:toolchain.nix",
+    nix_file_deps = ["//nix:default.nix", "//nix:lean-overlay.nix", "//nix:sources.json"],
 )
 use_repo(lean, "lean4_toolchain")
 

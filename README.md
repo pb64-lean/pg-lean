@@ -7,10 +7,11 @@ foundations (`Std.Async.TCP`). The PostgreSQL protocol and TLS 1.3 state
 machines are pure Lean; TLS cryptography uses the `tls13-lean` HACL*
 bindings for formally verified, constant-time primitives.
 
-Bazel + `rules_lean` project. `rules_lean` and `tls13-lean` resolve from the
-checksummed GitHub archives pinned in `MODULE.bazel`; `../grpc-lean` remains a
-sibling checkout for the shared Nix-pinned Lean toolchain files. The IDE-only
-Lake model resolves the same pinned `tls13-lean` revision from GitHub.
+Bazel + `rules_lean` project. `rules_lean` and `tls13-lean` are fetched with
+Git from their private repositories (`pb64-lean/rules_lean-priv`,
+`pb64-lean/tls13-lean-priv`) at the commits pinned in `MODULE.bazel`, so a
+build needs GitHub credentials for the organization and no sibling checkout.
+The IDE-only Lake model resolves the same pinned `tls13-lean` revision.
 
 ## Status
 
@@ -461,15 +462,10 @@ prints the supplied URL, which may contain database credentials.
 
 ## Toolchain notes
 
-Bazel builds with a Nix-built Lean 4.31-pre pinned at upstream commit
-`24bef91f9a20a45f074729e869461d374687de1c`. Lake and editors use the official
-`nightly-2026-04-25` toolchain, which is built from that same commit. Install it
-with `elan toolchain install leanprover/lean4-nightly:nightly-2026-04-25`, then
-restart the language server after initializing the checkout. Keeping the
-editor and Bazel on the same upstream revision is required: the source uses
-APIs such as `Array.replicate`, `List.splitOn`, and `ByteArray.ext_getElem` that
-are absent from Lean 4.27. The `lean4-nightly` spelling is intentional because
-Lean4IJ maps the selector directly to Elan's on-disk nightly directory.
+Bazel builds with a Nix-built Lean 4.35.0 pinned under `nix/`. The checked-in
+`lean-toolchain` names the same release for Lake and editors; keep the editor
+and Bazel on it, and restart the language server after initializing the
+checkout.
 
 ## Unsupported surface
 
