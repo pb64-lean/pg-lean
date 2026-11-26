@@ -2294,17 +2294,30 @@ private def cachedRequests (plan : StatementCache.Plan) (sql : String)
     .execute "" 0,
     .sync]
 
-/-- A reused name the server refused before binding it: the statement is gone
-(`26000`, for example after `DEALLOCATE ALL` or `DISCARD ALL`) or can no longer
-run as parsed (`0A000`, raised when a schema change alters its result type).
-The SQLSTATE is used, not the message text, which the server localizes.  Other
-`0A000` failures at `Bind` are treated the same way; they cost one re-`Parse`
-and then fail again with the server's own error. -/
+/-- SQLSTATEs that, raised at `Bind` for a reused name, mean the statement as
+originally parsed is unusable rather than that this call's parameters are bad:
+
+* `26000`: the statement is gone, for example after `DEALLOCATE ALL` or
+  `DISCARD ALL`.
+* `0A000`: a schema change altered its result type.
+* class `42`: the server re-analysed the statement after a schema change and
+  the analysis failed.  Parameter types stay as inferred by the original
+  `Parse`, so a column type change makes the old statement fail with `42804`
+  or `42883` although the same text parses again.
+
+Parameter value errors (class `22`) and protocol errors (`08P01`) are not in
+this set: a fresh `Parse` would not change them. -/
+private def staleSqlState (code : String) : Bool :=
+  code == "26000" || code == "0A000" || code.startsWith "42"
+
+/-- A reused name the server refused before binding it, with a SQLSTATE in
+`staleSqlState`.  The SQLSTATE is used, not the message text, which the server
+localizes.  A failure that a fresh `Parse` does not cure costs one re-`Parse`
+and then fails again with the server's own error. -/
 private def staleReuse (use : StatementCache.Use) (events : Array Machine.Event) : Bool :=
   match use, firstServerError events with
   | .reuse _, some fields =>
-    !events.contains .bindComplete &&
-      (fields.sqlState? == some "26000" || fields.sqlState? == some "0A000")
+    !events.contains .bindComplete && fields.sqlState?.any staleSqlState
   | _, _ => false
 
 /-- One planned batch.  The plan is settled exactly once on every path,
@@ -2357,7 +2370,9 @@ name together with the execution, in one round trip; later calls send only
   After several executions the server may switch a named statement to a
   generic plan (`plan_cache_mode`).
 * If the server no longer has a usable statement (`DEALLOCATE`, `DISCARD ALL`,
-  a schema change that alters the result type), the entry is dropped.  Outside
+  a schema change that alters the result type or makes the statement fail
+  analysis with the parameter types of its first `Parse`), the entry is
+  dropped.  Outside
   a transaction block the call is transparently run once more with a fresh
   `Parse`.  Inside one the server has already aborted the transaction, so the
   server error is returned and the next use prepares again.

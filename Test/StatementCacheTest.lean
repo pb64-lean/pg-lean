@@ -290,6 +290,47 @@ def staleChecks : IO Unit := do
     expect (stats.prepared == 3 && stats.reused == 3 && stats.invalidated == 2)
       s!"stale counters: {repr stats}"
 
+/-- A schema change after the first `Parse` makes the old statement fail
+analysis at `Bind` (class 42) while the same text parses again.  The entry
+must not be kept, or every later use on this session fails the same way. -/
+def reanalysisChecks : IO Unit := do
+  let steps : Array Step := #[
+    { label := "prepare", expected := #["Parse pg_lean_s0"] ++ portal "pg_lean_s0"
+      reply := parseComplete ++ rowsReply "v" },
+    { label := "column type changed: the old parameter type no longer fits"
+      expected := portal "pg_lean_s0"
+      reply := errorResponse "ERROR" "42804" "column \"a\" is of type integer" ++
+        readyForQuery 'I' },
+    { label := "transparent retry infers the parameter type again"
+      expected := #["Close pg_lean_s0", "Parse pg_lean_s1"] ++ portal "pg_lean_s1"
+      reply := closeComplete ++ parseComplete ++ rowsReply "retried" },
+    { label := "operator no longer resolves", expected := portal "pg_lean_s1"
+      reply := errorResponse "ERROR" "42883" "operator does not exist: integer = text" ++
+        readyForQuery 'I' },
+    { label := "a failure the fresh Parse repeats is returned and not remembered"
+      expected := #["Close pg_lean_s1", "Parse pg_lean_s2"] ++ portal "pg_lean_s2"
+      reply := closeComplete ++
+        errorResponse "ERROR" "42P01" "relation \"t\" does not exist" ++ readyForQuery 'I' },
+    { label := "next use parses again", expected := #["Parse pg_lean_s3"] ++ portal "pg_lean_s3"
+      reply := parseComplete ++ rowsReply "fresh" },
+    { label := "a rejected parameter value keeps the statement"
+      expected := portal "pg_lean_s3"
+      reply := errorResponse "ERROR" "22P02" "invalid input syntax for type integer" ++
+        readyForQuery 'I' },
+    { label := "statement is reused after the rejected value", expected := portal "pg_lean_s3"
+      reply := rowsReply "kept" }]
+  withServer steps StatementCache.defaultCapacity fun conn => do
+    expectValue (← runAsync (conn.executeCached "SELECT v")) "v" "prepare"
+    expectValue (← runAsync (conn.executeCached "SELECT v")) "retried" "retry after 42804"
+    expectSqlState (← runAsync (conn.executeCached "SELECT v")) "42P01" "repeated failure"
+    expectValue (← runAsync (conn.executeCached "SELECT v")) "fresh" "prepared again"
+    expectSqlState (← runAsync (conn.executeCached "SELECT v")) "22P02" "parameter value"
+    expectValue (← runAsync (conn.executeCached "SELECT v")) "kept" "reuse after value error"
+    let stats ← conn.statementCacheStats
+    expect (stats.prepared == 4 && stats.reused == 4 && stats.invalidated == 3)
+      s!"re-analysis counters: {repr stats}"
+    expect ((← conn.statementCacheSize) == 1) "one statement stays prepared"
+
 /-- The bound is enforced on the wire: a displaced statement is closed. -/
 def evictionChecks : IO Unit := do
   let steps : Array Step := #[
@@ -332,6 +373,7 @@ def main : IO Unit := do
   pureChecks
   reuseChecks
   staleChecks
+  reanalysisChecks
   evictionChecks
   reconnectChecks
   IO.println "statement cache: all checks passed"
