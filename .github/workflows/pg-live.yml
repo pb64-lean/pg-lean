@@ -16,6 +16,9 @@ concurrency:
   group: pg-live
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   # Fast subset on push/dispatch: both versions, all four transports, all
   # four auth modes represented, including the hardest path (SCRAM channel
@@ -32,10 +35,12 @@ jobs:
           - { v: 17, auth: md5, tr: plain }
           - { v: 18, auth: password, tr: tls }
           - { v: 18, auth: scram, tr: tls-verify }
-    uses: pb64-lean/.github/.github/workflows/integration.yml@main
+    uses: ./.github/workflows/integration.yml
     with:
       run: scripts/pg-live.sh ${{ matrix.v }} ${{ matrix.auth }} ${{ matrix.tr }}
       timeout_minutes: 30
+    secrets:
+      PB64_READ_TOKEN: ${{ secrets.PB64_READ_TOKEN }}
 
   # Full documented matrix weekly: 13 legal auth x transport combos per
   # version (tls-cb requires scram).
@@ -52,7 +57,9 @@ jobs:
           - { auth: trust, tr: tls-cb }
           - { auth: password, tr: tls-cb }
           - { auth: md5, tr: tls-cb }
-    uses: pb64-lean/.github/.github/workflows/integration.yml@main
+    uses: ./.github/workflows/integration.yml
     with:
       run: scripts/pg-live.sh ${{ matrix.v }} ${{ matrix.auth }} ${{ matrix.tr }}
       timeout_minutes: 30
+    secrets:
+      PB64_READ_TOKEN: ${{ secrets.PB64_READ_TOKEN }}
