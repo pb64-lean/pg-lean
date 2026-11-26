@@ -10,6 +10,8 @@ public import Pg.ChannelBinding
 
 public section
 
+set_option backward.isDefEq.respectTransparency.types false
+
 namespace Pg
 namespace Protocol
 namespace Machine

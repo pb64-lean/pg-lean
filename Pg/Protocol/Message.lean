@@ -764,10 +764,11 @@ private theorem encode_extract {buffered : ByteArray} {len32 : UInt32}
     rw [ByteArray.extract_add_one (i := 0) (by omega)]
     rw [get!_eq_getElem (show 0 < buffered.size by omega)]
     rw [← ByteArray.append_toByteArray_singleton, ByteArray.empty_append]
-    rfl
+    -- Lean 4.35's `rw` already closes this goal; 4.31 leaves it for `rfl`.
+    all_goals rfl
   have hlenbytes : putUInt32 ByteArray.empty len32 = buffered.extract 1 (1 + 4) := by
     rw [putUInt32_empty, ByteArray.extract_add_four (by omega), hspec, e0, e1, e2, e3]
-    rfl
+    all_goals rfl
   calc putUInt32 (ByteArray.empty.push (buffered.get! 0)) len32 ++
           buffered.extract (1 + 4) (1 + len32.toNat)
       = (ByteArray.empty.push (buffered.get! 0) ++ putUInt32 ByteArray.empty len32) ++

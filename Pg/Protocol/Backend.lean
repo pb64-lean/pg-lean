@@ -125,7 +125,8 @@ optional array lookup used by the compatibility API. -/
 theorem getElem?_eq_some_spanAt (row : DataRowSpans) (index : Nat)
     (h : index < row.size) : row.spans[index]? = some (row.spanAt index h) := by
   unfold spanAt
-  rw [Array.getElem?_eq_getElem]
+  simp only [Array.getElem?_eq_getElem (show index < row.spans.size from h)]
+  rfl
 
 /-- Materialize one cell.  The outer `Option` distinguishes an invalid index
 from a PostgreSQL NULL. -/
