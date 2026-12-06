@@ -17,8 +17,8 @@ package «pg-lean» where
   leanOptions := #[⟨`experimental.module, true⟩]
 
 require «tls13-lean» from git
-  "https://github.com/pb64-lean/tls13-lean-priv.git" @
-    "e03f7f58c0f5edd57643f04633da349ca9b759ee"
+  "https://github.com/pb64-lean/tls13-lean.git" @
+    "8cf6e56b95b6804feed0d2c453c093ee623ec895"
 
 lean_lib «Pg» where
   srcDir := "."

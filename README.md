@@ -7,33 +7,27 @@ foundations (`Std.Async.TCP`). The PostgreSQL protocol and TLS 1.3 state
 machines are pure Lean; TLS cryptography uses the `tls13-lean` HACL*
 bindings for formally verified, constant-time primitives.
 
-Bazel + `rules_lean` project. `rules_lean` and `tls13-lean` are fetched with
-Git from their private repositories (`pb64-lean/rules_lean-priv`,
-`pb64-lean/tls13-lean-priv`) at the commits pinned in `MODULE.bazel`, so a
-build needs GitHub credentials for the organization and no sibling checkout.
-The IDE-only Lake model resolves the same pinned `tls13-lean` revision.
+Bazel fetches `rules_lean` and `tls13-lean` as public GitHub source archives
+pinned by full commit SHA and SHA-256 integrity in `MODULE.bazel`. The Lake
+project used by editors fetches `tls13-lean` from its public Git repository
+at the same commit.
 
 ## Status
 
-Complete against the project's conformance bar: every item of the plaintext
-live checklist passes on **PostgreSQL 17 and 18** across **trust,
-SCRAM-SHA-256, cleartext-password, and md5 (17)** authentication, over wire
-protocol **3.0 and 3.2** (18 accepts 3.2 with variable-length cancel keys; 17
-negotiates down via NegotiateProtocolVersion). The full TLS 1.3 checklist
-passes on PostgreSQL 17 and 18 with trust authentication and on PostgreSQL 18
-with SCRAM-SHA-256.
+The live checklist covers **PostgreSQL 17 and 18** over plaintext and TLS 1.3
+with **trust, SCRAM-SHA-256, cleartext-password, and md5** authentication.
+PostgreSQL 18 deprecates md5 authentication. The checklist exercises wire
+protocol **3.0 and 3.2**. PostgreSQL 18 accepts 3.2 with variable-length cancel
+keys, and PostgreSQL 17 negotiates down via `NegotiateProtocolVersion`.
 
 ```
 $ scripts/pg-live.sh 18 scram tls
-PASS transport.sslmode             PASS errors.field_completeness
-PASS simple.shapes                 PASS notices.raise_notice
-PASS extended.prepare_describe     PASS unicode.identifiers_data
-PASS extended.portal_suspend       PASS bigrow.10mb
-PASS codec.param_roundtrip         PASS copy.roundtrip_100k
-PASS pipeline.mid_error            PASS notify.cross_connection
-PASS tx.status_tracking            PASS cancel.pg_sleep
-PASS pool.parallel_four_backends   PASS pool.replaces_terminated_backend
-PASS protocol.negotiate_3_2
+...
+PASS statement_cache.reuse
+PASS statement_cache.deallocate_all
+PASS statement_cache.ddl_reanalysis
+PASS statement_cache.stale_in_transaction
+...
 ALL PASS
 ```
 
@@ -222,7 +216,7 @@ bazel run //Cmd:pg_lean -- -e -b postgres://postgres@localhost/postgres \
 |---|---|---|
 | SCRAM-SHA-256 | Full, pure Lean | SHA-256/HMAC/PBKDF2 implemented here; FIPS/RFC vectors in `bazel test` |
 | SASLprep (RFC 4013) | Partial | ASCII exact (SASLprep is identity); non-ASCII passwords sent as raw UTF-8 (matches several production drivers; works against PG in practice) |
-| md5 auth | Full | Deprecated in PG 18; live-tested on 17 |
+| md5 auth | Full | Supported on PG 17 and 18, deprecated in PG 18 |
 | Cleartext auth | Full | Plaintext on the wire — see TLS row |
 | TLS 1.3 encryption | Partial | HACL* ChaCha20-Poly1305/SHA-256 with X25519/P-256; PostgreSQL SSLRequest path only (not PG 17+ direct negotiation) |
 | TLS server identity | Authenticated in verification modes | CertificateVerify proof-of-possession is mandatory in every TLS mode. `verify-ca` validates the X.509 chain, validity, CA constraints, KeyUsage, and critical extensions; `verify-full` additionally verifies SAN/CN hostname or byte-exact IP identity. `require` deliberately encrypts without authenticating a CA-trusted server identity. CRL/OCSP revocation is not implemented, matching libpq's default behavior |
@@ -247,10 +241,9 @@ Sans-IO core + thin async shell (the grpc-lean/PostgresNIO pattern):
   recoverable server errors = events + internal drain/abort transitions,
   user mistakes = rejections that leave state untouched. Zero `partial`.
 - `Pg/Crypto/*`, `Pg/Sasl/Scram.lean` — pure crypto + the SCRAM sub-machine.
-- `Pg/Tls/Handshake.lean`, `Record.lean`, `Client.lean`, `TrustStore.lean` —
-  pure, incremental TLS codecs, authenticated record layer, transcript/key
-  schedule, sans-IO client machine, and libpq-style trust-store resolution
-  over `tls13-lean`'s HACL* and X.509 primitives.
+- `Pg/Tls/TrustStore.lean` — libpq-style trust-store resolution over
+  `tls13-lean`'s X.509 primitives. The TLS codecs, record layer, key schedule,
+  and client state machine come from `tls13-lean`.
 - `Pg/Types/*` — OIDs, `PgDecode`/`PgEncode`, `PgNumeric`, `PgInterval`. Every
   codec is explicit recursion, not a `for` loop over mutable state: a `forIn`
   body is opaque to the kernel, so the roundtrip laws would not be statable.
@@ -261,7 +254,8 @@ Sans-IO core + thin async shell (the grpc-lean/PostgresNIO pattern):
   all socket waits run outside the coordinator. COPY is exclusive; ordinary
   bounded batches pipeline concurrently. Only CLI/test `main` functions call
   `Async.block`.
-- `Cmd/PgProbe.lean`, `Integration/LiveTest.lean` — probing CLI + checklist.
+- `Cmd/PgLean.lean` and `Integration/LiveTest.lean` — query CLI and live
+  conformance checklist.
 
 ## Proved properties (kernel-checked, no `sorry`, core + Std only)
 
@@ -387,12 +381,11 @@ time, so a regression is a red build rather than a stale claim:
 | `//:pg_lean_assurance` | the whole client: `sslmode` policy, trust-store gate, connection-string roundtrips |
 
 Each target checks that its named theorems match their pinned statements
-definitionally and close over an allowed axiom set — and scans **every**
-first-party module (`module_prefixes = ["Pg"]`, 22 modules / ~4600 constants)
-for `sorry`, stray axioms, `unsafe`, and `@[extern]`. Exact mode is a closed
-world at module granularity: every module the audited environment imports must
-be covered by `module_prefixes`, by `unaudited_module_prefixes`, or by the
-toolchain allowlist. The root target declares `HaclStar`/`TLS13`/`Tls` as
+definitionally and close over an allowed axiom set. The whole-client target
+scans **every** first-party `Pg` module for `sorry`, stray axioms, `unsafe`,
+and `@[extern]`. Exact mode requires every module the audited environment
+imports to be covered by `module_prefixes`, `unaudited_module_prefixes`, or
+the toolchain allowlist. The root target declares `HaclStar`/`TLS13`/`Tls` as
 unaudited here because the tls13-lean dependency's own assurance targets audit
 them; the three per-library targets import nothing outside `Pg` and the
 toolchain, so importing an unlisted module anywhere fails the build.
@@ -420,7 +413,8 @@ allowlist fails every assurance target and requires explicit policy approval.
 
 ## Testing (the yardstick)
 
-Hermetic — `bazel test //...` (10 suites):
+`bazel test --lockfile_mode=error //...` runs 21 hermetic test suites and four
+assurance targets. The suites cover
 crypto vectors (FIPS 180-4, RFC 4231, PBKDF2, RFC 1321, RFC 4648), the RFC
 7677 SCRAM exchange byte-for-byte, hand-frozen wire goldens for the whole
 message catalog + fragmentation torture + corrupt-payload rejection, machine
@@ -435,9 +429,11 @@ close_notify.
 Live, on demand —
 `scripts/pg-live.sh [17|18] [trust|scram|password|md5] [plain|tls|tls-verify|tls-cb]`
 runs against disposable Docker containers.
-`plain`/`tls` execute the 17-item conformance checklist, including four-backend
-pool overlap and forced-backend replacement; `tls-verify` generates
-throwaway roots and server certificates and proves trusted `verify-full`,
+`plain` and `tls` execute the 26-item conformance checklist, including
+four-backend pool overlap, forced-backend replacement, and prepared statement
+cache reuse, recovery after `DEALLOCATE ALL` or a column type change, and
+stale-statement handling inside a transaction. `tls-verify` generates
+throwaway roots and server certificates and checks trusted `verify-full`,
 unknown-CA rejection, hostname separation between `verify-ca` and
 `verify-full`, self-signed policy, and expiry rejection. `tls-cb` (with
 `scram`) proves that `require` and TLS `prefer` negotiate

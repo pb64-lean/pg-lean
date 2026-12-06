@@ -6,8 +6,8 @@
 # `plain` and `tls` run the full `pg_live_test` checklist against a disposable
 # container. `tls-verify` runs the server-identity matrix with throwaway keys,
 # certificates, and containers. `tls-cb` runs the SCRAM channel-binding matrix
-# and requires the `scram` auth mode. md5 only makes sense on 17 (deprecated
-# in 18).
+# and requires the `scram` auth mode. PostgreSQL 18 supports md5 and warns
+# that it is deprecated.
 set -euo pipefail
 
 VERSION="${1:-17}"

@@ -15,8 +15,7 @@ identity matrix uses it for expected-success and expected-failure probes.
 `--connect-expect-mechanism URL MECHANISM` additionally checks the exact
 SASL mechanism selected by the client.
 One PASS/FAIL line per checklist item; nonzero exit on any failure. Full pass
-across {17,18} × {trust,scram,password,md5(17)} is the project's "complete"
-bar.
+across {17,18} × {trust,scram,password,md5} is the project's "complete" bar.
 -/
 
 open Pg
@@ -202,6 +201,85 @@ def extendedPrepare (ctx : Ctx) : Async (Option String) := do
           s!"result {repr rows.rows}"
   conn.close
   pure r
+
+private def expectCachedInt (conn : Connection) (sql : String) (expected : Int)
+    (params : Array (Option ByteArray) := #[]) : Async Unit := do
+  let rows ← ok! (← conn.executeCached sql params)
+  let value := rows.get (α := Int) 0 0
+  unless rows.tag == "SELECT 1" && rows.rows.size == 1 && okEq value expected do
+    throw (IO.userError s!"expected one row with {expected}, got {rows.tag}, {repr value}")
+
+private def expectCacheStats (conn : Connection) (expected : StatementCache.Stats) : Async Unit := do
+  let actual ← conn.statementCacheStats
+  unless actual == expected do
+    throw (IO.userError s!"expected cache counters {repr expected}, got {repr actual}")
+
+def statementCacheReuse (ctx : Ctx) : Async (Option String) := do
+  let conn ← connectUri ctx.url
+  try
+    let sql := "SELECT $1::int4 + 1"
+    expectCachedInt conn sql 42 #[some "41".toUTF8]
+    expectCachedInt conn sql 10 #[some "9".toUTF8]
+    expectCachedInt conn sql 0 #[some "-1".toUTF8]
+    expectCacheStats conn { prepared := 1, reused := 2 }
+    pure none
+  finally
+    conn.close
+
+def statementCacheDeallocateAll (ctx : Ctx) : Async (Option String) := do
+  let conn ← connectUri ctx.url
+  try
+    let sql := "SELECT $1::int4"
+    expectCachedInt conn sql 1 #[some "1".toUTF8]
+    let _ ← ok! (← conn.exec "DEALLOCATE ALL")
+    expectCachedInt conn sql 2 #[some "2".toUTF8]
+    expectCacheStats conn { prepared := 2, reused := 1, invalidated := 1 }
+    expectCachedInt conn sql 3 #[some "3".toUTF8]
+    expectCacheStats conn { prepared := 2, reused := 2, invalidated := 1 }
+    pure none
+  finally
+    conn.close
+
+def statementCacheDdlReanalysis (ctx : Ctx) : Async (Option String) := do
+  let conn ← connectUri ctx.url
+  try
+    let _ ← ok! (← conn.exec "CREATE TEMP TABLE cached_reanalysis (id int4, v text)")
+    let _ ← ok! (← conn.exec "INSERT INTO cached_reanalysis VALUES (1, '41'), (2, '42')")
+    let sql := "SELECT id FROM cached_reanalysis WHERE v = $1"
+    expectCachedInt conn sql 1 #[some "41".toUTF8]
+    -- The result stays int4. Reanalysis fails because the old Parse fixed $1 as text.
+    let _ ← ok! (← conn.exec "ALTER TABLE cached_reanalysis ALTER COLUMN v TYPE int4 USING v::int4")
+    expectCachedInt conn sql 2 #[some "42".toUTF8]
+    expectCacheStats conn { prepared := 2, reused := 1, invalidated := 1 }
+    pure none
+  finally
+    conn.close
+
+def statementCacheStaleInTransaction (ctx : Ctx) : Async (Option String) := do
+  let conn ← connectUri ctx.url
+  try
+    let _ ← ok! (← conn.exec "CREATE TEMP TABLE cached_transaction (v int4)")
+    let _ ← ok! (← conn.exec "INSERT INTO cached_transaction VALUES (7)")
+    let sql := "SELECT v FROM cached_transaction"
+    expectCachedInt conn sql 7
+    let _ ← ok! (← conn.exec "BEGIN")
+    let _ ← ok! (← conn.exec "ALTER TABLE cached_transaction ALTER COLUMN v TYPE int8")
+    match ← conn.executeCached sql with
+    | .error (.server fields) =>
+      unless fields.sqlState? == some "0A000" do
+        return some s!"expected SQLSTATE 0A000, got {fields.sqlState?.getD "?"}"
+    | .error e => return some s!"expected a stale statement error, got {e}"
+    | .ok _ => return some "expected a stale statement error"
+    let status ← conn.quiescentTransactionStatus?
+    unless status == some .failed do
+      return some s!"expected a failed transaction, got {repr status}"
+    expectCacheStats conn { prepared := 1, reused := 1, invalidated := 1 }
+    let _ ← ok! (← conn.exec "ROLLBACK")
+    expectCachedInt conn sql 7
+    expectCacheStats conn { prepared := 2, reused := 1, invalidated := 1 }
+    pure none
+  finally
+    conn.close
 
 def portalSuspend (ctx : Ctx) : Async (Option String) := do
   let conn ← connectUri ctx.url
@@ -749,6 +827,10 @@ def runChecklist : Async UInt32 := do
   item ctx "simple.shapes" (simpleShapes ctx)
   item ctx "extended.prepare_describe" (extendedPrepare ctx)
   item ctx "extended.portal_suspend" (portalSuspend ctx)
+  item ctx "statement_cache.reuse" (statementCacheReuse ctx)
+  item ctx "statement_cache.deallocate_all" (statementCacheDeallocateAll ctx)
+  item ctx "statement_cache.ddl_reanalysis" (statementCacheDdlReanalysis ctx)
+  item ctx "statement_cache.stale_in_transaction" (statementCacheStaleInTransaction ctx)
   item ctx "codec.param_roundtrip" (codecParamRoundtrip ctx)
   item ctx "pipeline.mid_error" (pipelineMidError ctx)
   item ctx "tx.status_tracking" (txStatusTracking ctx)
