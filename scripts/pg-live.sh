@@ -58,7 +58,7 @@ case "$TRANSPORT" in
 esac
 
 cleanup() {
-  docker rm -f "$NAME" >/dev/null 2>&1 || true
+  docker rm -fv "$NAME" >/dev/null 2>&1 || true
   if [[ -n "$WORK" ]]; then
     rm -rf "$WORK"
   fi
@@ -92,7 +92,7 @@ wait_for_postgres() {
 start_tls_server() {
   local cert="$1"
   local key="$2"
-  docker rm -f "$NAME" >/dev/null 2>&1 || true
+  docker rm -fv "$NAME" >/dev/null 2>&1 || true
   docker run --rm -d --name "$NAME" -p "${PORT}:5432" "${ARGS[@]}" \
     -v "${WORK}:/certs:ro" --entrypoint bash "postgres:${VERSION}" -ceu '
       install -o postgres -g postgres -m 0644 "$1" /tmp/server.crt
