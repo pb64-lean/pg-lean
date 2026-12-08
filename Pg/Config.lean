@@ -440,7 +440,7 @@ def parseUri (uri : String) : Except String ConnectConfig :=
 private theorem toNat_ofNat_ascii {n : Nat} (h : n ≤ 127) :
     (Char.ofNat n).val.toNat = n := by
   unfold Char.ofNat
-  rw [dif_pos (by unfold Nat.isValidChar; omega)]
+  rw [dite_eq_left (by unfold Nat.isValidChar; omega)]
   unfold Char.ofNatAux
   simp [UInt32.toNat]
 
@@ -448,7 +448,7 @@ private theorem utf8EncodeChar_ascii {b : UInt8} (h : b.toNat ≤ 127) :
     String.utf8EncodeChar (Char.ofNat b.toNat) = [b] := by
   unfold String.utf8EncodeChar
   rw [show (Char.ofNat b.toNat).val.toNat = b.toNat from toNat_ofNat_ascii h,
-    if_pos h, UInt8.ofNat_toNat]
+    ite_eq_left h, UInt8.ofNat_toNat]
 
 private theorem utf8Encode_asciiChars : ∀ {l : List UInt8}, (∀ b ∈ l, b.toNat ≤ 127) →
     (asciiChars l).utf8Encode = l.toByteArray := by
@@ -489,9 +489,9 @@ private theorem hexVal?_hexDigitByte {n : Nat} (h : n < 16) :
   rw [hb]
   simp only [Bool.and_eq_true, decide_eq_true_eq]
   by_cases hn : n < 10
-  · rw [if_pos hn, if_pos (by omega)]
+  · rw [ite_eq_left hn, ite_eq_left (by omega)]
     exact congrArg some (by omega)
-  · rw [if_neg hn, if_neg (by omega), if_neg (by omega), if_pos (by omega)]
+  · rw [ite_eq_right hn, ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_left (by omega)]
     exact congrArg some (by omega)
 
 private theorem beq_37_eq_false {b : UInt8} (h : b.toNat ≠ 37) : (b == 37) = false :=
@@ -537,14 +537,14 @@ private theorem percentDecodeBytes_cons_ne {b : UInt8} (hb : (b == 37) = false)
   match rest with
   | [] => simp only [percentDecodeBytes]
   | [_] => simp only [percentDecodeBytes]
-  | _ :: _ :: _ => simp only [percentDecodeBytes, hb, Bool.false_eq_true, if_false]
+  | _ :: _ :: _ => simp only [percentDecodeBytes, hb, Bool.false_eq_true, ite_false]
 
 private theorem percentDecodeBytes_escape {d₁ d₂ : UInt8} {hi lo : Nat}
     {tail : List UInt8} (h₁ : hexVal? d₁ = some hi) (h₂ : hexVal? d₂ = some lo) :
     percentDecodeBytes (37 :: d₁ :: d₂ :: tail)
       = UInt8.ofNat (hi * 16 + lo) :: percentDecodeBytes tail := by
   simp only [percentDecodeBytes]
-  rw [if_pos (show ((37 : UInt8) == 37) = true from rfl)]
+  rw [ite_eq_left (show ((37 : UInt8) == 37) = true from rfl)]
   simp only [h₁, h₂]
 
 /-- **Percent-encoding roundtrip**, at the byte level: every byte survives,
@@ -727,13 +727,14 @@ private theorem splitFirstAux_append {c : Char} : ∀ {p : List Char} (q : List 
     intro q _
     rw [List.nil_append]
     unfold splitFirstAux
-    rw [if_pos (beq_self_eq_true c)]
+    rw [ite_eq_left (beq_self_eq_true c)]
   | cons a t ih =>
     intro q h
     rw [List.cons_append]
     unfold splitFirstAux
-    rw [if_neg (by rw [beq_eq_false_iff_ne.mpr (h a (List.mem_cons_self ..))]
-                   exact Bool.false_ne_true),
+    rw [ite_eq_right (by
+      rw [beq_eq_false_iff_ne.mpr (h a (List.mem_cons_self ..))]
+      exact Bool.false_ne_true),
       ih q (fun x hx => h x (List.mem_cons_of_mem _ hx))]
 
 private theorem splitFirstAux_none {c : Char} : ∀ {l : List Char},
@@ -744,8 +745,9 @@ private theorem splitFirstAux_none {c : Char} : ∀ {l : List Char},
   | cons a t ih =>
     intro h
     unfold splitFirstAux
-    rw [if_neg (by rw [beq_eq_false_iff_ne.mpr (h a (List.mem_cons_self ..))]
-                   exact Bool.false_ne_true),
+    rw [ite_eq_right (by
+      rw [beq_eq_false_iff_ne.mpr (h a (List.mem_cons_self ..))]
+      exact Bool.false_ne_true),
       ih (fun x hx => h x (List.mem_cons_of_mem _ hx))]
 
 private theorem splitLastAux_none {c : Char} : ∀ {l : List Char},
@@ -757,8 +759,9 @@ private theorem splitLastAux_none {c : Char} : ∀ {l : List Char},
     intro h
     unfold splitLastAux
     rw [ih (fun x hx => h x (List.mem_cons_of_mem _ hx)),
-      if_neg (by rw [beq_eq_false_iff_ne.mpr (h a (List.mem_cons_self ..))]
-                 exact Bool.false_ne_true)]
+      ite_eq_right (by
+        rw [beq_eq_false_iff_ne.mpr (h a (List.mem_cons_self ..))]
+        exact Bool.false_ne_true)]
 
 private theorem splitLastAux_append {c : Char} : ∀ (p : List Char) {q : List Char},
     (∀ a ∈ q, a ≠ c) → splitLastAux c (p ++ c :: q) = some (p, q) := by
@@ -768,7 +771,7 @@ private theorem splitLastAux_append {c : Char} : ∀ (p : List Char) {q : List C
     intro q h
     rw [List.nil_append]
     unfold splitLastAux
-    rw [splitLastAux_none h, if_pos (beq_self_eq_true c)]
+    rw [splitLastAux_none h, ite_eq_left (beq_self_eq_true c)]
   | cons a t ih =>
     intro q h
     rw [List.cons_append]
@@ -797,7 +800,7 @@ private theorem splitLastChar_ofList {c : Char} {p q : List Char}
 private theorem afterPrefix_ofList {pre : String} {t : List Char} :
     afterPrefix (String.ofList (pre.toList ++ t)) pre = some (String.ofList t) := by
   unfold afterPrefix
-  rw [if_pos (by
+  rw [ite_eq_left (by
       rw [String.startsWith_string_iff, String.toList_ofList]
       exact List.prefix_append _ _),
     String.toList_ofList, List.drop_left]
@@ -880,7 +883,7 @@ private theorem parsePort_render {n : Nat} (hpos : 0 < n) (hmax : n ≤ 65535) :
   unfold parsePort
   rw [Nat.toNat?_repr]
   simp only [Bool.and_eq_true, decide_eq_true_eq]
-  rw [if_pos ⟨hpos, hmax⟩]
+  rw [ite_eq_left ⟨hpos, hmax⟩]
 
 private theorem applyHostPort_render {cfg base : ConnectConfig}
     (hhost : cfg.host ≠ "")
@@ -904,19 +907,19 @@ private theorem applyHostPort_render {cfg base : ConnectConfig}
       exact String.isEmpty_eq_false_iff.mpr hhost
     unfold applyHostPort hostPortChars
     rw [hl, List.cons_append,
-      if_neg (by rw [not_startsWith_bracket ha]; exact Bool.false_ne_true),
+      ite_eq_right (by rw [not_startsWith_bracket ha]; exact Bool.false_ne_true),
       show (a :: (rest ++ ':' :: (Nat.repr cfg.port.toNat).toList))
         = (a :: rest) ++ ':' :: (Nat.repr cfg.port.toNat).toList from rfl,
       splitLastChar_ofList
         (ne_of_uriSafe (uriSafeChar_repr cfg.port.toNat) (by decide))]
-    simp only [parsePort_render hpos hmax, hne, Bool.false_eq_true, if_false]
+    simp only [parsePort_render hpos hmax, hne, Bool.false_eq_true, ite_false]
     rw [← hl, String.ofList_toList, UInt16.ofNat_toNat]
 
 private theorem applyPath_render {base : ConnectConfig} {db : String} (hdb : db ≠ "") :
     applyPath base (percentEncode db) = { base with database := some db } := by
   unfold applyPath
   rw [percentDecode_percentEncode,
-    if_neg (by rw [String.isEmpty_eq_false_iff.mpr hdb]; exact Bool.false_ne_true)]
+    ite_eq_right (by rw [String.isEmpty_eq_false_iff.mpr hdb]; exact Bool.false_ne_true)]
 
 /-- **Render → parse roundtrip**: `parseUri` recovers exactly the components
 `renderUri` writes — user, password, host, port, and database — with the
@@ -968,7 +971,7 @@ theorem parseUri_renderUri {cfg : ConnectConfig}
       unfold parseHostPart
       rw [applyHostPort_render hhost hhostsafe hport]
       unfold finishUri
-      simp only [huserEmpty, Bool.false_eq_true, if_false]
+      simp only [huserEmpty, Bool.false_eq_true, ite_false]
   | some db =>
     have hdb0 : db ≠ "" := hdbne db (Option.mem_def.mpr hdbv)
     refine ⟨{ ({} : ConnectConfig) with
@@ -986,7 +989,7 @@ theorem parseUri_renderUri {cfg : ConnectConfig}
         splitFirstChar_ofList (authority_ne_slash hhostsafe)]
       simp only [hauth, applyUserInfo_render, parseHostPart,
         applyHostPort_render hhost hhostsafe hport, String.ofList_toList,
-        applyPath_render hdb0, finishUri, huserEmpty, Bool.false_eq_true, if_false]
+        applyPath_render hdb0, finishUri, huserEmpty, Bool.false_eq_true, ite_false]
 
 /-!
 ### Query-parameter laws
@@ -1081,7 +1084,7 @@ theorem applyQueryPairs_render (cfg : ConnectConfig) (ps : List (String × Strin
     refine ⟨cfg', ?_, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, ?_⟩
     · show applyQueryPairs cfg (renderQueryField kv :: rest.map renderQueryField) = _
       unfold applyQueryPairs
-      rw [if_neg (by rw [renderQueryField_not_empty]; exact Bool.false_ne_true),
+      rw [ite_eq_right (by rw [renderQueryField_not_empty]; exact Bool.false_ne_true),
         splitFirstChar_renderQueryField]
       simp only [percentDecode_percentEncode,
         applyQueryParam_unknown cfg kv.1 kv.2 hkv]
@@ -1235,7 +1238,7 @@ theorem parseUri_renderUri_query {cfg : ConnectConfig} (ps : List (String × Str
     rw [splitAllChar_renderQuery ps hps, hrun]
     show (if cfg'.user.isEmpty then _ else Except.ok cfg') = _
     rw [h1, hu]
-    simp only [huserEmpty, Bool.false_eq_true, if_false]
+    simp only [huserEmpty, Bool.false_eq_true, ite_false]
   cases hdbv : cfg.database with
   | none =>
     obtain ⟨cfg', hfin, h1, h2, h3, h4, h5, h6⟩ :=

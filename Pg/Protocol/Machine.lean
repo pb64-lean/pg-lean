@@ -2842,7 +2842,7 @@ theorem tagged_terminal_pops_head {op : TaggedOp} {rest : List TaggedOp} {ev : E
     (hterm : isTerminal op.kind ev = true) :
     taggedStep (op :: rest) ev = rest := by
   simp only [taggedStep]
-  rw [if_pos hterm]
+  rw [ite_eq_left hterm]
 
 /-- Caller-tagged queue evolution over one decoded TCP chunk. -/
 def taggedRun (fifo : List TaggedOp) (evs : Array Event) : List TaggedOp :=
@@ -2919,11 +2919,11 @@ theorem taggedDropUntilSync_stops_at_owner_sync (mid : List TaggedOp)
   | nil =>
     show taggedDropUntilSync (syncOp :: later) = syncOp :: later
     unfold taggedDropUntilSync
-    rw [if_pos (by rw [hsync]; rfl)]
+    rw [ite_eq_left (by rw [hsync]; rfl)]
   | cons op rest ih =>
     show taggedDropUntilSync (op :: (rest ++ syncOp :: later)) = syncOp :: later
     unfold taggedDropUntilSync
-    rw [if_neg (by
+    rw [ite_eq_right (by
       intro hb
       exact hmid op (List.mem_cons_self ..) (opKind_eq_of_beq hb))]
     exact ih
@@ -2950,7 +2950,7 @@ theorem taggedStep_error_stays_in_batch {head : TaggedOp} {f : ErrorFields}
     cases head.kind <;> rfl
   simp only [hterm, opKind_beq_eq_false hheadSync, opKind_beq_eq_false hheadSimple,
     isRecoverableError, Bool.not_false, Bool.and_true, Bool.false_eq_true,
-    if_false, if_pos]
+    ite_false, ite_eq_left]
   exact taggedDropUntilSync_stops_at_owner_sync mid syncOp later head.owner
     hmid _hmidOwner hsync _hsyncOwner _hlaterOwner
 
@@ -2976,13 +2976,13 @@ private theorem shellRun_append (fifo : List OpKind) (a b : Array Event) :
 private theorem shellStep_pop {k : OpKind} {rest : List OpKind} {ev : Event}
     (hterm : isTerminal k ev = true) : shellStep (k :: rest) ev = rest := by
   unfold shellStep
-  simp only [hterm, if_pos]
+  simp only [hterm, ite_eq_left]
 
 private theorem shellStep_keep {k : OpKind} {rest : List OpKind} {ev : Event}
     (hterm : isTerminal k ev = false) (herr : isRecoverableError ev = false) :
     shellStep (k :: rest) ev = k :: rest := by
   unfold shellStep
-  simp only [hterm, herr, Bool.false_and, Bool.false_eq_true, if_false]
+  simp only [hterm, herr, Bool.false_and, Bool.false_eq_true, ite_false]
 
 private theorem shellStep_keep_all {fifo : List OpKind} {ev : Event}
     (hterm : ∀ k, isTerminal k ev = false) (herr : isRecoverableError ev = false) :
@@ -3005,7 +3005,7 @@ private theorem shellStep_abort {k : OpKind} {rest : List OpKind} {f : ErrorFiel
   unfold shellStep
   have hterm : isTerminal k (.errorResponse f) = false := by cases k <;> rfl
   simp only [hterm, hsync, hsimple, isRecoverableError, Bool.not_false, Bool.and_true,
-    Bool.false_eq_true, if_false, if_pos]
+    Bool.false_eq_true, ite_false, ite_eq_left]
 
 private theorem shellStep_nil (ev : Event) : shellStep [] ev = [] := by rfl
 
@@ -3058,7 +3058,7 @@ private theorem dropUntilSync_none {l : List OpKind} (h : ∀ k ∈ l, k ≠ OpK
   | nil => rfl
   | cons a t ih =>
     unfold dropUntilSync
-    rw [if_neg (by
+    rw [ite_eq_right (by
       intro hb
       exact h a (List.mem_cons_self ..) (opKind_eq_of_beq hb))]
     exact ih (fun k hk => h k (List.mem_cons_of_mem _ hk))
@@ -3075,14 +3075,14 @@ private theorem dropUntilSync_index : ∀ {l : List OpKind} {i : Nat} (hi : i < 
     | zero =>
       simp only [List.getElem_cons_zero] at hsync
       unfold dropUntilSync
-      rw [if_pos (by rw [hsync]; rfl)]
+      rw [ite_eq_left (by rw [hsync]; rfl)]
       rfl
     | succ i' =>
       have ha : a ≠ OpKind.sync := by
         have := hmin 0 (Nat.succ_pos i')
         simpa using this
       unfold dropUntilSync
-      rw [if_neg (by intro hb; exact ha (opKind_eq_of_beq hb))]
+      rw [ite_eq_right (by intro hb; exact ha (opKind_eq_of_beq hb))]
       have hi' : i' < t.length := by simpa using hi
       refine ih hi' ?_ ?_
       · simpa using hsync

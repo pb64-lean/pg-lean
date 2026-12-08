@@ -1,7 +1,7 @@
 package(default_visibility = ["//visibility:public"])
 
 load("@rules_lean//lean:defs.bzl", "lean_assurance_test", "lean_library")
-load("//:assurance.bzl", "PG_ALLOWED_AXIOMS")
+load("//:assurance.bzl", "PG_ALLOWED_AXIOMS", "PG_CSTRING_EXTERNS", "PG_CSTRING_NATIVE_TARGETS")
 load("//:assurance_types.bzl", "PG_TYPES_PRINCIPAL_TYPES")
 
 # OIDs and text/binary codecs (PgNumeric, PgInterval, Std.Time mappings).
@@ -89,7 +89,7 @@ lean_assurance_test(
     expected_partial_definitions = [],
     expected_opaque_constants = [],
     expected_implemented_by = {},
-    expected_extern_declarations = {},
-    expected_native_targets = [],
+    expected_extern_declarations = PG_CSTRING_EXTERNS,
+    expected_native_targets = PG_CSTRING_NATIVE_TARGETS,
     deps = [":types"],
 )

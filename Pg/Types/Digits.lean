@@ -81,7 +81,7 @@ what makes `-`, `:`, `.` and `,` separators unambiguous.
 theorem toNat_ofNat_ascii {n : Nat} (h : n ≤ 127) : (Char.ofNat n).toNat = n := by
   show (Char.ofNat n).val.toNat = n
   unfold Char.ofNat
-  rw [dif_pos (by unfold Nat.isValidChar; omega)]
+  rw [dite_eq_left (by unfold Nat.isValidChar; omega)]
   unfold Char.ofNatAux
   simp [UInt32.toNat]
 
@@ -123,18 +123,18 @@ theorem natOfDigits_natDigits : ∀ (n : Nat) (acc : Nat),
   | _ n ih =>
     intro acc
     by_cases h : n < 10
-    · have hd : natDigits n = [digitChar n] := by rw [natDigits, if_pos h]
+    · have hd : natDigits n = [digitChar n] := by rw [natDigits, ite_eq_left h]
       rw [hd]
-      simp only [natOfDigits, isAsciiDigit_digitChar h, if_pos, List.length_cons,
+      simp only [natOfDigits, isAsciiDigit_digitChar h, ite_eq_left, List.length_cons,
         List.length_nil, toNat_digitChar h]
       congr 1
       omega
     · have h10 : 10 ≤ n := by omega
       have hmod : n % 10 < 10 := Nat.mod_lt _ (by omega)
       have hd : natDigits n = natDigits (n / 10) ++ [digitChar (n % 10)] := by
-        rw [natDigits, if_neg h]
+        rw [natDigits, ite_eq_right h]
       rw [hd, natOfDigits_append, ih (n / 10) (Nat.div_lt_self (by omega) (by omega)) acc]
-      simp only [Option.bind_some, natOfDigits, isAsciiDigit_digitChar hmod, if_pos,
+      simp only [Option.bind_some, natOfDigits, isAsciiDigit_digitChar hmod, ite_eq_left,
         toNat_digitChar hmod, List.length_append, List.length_cons, List.length_nil]
       congr 1
       rw [show 48 + n % 10 - 48 = n % 10 from by omega, Nat.pow_succ,
@@ -150,7 +150,7 @@ theorem natOfDigits_zeros : ∀ (k acc : Nat),
     have hz : ('0' : Char).toNat = 48 := by decide
     have hdig : isAsciiDigit '0' = true := by decide
     rw [List.replicate_succ]
-    simp only [natOfDigits, hdig, if_pos, hz]
+    simp only [natOfDigits, hdig, ite_eq_left, hz]
     rw [ih (acc * 10 + (48 - 48))]
     congr 1
     rw [show (48 : Nat) - 48 = 0 from rfl, Nat.add_zero, Nat.pow_succ, Nat.mul_assoc,
@@ -188,10 +188,10 @@ theorem isAsciiDigit_of_mem_natDigits : ∀ (n : Nat) (c : Char),
   | _ n ih =>
     intro c hc
     by_cases h : n < 10
-    · rw [natDigits, if_pos h] at hc
+    · rw [natDigits, ite_eq_left h] at hc
       rcases List.mem_singleton.mp hc with rfl
       exact isAsciiDigit_digitChar h
-    · rw [natDigits, if_neg h] at hc
+    · rw [natDigits, ite_eq_right h] at hc
       rcases List.mem_append.mp hc with hc | hc
       · exact ih (n / 10) (Nat.div_lt_self (by omega) (by omega)) c hc
       · rcases List.mem_singleton.mp hc with rfl
@@ -220,15 +220,15 @@ theorem natDigits_length_le : ∀ (k n : Nat), n < 10 ^ (k + 1) →
   | zero =>
     intro n h
     rw [Nat.pow_one] at h
-    rw [natDigits, if_pos h]
+    rw [natDigits, ite_eq_left h]
     simp
   | succ j ih =>
     intro n h
     by_cases hs : n < 10
-    · rw [natDigits, if_pos hs]
+    · rw [natDigits, ite_eq_left hs]
       simp only [List.length_cons, List.length_nil]
       omega
-    · rw [natDigits, if_neg hs]
+    · rw [natDigits, ite_eq_right hs]
       have hdiv : n / 10 < 10 ^ (j + 1) := by
         have : (10 : Nat) ^ (j + 1 + 1) = 10 ^ (j + 1) * 10 := Nat.pow_succ ..
         omega

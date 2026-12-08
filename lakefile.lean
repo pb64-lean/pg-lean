@@ -2,15 +2,8 @@ import Lake
 open Lake DSL
 
 /-!
-# lakefile.lean — IDE project model only.
-
-Bazel owns the real build and tests in this repository; Lake exists so that
-`lake serve` / editors resolve imports like `Pg.Protocol.Message` from the
-repo root.
-
-Use Bazel for validation:
-
-  bazel test //...
+`lake build` builds the Pg library and its native CString helper.
+Bazel also links the TLS dependency's HACL* bindings and runs the test suite.
 -/
 
 package «pg-lean» where
@@ -18,8 +11,15 @@ package «pg-lean» where
 
 require «tls13-lean» from git
   "https://github.com/pb64-lean/tls13-lean.git" @
-    "8cf6e56b95b6804feed0d2c453c093ee623ec895"
+    "0afdbe38f53e5ad3c8906aaf59eb9ff47e1337c0"
 
+target cstringAscii pkg : System.FilePath := do
+  let src ← inputTextFile (pkg.dir / "Pg" / "Protocol" / "cstring_ascii.c")
+  buildLeanO (pkg.irDir / "cstring_ascii.o") src (traceArgs := #["-fPIC", "-O2"])
+
+@[default_target]
 lean_lib «Pg» where
   srcDir := "."
   roots := #[`Pg]
+  moreLinkObjs := #[cstringAscii]
+  defaultFacets := #[LeanLib.staticFacet]

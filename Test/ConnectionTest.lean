@@ -169,6 +169,10 @@ def serveExtended (server : TCP.Socket.Server) : IO Unit := do
   expect (tag == 88) "server: expected Terminate"
   (client.shutdown).block
 
+/-- A single COPY row larger than the reader's maximum socket request. -/
+private def largeCopyRow : ByteArray :=
+  ByteArray.mk (Array.replicate (512 * 1024) 121) ++ ascii "\t2\n"
+
 /-- COPY server: one COPY IN (reads data frames until CopyDone), then one
 COPY OUT streamed in awkward chunk boundaries. -/
 partial def serveCopy (server : TCP.Socket.Server) : IO Unit := do
@@ -198,7 +202,7 @@ partial def serveCopy (server : TCP.Socket.Server) : IO Unit := do
   let tag ← readTagged sc
   expect (tag == 81) "copy server: expected second Query"
   let out := copyOutResponse 0 #[] ++ copyData (ascii "x\t1\n") ++
-    copyData (ascii "y\t2\n") ++ copyDone ++ commandComplete "COPY 2" ++
+    copyData largeCopyRow ++ copyDone ++ commandComplete "COPY 2" ++
     readyForQuery 'I'
   send client (out.extract 0 23)
   send client (out.extract 23 out.size)
@@ -1345,7 +1349,7 @@ def main : IO Unit := do
   match ← runAsync (conn4.copyOut "COPY t TO STDOUT" (fun b => collected.modify (· ++ b))) with
   | .error e => throw (IO.userError s!"copyOut: {toString e}")
   | .ok tag => expect (tag == "COPY 2") s!"copyOut tag {tag}"
-  expect ((← collected.get) == ascii "x\t1\ny\t2\n") "copyOut data"
+  expect ((← collected.get) == ascii "x\t1\n" ++ largeCopyRow) "copyOut data"
   runAsync conn4.close
   match serverTask4.get with
   | .ok () => pure ()

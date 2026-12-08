@@ -244,18 +244,16 @@ structure Connection where
 
 /-!
 `Std.Async.TCP.recv?` allocates a `ByteArray` with the full requested capacity
-before any bytes arrive.  Keeping a fixed 64 KiB receive request therefore
-reserves 64 KiB for every small OLTP response.  Start at PostgreSQL's customary
-8 KiB buffering scale, grow quickly when the peer fills it, and shrink only
-after sustained sparse reads so large rows and COPY streams retain a wide
-window.
+before any bytes arrive.  The steady-state reader initially requests 8 KiB
+for small OLTP responses.  Full reads double the request up to 256 KiB for
+large rows and COPY streams.  Four consecutive sparse reads halve it again.
 
 This policy affects allocation and read fragmentation only.  The sole reader
 still feeds every received byte, in order, through the same TLS and protocol
 state machines.
 -/
 private def minReceiveBytes : Nat := 8 * 1024
-private def maxReceiveBytes : Nat := 64 * 1024
+private def maxReceiveBytes : Nat := 256 * 1024
 private def sparseReadsBeforeShrink : Nat := 4
 
 private structure ReceiveSizing where
@@ -286,8 +284,9 @@ private example :
     (ReceiveSizing.afterRead {} minReceiveBytes).bytes = 16 * 1024 := by decide
 
 private example :
-    (ReceiveSizing.afterRead { bytes := maxReceiveBytes } maxReceiveBytes).bytes =
-      maxReceiveBytes := by decide
+    (ReceiveSizing.afterReads {}
+      #[8 * 1024, 16 * 1024, 32 * 1024, 64 * 1024, 128 * 1024, 256 * 1024]).bytes =
+      256 * 1024 := by decide
 
 private example :
     (ReceiveSizing.afterReads { bytes := maxReceiveBytes }
@@ -295,7 +294,7 @@ private example :
 
 private example :
     (ReceiveSizing.afterReads { bytes := maxReceiveBytes }
-      #[1, 1, 1, 1]).bytes = 32 * 1024 := by decide
+      #[1, 1, 1, 1]).bytes = maxReceiveBytes / 2 := by decide
 
 private def sendWire (socket : TCP.Socket.Client) (bytes : ByteArray) : Async Unit := do
   if bytes.size > 0 then
@@ -310,9 +309,14 @@ private def sendTlsFatalAlert (socket : TCP.Socket.Client)
   | .ok output =>
     try sendWire socket output.wireBytes catch _ => pure ()
 
+-- Startup and TLS handshake reads use a fixed request. Only the steady-state
+-- reader supplies a size from the adaptive policy.
 private def recvWire (socket : TCP.Socket.Client)
-    (bytes : Nat := maxReceiveBytes) : Async (Option ByteArray) :=
+    (bytes : Nat := 64 * 1024) : Async (Option ByteArray) :=
   socket.recv? bytes.toUInt64
+
+private example (socket : TCP.Socket.Client) :
+    recvWire socket = socket.recv? (64 * 1024) := rfl
 
 private def shutdownSocket (socket : TCP.Socket.Client) : Async Unit := do
   try socket.shutdown catch _ => pure ()

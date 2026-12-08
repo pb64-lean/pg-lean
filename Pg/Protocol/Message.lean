@@ -103,17 +103,47 @@ def getUInt32? (bytes : ByteArray) (off : Nat) : Option UInt32 :=
 def getInt32? (bytes : ByteArray) (off : Nat) : Option Int32 :=
   (getUInt32? bytes off).map (·.toInt32)
 
-/-- Reads a null-terminated UTF-8 string starting at `off`; returns the string
-and the offset just past the terminator. -/
-def getCString? (bytes : ByteArray) (off : Nat) : Option (String × Nat) := do
+/-- Byte budget for the ASCII fast path, including the terminating NUL. -/
+def asciiCStringScanLimit : Nat := 8192
+
+/-- Reads a CString when its bytes are all ASCII and its NUL is within the
+scan budget. On success, returns the text and the offset just past the NUL. -/
+@[extern "pg_lean_ascii_cstring", expose]
+def getAsciiCString? (bytes : @& ByteArray) (off : USize) : Option (String × Nat) := do
+  let rec findAsciiNul (i : Nat) : Nat → Option Nat
+    | 0 => none
+    | fuel + 1 =>
+      if h : i < bytes.size then
+        let byte := bytes[i]
+        if byte == 0 then some i
+        else if byte < 128 then findAsciiNul (i + 1) fuel
+        else none
+      else none
+  let nul ← findAsciiNul off.toNat asciiCStringScanLimit
+  let s ← String.fromUTF8? (bytes.extract off.toNat nul)
+  pure (s, nul + 1)
+
+private def getCStringFallback? (bytes : ByteArray) (off : Nat) : Option (String × Nat) := do
   let rec findNul (i : Nat) : Option Nat :=
     if h : i < bytes.size then
-      if bytes.get! i == 0 then some i else findNul (i + 1)
+      if bytes[i] == 0 then some i else findNul (i + 1)
     else none
   termination_by bytes.size - i
   let nul ← findNul off
   let s ← String.fromUTF8? (bytes.extract off nul)
   pure (s, nul + 1)
+
+/-- Reads a null-terminated UTF-8 string starting at `off` and returns the
+offset just past the terminator. Falls back to full UTF-8 decoding whenever
+the bounded ASCII scan misses. -/
+def getCString? (bytes : ByteArray) (off : Nat) : Option (String × Nat) :=
+  let offset := off.toUSize
+  if offset.toNat == off then
+    match getAsciiCString? bytes offset with
+    | some result => some result
+    | none => getCStringFallback? bytes off
+  else
+    getCStringFallback? bytes off
 
 /-- A framed protocol message: one tag byte plus the length-delimited payload
 (the payload excludes the length field itself). -/
@@ -258,7 +288,7 @@ private theorem getUInt32?_extract_suffix (bytes : ByteArray) (off i : Nat)
   rw [ByteArray.size_extract]
   simp only [Nat.min_self]
   by_cases h : i + 4 ≤ bytes.size - off
-  · rw [if_pos h, if_pos (by omega)]
+  · rw [ite_eq_left h, ite_eq_left (by omega)]
     rw [get!_eq_getElem_early (by
           simp only [ByteArray.size_extract, Nat.min_self]; omega),
       get!_eq_getElem_early (by simp only [ByteArray.size_extract, Nat.min_self]; omega),
@@ -268,7 +298,7 @@ private theorem getUInt32?_extract_suffix (bytes : ByteArray) (off i : Nat)
       get!_eq_getElem_early (by omega), get!_eq_getElem_early (by omega)]
     simp only [ByteArray.getElem_extract]
     congr 1 <;> omega
-  · rw [if_neg h, if_neg (by omega)]
+  · rw [ite_eq_right h, ite_eq_right (by omega)]
 
 private theorem get!_extract_suffix_zero (bytes : ByteArray) (off : Nat)
     (hoff : off < bytes.size) :
@@ -299,46 +329,46 @@ private theorem parseBufferedAt_eq_spec (bytes : ByteArray) (off : Nat)
   fun_induction parseBufferedAt bytes off messages with
   | case1 off messages hshort =>
     rw [parseBufferedSpec.eq_def]
-    rw [if_pos (by
+    rw [ite_eq_left (by
       simp only [ByteArray.size_extract, Nat.min_self]
       omega)]
     rw [retainedSuffix_eq_extract]
   | case2 off messages hheader hget =>
     unfold getUInt32? at hget
-    rw [if_pos (by simp only [lengthFieldSize] at hheader; omega)] at hget
+    rw [ite_eq_left (by simp only [lengthFieldSize] at hheader; omega)] at hget
     cases hget
   | case3 off messages hheader len32 hget tag len hlen =>
     rw [parseBufferedSpec.eq_def]
-    rw [if_neg (by
+    rw [ite_eq_right (by
       simp only [ByteArray.size_extract, Nat.min_self, lengthFieldSize] at *
       omega)]
     rw [getUInt32?_extract_suffix bytes off 1 hoff, hget]
     simp only
-    rw [dif_pos hlen]
+    rw [dite_eq_left hlen]
     rw [get!_extract_suffix_zero bytes off (by
       simp only [lengthFieldSize] at hheader
       omega)]
   | case4 off messages hheader len32 hget len hlen hpartial =>
     rw [parseBufferedSpec.eq_def]
-    rw [if_neg (by
+    rw [ite_eq_right (by
       simp only [ByteArray.size_extract, Nat.min_self, lengthFieldSize] at *
       omega)]
     rw [getUInt32?_extract_suffix bytes off 1 hoff, hget]
     simp only
-    rw [dif_neg hlen]
-    rw [dif_pos (by
+    rw [dite_eq_right hlen]
+    rw [dite_eq_left (by
       simp only [ByteArray.size_extract, Nat.min_self]
       omega)]
     rw [retainedSuffix_eq_extract]
   | case5 off messages hheader len32 hget tag len hlen hcomplete payload ih =>
     rw [parseBufferedSpec.eq_def]
-    rw [if_neg (by
+    rw [ite_eq_right (by
       simp only [ByteArray.size_extract, Nat.min_self, lengthFieldSize] at *
       omega)]
     rw [getUInt32?_extract_suffix bytes off 1 hoff, hget]
     simp only
-    rw [dif_neg hlen]
-    rw [dif_neg (by
+    rw [dite_eq_right hlen]
+    rw [dite_eq_right (by
       simp only [ByteArray.size_extract, Nat.min_self]
       omega)]
     rw [get!_extract_suffix_zero bytes off (by
@@ -565,7 +595,7 @@ private theorem getUInt32?_spec {bytes : ByteArray} {off : Nat} {v : UInt32}
         (bytes[off + 1]'(by omega)).toUInt32 <<< 16 |||
         (bytes[off + 2]'(by omega)).toUInt32 <<< 8 |||
         (bytes[off + 3]'(by omega)).toUInt32 := by
-  simp only [getUInt32?, if_pos h4, Option.some.injEq] at h
+  simp only [getUInt32?, ite_eq_left h4, Option.some.injEq] at h
   rw [← h,
     get!_eq_getElem (show off < bytes.size by omega),
     get!_eq_getElem (show off + 1 < bytes.size by omega),
@@ -705,7 +735,7 @@ theorem getUInt16?_putUInt16 (v : UInt16) :
   rw [putUInt16_empty]
   have hsz : ([(v >>> 8).toUInt8, v.toUInt8].toByteArray).size = 2 :=
     List.size_toByteArray
-  rw [getUInt16?, if_pos (by omega)]
+  rw [getUInt16?, ite_eq_left (by omega)]
   rw [get!_eq_getElem (by omega), get!_eq_getElem (by omega)]
   simp only [List.getElem_toByteArray, List.getElem_cons_zero, List.getElem_cons_succ]
   congr 1
@@ -726,7 +756,7 @@ theorem getUInt32?_putUInt32 (v : UInt32) :
   have hsz : ([(v >>> 24).toUInt8, (v >>> 16).toUInt8, (v >>> 8).toUInt8,
       v.toUInt8].toByteArray).size = 4 :=
     List.size_toByteArray
-  rw [getUInt32?, if_pos (by omega)]
+  rw [getUInt32?, ite_eq_left (by omega)]
   rw [get!_eq_getElem (by omega), get!_eq_getElem (by omega),
     get!_eq_getElem (by omega), get!_eq_getElem (by omega)]
   simp only [List.getElem_toByteArray, List.getElem_cons_zero, List.getElem_cons_succ]
@@ -864,7 +894,7 @@ theorem getUInt32?_append_left {a b : ByteArray} {off : Nat}
     (h : off + 4 ≤ a.size) :
     getUInt32? (a ++ b) off = getUInt32? a off := by
   unfold getUInt32?
-  rw [if_pos h, if_pos (show off + 4 ≤ (a ++ b).size by rw [ByteArray.size_append]; omega)]
+  rw [ite_eq_left h, ite_eq_left (show off + 4 ≤ (a ++ b).size by rw [ByteArray.size_append]; omega)]
   rw [get!_append_left (by omega), get!_append_left (by omega),
     get!_append_left (by omega), get!_append_left (by omega)]
 
@@ -881,20 +911,20 @@ theorem getUInt32?_append_right {a b : ByteArray} {off : Nat} (h : a.size ≤ of
   unfold getUInt32?
   rw [ByteArray.size_append]
   by_cases hle : off - a.size + 4 ≤ b.size
-  · rw [if_pos (by omega), if_pos hle]
+  · rw [ite_eq_left (by omega), ite_eq_left hle]
     rw [get!_append_right (by omega) (by omega), get!_append_right (by omega) (by omega),
       get!_append_right (by omega) (by omega), get!_append_right (by omega) (by omega)]
     have e1 : off + 1 - a.size = off - a.size + 1 := by omega
     have e2 : off + 2 - a.size = off - a.size + 2 := by omega
     have e3 : off + 3 - a.size = off - a.size + 3 := by omega
     rw [e1, e2, e3]
-  · rw [if_neg (by omega), if_neg hle]
+  · rw [ite_eq_right (by omega), ite_eq_right hle]
 
 /-- The 16-bit reader ignores a suffix it does not reach. -/
 theorem getUInt16?_append_left {a b : ByteArray} {off : Nat} (h : off + 2 ≤ a.size) :
     getUInt16? (a ++ b) off = getUInt16? a off := by
   unfold getUInt16?
-  rw [if_pos h, if_pos (show off + 2 ≤ (a ++ b).size by rw [ByteArray.size_append]; omega)]
+  rw [ite_eq_left h, ite_eq_left (show off + 2 ≤ (a ++ b).size by rw [ByteArray.size_append]; omega)]
   rw [get!_append_left (by omega), get!_append_left (by omega)]
 
 /-- Reading past a prefix reads the suffix. -/
@@ -903,10 +933,10 @@ theorem getUInt16?_append_right {a b : ByteArray} {off : Nat} (h : a.size ≤ of
   unfold getUInt16?
   rw [ByteArray.size_append]
   by_cases hle : off - a.size + 2 ≤ b.size
-  · rw [if_pos (by omega), if_pos hle]
+  · rw [ite_eq_left (by omega), ite_eq_left hle]
     rw [get!_append_right (by omega) (by omega), get!_append_right (by omega) (by omega),
       show off + 1 - a.size = off - a.size + 1 from by omega]
-  · rw [if_neg (by omega), if_neg hle]
+  · rw [ite_eq_right (by omega), ite_eq_right hle]
 
 private theorem extract_append_left_of_le {a b : ByteArray} {i j : Nat}
     (hij : i ≤ j) (hj : j ≤ a.size) : (a ++ b).extract i j = a.extract i j := by
@@ -938,7 +968,7 @@ private theorem parseBufferedSpec_append (buffered : ByteArray)
   | case1 buffered messages hsize =>
     rfl
   | case2 buffered messages hsize hget =>
-    rw [getUInt32?, if_pos (by simp only [lengthFieldSize] at hsize; omega)] at hget
+    rw [getUInt32?, ite_eq_left (by simp only [lengthFieldSize] at hsize; omega)] at hget
     cases hget
   | case3 =>
     rename_i buffered messages hsize len32 hget tag len hlen
@@ -947,11 +977,11 @@ private theorem parseBufferedSpec_append (buffered : ByteArray)
     have hlen' : (decide (len32.toNat < lengthFieldSize) ||
         decide (len32.toNat > maxMessageLength)) = true := hlen
     rw [parseBufferedSpec.eq_def]
-    rw [if_neg (show ¬(buffered ++ b).size < 1 + lengthFieldSize by
+    rw [ite_eq_right (show ¬(buffered ++ b).size < 1 + lengthFieldSize by
       rw [ByteArray.size_append]; omega)]
     rw [getUInt32?_append_left (by omega)]
     simp only [hget]
-    rw [dif_pos hlen']
+    rw [dite_eq_left hlen']
     rw [get!_append_left (show 0 < buffered.size by omega)]
     rfl
   | case4 =>
@@ -970,12 +1000,12 @@ private theorem parseBufferedSpec_append (buffered : ByteArray)
         decide (len32.toNat > maxMessageLength)) = true := hlen
     have hend' : 1 + len32.toNat ≤ buffered.size := by omega
     rw [parseBufferedSpec.eq_def]
-    rw [if_neg (show ¬(buffered ++ b).size < 1 + lengthFieldSize by
+    rw [ite_eq_right (show ¬(buffered ++ b).size < 1 + lengthFieldSize by
       rw [ByteArray.size_append]; omega)]
     rw [getUInt32?_append_left (by omega)]
     simp only [hget]
-    rw [dif_neg hlen']
-    rw [dif_neg (show ¬(buffered ++ b).size < 1 + len32.toNat by
+    rw [dite_eq_right hlen']
+    rw [dite_eq_right (show ¬(buffered ++ b).size < 1 + len32.toNat by
       rw [ByteArray.size_append]; omega)]
     rw [get!_append_left (show 0 < buffered.size by omega)]
     rw [extract_append_left_of_le (a := buffered) (b := b) (i := 1 + lengthFieldSize)

@@ -5,15 +5,40 @@ open Pg.Protocol
 def expect (cond : Bool) (msg : String) : IO Unit := do
   unless cond do throw (IO.userError msg)
 
+private def testCStrings : IO Unit := do
+  expect (asciiCStringScanLimit == 8192) "ASCII CString byte budget"
+  -- Count from the requested offset and include the NUL in the budget.
+  for n in #[0, 1, asciiCStringScanLimit - 1, asciiCStringScanLimit] do
+    let s := String.ofList (List.replicate n 'A')
+    let bytes := (putCString (ByteArray.mk #[255, 0]) s).push 255
+    let expected := some (s, 2 + n + 1)
+    let fast := getAsciiCString? bytes 2
+    expect (fast == if n < asciiCStringScanLimit then expected else none)
+      s!"ASCII CString at length {n}"
+    if let some (text, _) := fast then
+      expect (text.length == n && text.toUTF8 == s.toUTF8) s!"ASCII String at length {n}"
+    expect (getCString? bytes 2 == expected) s!"full CString at length {n}"
+
+  let unicode := (putCString ByteArray.empty "aé🦀").push 255
+  expect (getAsciiCString? unicode 0 == none) "ASCII CString rejects non-ASCII prefix"
+  expect (getCString? unicode 0 == some ("aé🦀", 8)) "CString UTF-8 fallback"
+  for malformed in #[ByteArray.empty, "hello".toUTF8, ByteArray.mk #[65, 255, 0],
+      ByteArray.mk #[65, 0xf0, 0x9f, 0]] do
+    expect (getAsciiCString? malformed 0 == none) "ASCII CString malformed input"
+    expect (getCString? malformed 0 == none) "CString malformed input"
+
+  let cs := putCString ByteArray.empty "hello"
+  expect (getAsciiCString? cs cs.size.toUSize == none) "ASCII CString offset at end"
+  expect (getAsciiCString? cs (USize.size - 1).toUSize == none) "ASCII CString largest offset"
+  expect (getCString? cs USize.size == none) "CString offset wraps to zero as USize"
+
 def main : IO Unit := do
   -- primitive roundtrips
   let bytes := putUInt32 (putUInt16 ByteArray.empty 0xBEEF) 0xDEADBEEF
   expect (getUInt16? bytes 0 == some 0xBEEF) "u16 roundtrip"
   expect (getUInt32? bytes 2 == some 0xDEADBEEF) "u32 roundtrip"
   expect (getUInt32? bytes 3 == none) "u32 out of bounds"
-  let cs := putCString ByteArray.empty "hello"
-  expect (getCString? cs 0 == some ("hello", 6)) "cstring roundtrip"
-  expect (getCString? (ByteArray.mk #[104, 105]) 0 == none) "cstring missing nul"
+  testCStrings
 
   -- startup message golden: 3.0 version, one param, terminator
   let startup := encodeStartup #[("user", "bill")]

@@ -3,14 +3,16 @@
 [![CI](https://github.com/pb64-lean/pg-lean/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pb64-lean/pg-lean/actions/workflows/ci.yml) [![PG live](https://github.com/pb64-lean/pg-lean/actions/workflows/pg-live.yml/badge.svg?branch=main)](https://github.com/pb64-lean/pg-lean/actions/workflows/pg-live.yml) [![Assurance](https://github.com/pb64-lean/pg-lean/actions/workflows/assurance.yml/badge.svg?branch=main)](https://github.com/pb64-lean/pg-lean/actions/workflows/assurance.yml)
 
 A PostgreSQL client for Lean 4 built on the standard library's networking
-foundations (`Std.Async.TCP`). The PostgreSQL protocol and TLS 1.3 state
-machines are pure Lean; TLS cryptography uses the `tls13-lean` HACL*
-bindings for formally verified, constant-time primitives.
+foundations (`Std.Async.TCP`). Lean implements the PostgreSQL and TLS 1.3
+state machines. PostgreSQL message decoding uses a bounded C scan for ASCII
+CStrings. TLS cryptography uses the `tls13-lean` HACL* bindings for formally
+verified, constant-time primitives.
 
 Bazel fetches `rules_lean` and `tls13-lean` as public GitHub source archives
-pinned by full commit SHA and SHA-256 integrity in `MODULE.bazel`. The Lake
-project used by editors fetches `tls13-lean` from its public Git repository
-at the same commit.
+pinned by full commit SHA and SHA-256 integrity in `MODULE.bazel`. Lake
+fetches `tls13-lean` from its public Git repository at the same commit.
+`lake build` produces the `Pg` static library, including the CString helper.
+Bazel also links the HACL* dependency for executables that use the full client.
 
 ## Status
 
@@ -392,10 +394,13 @@ toolchain, so importing an unlisted module anywhere fails the build.
 The whole-client inventory contains no `sorry`, no `unsafe`, no `opaque`, four
 `partial` definitions (the pinned socket/channel loops `recvTransport`,
 `readerLoop`, `writerLoop`, and `pumpCopyOut` in `Pg/Connection.lean`), and
-**no `@[extern]` constants at all** — the expected extern inventory is empty,
-so any first-party native code would fail the audit. pg-lean's crypto is pure
-Lean; the only native code it runs is `tls13-lean`'s HACL* bindings, audited
-in that repository.
+one first-party `@[extern]` constant, `Pg.Protocol.getAsciiCString?`. Its C
+implementation scans up to 8192 bytes for a NUL-terminated ASCII string. On
+a miss, the decoder uses the full UTF-8 path. The protocol, types and
+whole-client audits pin the extern symbol and its native targets. The Lean
+definition specifies the expected behavior, and the message tests exercise
+the compiled implementation. pg-lean's crypto is pure Lean. The TLS HACL*
+bindings are audited in `tls13-lean`.
 
 The allowed axiom set is **exactly the standard three** — `propext`,
 `Classical.choice`, `Quot.sound` — and the scan reports `declared axioms in
@@ -462,10 +467,10 @@ prints the supplied URL, which may contain database credentials.
 
 ## Toolchain notes
 
-Bazel builds with a Nix-built Lean 4.35.0 pinned under `nix/`. The checked-in
-`lean-toolchain` names the same release for Lake and editors; keep the editor
-and Bazel on it, and restart the language server after initializing the
-checkout.
+Bazel uses the Lean 4.35.0 Nix toolchain from the pinned `rules_lean` archive
+at `@rules_lean//nix:toolchain.nix`. The checked-in `lean-toolchain` selects
+the same release for Lake and editors. Restart the language server after
+initializing the checkout.
 
 ## Unsupported surface
 

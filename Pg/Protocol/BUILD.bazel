@@ -1,8 +1,17 @@
 package(default_visibility = ["//visibility:public"])
 
-load("@rules_lean//lean:defs.bzl", "lean_assurance_test", "lean_library")
-load("//:assurance.bzl", "PG_ALLOWED_AXIOMS")
+load("@rules_cc//cc:defs.bzl", "cc_library")
+load("@rules_lean//lean:defs.bzl", "lean_assurance_test", "lean_library", "lean_runtime_headers")
+load("//:assurance.bzl", "PG_ALLOWED_AXIOMS", "PG_CSTRING_EXTERNS", "PG_CSTRING_NATIVE_TARGETS")
 load("//:assurance_types.bzl", "PG_PROTOCOL_PRINCIPAL_TYPES")
+
+lean_runtime_headers(name = "cstring_runtime_headers")
+
+cc_library(
+    name = "cstring_ascii",
+    srcs = ["cstring_ascii.c"],
+    deps = [":cstring_runtime_headers"],
+)
 
 # Wire protocol: byte framing, typed message catalog, and the sans-IO
 # connection state machine.
@@ -16,6 +25,7 @@ lean_library(
         "Message.lean",
     ],
     deps = [
+        ":cstring_ascii",
         "//Pg:channel_binding",
         "//Pg/Crypto:crypto",
         "//Pg/Sasl:sasl",
@@ -30,11 +40,8 @@ lean_library(
 # startup cannot skip the SCRAM server signature, and each documented reply
 # sequence drives its operation to completion.
 #
-# `module_prefixes` is the whole first-party closure (`Pg`), not just this
-# library, so the `@[extern]` check is a statement about the repository:
-# pg-lean links no native code of its own — its crypto is pure Lean and the TLS
-# primitives come from the tls13-lean sibling, outside this scan. The report
-# line to look for is `@[extern] constants: none`.
+# The protocol imports one native helper, the bounded ASCII CString scan.
+# Exact mode checks its Lean declaration, C symbol and Bazel targets.
 lean_assurance_test(
     name = "protocol_assurance",
     allowed_axioms = PG_ALLOWED_AXIOMS,
@@ -131,7 +138,7 @@ lean_assurance_test(
         "Pg.Protocol.Machine.submitAll": "Pg.Protocol.Machine.submitAllCandidate",
         "Pg.Protocol.Machine.submitUnnamedPrepared": "Pg.Protocol.Machine.submitUnnamedPreparedCandidate",
     },
-    expected_extern_declarations = {},
-    expected_native_targets = [],
+    expected_extern_declarations = PG_CSTRING_EXTERNS,
+    expected_native_targets = PG_CSTRING_NATIVE_TARGETS,
     deps = [":protocol"],
 )

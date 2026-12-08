@@ -1,4 +1,4 @@
-"""Shared axiom policy for pg-lean's `lean_assurance_test` targets.
+"""Shared axiom and native-code policies for pg-lean's `lean_assurance_test` targets.
 
 Every first-party constant in this repository closes over exactly the three
 axioms the Lean standard library itself relies on, and nothing else. There is
@@ -20,4 +20,17 @@ PG_ALLOWED_AXIOMS = [
     "propext",
     "Classical.choice",
     "Quot.sound",
+]
+
+PG_CSTRING_EXTERNS = {
+    "Pg.Protocol.getAsciiCString?": "all:standard:pg_lean_ascii_cstring",
+}
+
+# rules_lean's assurance report spells targets in the root module as //...
+# and those in a dependency as @canonical_repo//...
+_PG_REPO = Label("//:assurance.bzl").repo_name
+_PG_PREFIX = "@" + _PG_REPO if _PG_REPO else ""
+PG_CSTRING_NATIVE_TARGETS = [
+    _PG_PREFIX + "//Pg/Protocol:cstring_ascii",
+    _PG_PREFIX + "//Pg/Protocol:cstring_runtime_headers",
 ]

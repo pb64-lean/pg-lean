@@ -249,7 +249,7 @@ implementation of those interfaces, in particular the concrete lawful one:
 
 private theorem fromUTF8?_toUTF8 (s : String) : String.fromUTF8? s.toUTF8 = some s := by
   simp only [String.fromUTF8?, String.toUTF8_eq_toByteArray]
-  rw [dif_pos s.isValidUTF8]
+  rw [dite_eq_left s.isValidUTF8]
   rfl
 
 /-- Attribute render/parse roundtrip for any 2-byte prefix. -/
@@ -444,7 +444,7 @@ theorem parseServerFirst_render {ourNonce nonce salt64 iters : String}
   unfold parseServerFirst
   rw [splitOnChar_render hn hs hi]
   simp only [startsWith_m_of_r, startsWith_self, hvr, hvs, hvi, hnonce, hsalt, hiter,
-    h0, hgt, Bool.not_true, Bool.false_eq_true, if_false, Bool.or_self]
+    h0, hgt, Bool.not_true, Bool.false_eq_true, ite_false, Bool.or_self]
 
 /-- Mutual authentication is byte-exact: verification succeeds only for a
 `v=` first attribute whose base64 payload is exactly the server signature

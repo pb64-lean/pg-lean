@@ -1,7 +1,7 @@
 package(default_visibility = ["//visibility:public"])
 
 load("@rules_lean//lean:defs.bzl", "lean_assurance_test", "lean_library")
-load("//:assurance.bzl", "PG_ALLOWED_AXIOMS")
+load("//:assurance.bzl", "PG_ALLOWED_AXIOMS", "PG_CSTRING_EXTERNS", "PG_CSTRING_NATIVE_TARGETS")
 load("//:assurance_types.bzl", "PG_ROOT_PRINCIPAL_TYPES")
 
 exports_files(["assurance.bzl"])
@@ -35,12 +35,9 @@ lean_library(
 #   * No constant anywhere under `Pg` reaches `sorryAx`.
 #   * The only axioms in scope are the standard three enumerated in
 #     //:assurance.bzl.
-#   * `@[extern] constants: none` — pg-lean links no native code of its own.
-#     Its crypto (SHA-256, HMAC, PBKDF2, MD5, base64, hex) is pure Lean, and
-#     the TLS primitives it uses are the tls13-lean sibling's HACL* bindings,
-#     which live under `HaclStar` and are audited there. Exact mode pins the
-#     first-party extern inventory to empty and the transitive native closure
-#     to the three HACL/runtime targets below.
+#   * The bounded ASCII CString scan is the sole first-party extern. Exact
+#     mode pins its symbol and native targets along with the TLS dependency's
+#     HACL* targets. pg-lean's own crypto is pure Lean.
 #   * Four cooperative socket/channel loops are intentionally partial. Exact
 #     mode pins their normalized names; no theorem mentions them — the sans-IO
 #     machine under the Async shell is what the laws are about.
@@ -127,8 +124,8 @@ lean_assurance_test(
         "Pg.Protocol.Machine.submitAll": "Pg.Protocol.Machine.submitAllCandidate",
         "Pg.Protocol.Machine.submitUnnamedPrepared": "Pg.Protocol.Machine.submitUnnamedPreparedCandidate",
     },
-    expected_extern_declarations = {},
-    expected_native_targets = [
+    expected_extern_declarations = PG_CSTRING_EXTERNS,
+    expected_native_targets = PG_CSTRING_NATIVE_TARGETS + [
         "@tls13-lean++_repo_rules+hacl//:hacl",
         "@tls13-lean+//HaclStar:hacl_shim",
         "@tls13-lean+//HaclStar:lean_runtime_headers",

@@ -956,7 +956,7 @@ Int, bool, bytea, text, uuid-as-text.
 /-- UTF-8 encode then decode is the identity (Strings are UTF-8-backed). -/
 theorem fromUTF8?_toUTF8 (s : String) : String.fromUTF8? s.toUTF8 = some s := by
   simp only [String.fromUTF8?, String.toUTF8_eq_toByteArray]
-  rw [dif_pos s.isValidUTF8]
+  rw [dite_eq_left s.isValidUTF8]
   rfl
 
 /-- In text format (`0`), `decodeValue` is exactly the instance's text
@@ -964,7 +964,7 @@ decoder on the encoded string. -/
 theorem decodeValue_text (α : Type) [PgDecode α] (oid : UInt32) (s : String) :
     decodeValue (α := α) oid 0 (some s.toUTF8) = PgDecode.decodeText oid s := by
   rw [decodeValue]
-  rw [if_neg (by decide)]
+  rw [ite_eq_right (by decide)]
   rw [fromUTF8?_toUTF8]
 
 theorem decode_encode_int2 (oid : UInt32) (x : Int16) :
@@ -978,7 +978,7 @@ theorem decode_encode_int2 (oid : UInt32) (x : Int16) :
   show decodeValue oid 0 (some (toString x).toUTF8) = .ok x
   rw [decodeValue_text]
   simp only [PgDecode.decodeText, htoInt, intInRange]
-  rw [if_pos (by
+  rw [ite_eq_left (by
     simp only [Bool.and_eq_true, decide_eq_true_eq]
     exact ⟨by omega, by omega⟩)]
   simp [Int16.ofInt_toInt]
@@ -995,7 +995,7 @@ theorem decode_encode_int4 (oid : UInt32) (x : Int32) :
   show decodeValue oid 0 (some (toString x).toUTF8) = .ok x
   rw [decodeValue_text]
   simp only [PgDecode.decodeText, htoInt, intInRange]
-  rw [if_pos (by
+  rw [ite_eq_left (by
     simp only [Bool.and_eq_true, decide_eq_true_eq]
     exact ⟨by omega, by omega⟩)]
   simp [Int32.ofInt_toInt]
@@ -1012,7 +1012,7 @@ theorem decode_encode_int8 (oid : UInt32) (x : Int64) :
   show decodeValue oid 0 (some (toString x).toUTF8) = .ok x
   rw [decodeValue_text]
   simp only [PgDecode.decodeText, htoInt, intInRange]
-  rw [if_pos (by
+  rw [ite_eq_left (by
     simp only [Bool.and_eq_true, decide_eq_true_eq]
     exact ⟨by omega, by omega⟩)]
   simp [Int64.ofInt_toInt]
@@ -1049,7 +1049,7 @@ theorem decode_encode_bytea (oid : UInt32) (b : ByteArray) :
       .ok b := by
   show decodeValue oid 1 (some b) = .ok b
   rw [decodeValue]
-  rw [if_pos (by decide)]
+  rw [ite_eq_left (by decide)]
   rfl
 
 /-!
@@ -1168,7 +1168,7 @@ theorem decode_encode_binaryInt2 (x : Int16) :
       (PgEncode.format BinaryInt16) (PgEncode.encode (binaryInt16 x)) = .ok x := by
   show decodeValue Oid.int2 1
     (some (Protocol.putUInt16 ByteArray.empty x.toUInt16)) = .ok x
-  rw [decodeValue, if_pos (by decide)]
+  rw [decodeValue, ite_eq_left (by decide)]
   simp only [PgDecode.decodeBinary, Protocol.size_putUInt16, ByteArray.size_empty,
     Nat.zero_add, rdInt16_putUInt16]
 
@@ -1178,7 +1178,7 @@ theorem decode_encode_binaryInt4 (x : Int32) :
       (PgEncode.format BinaryInt32) (PgEncode.encode (binaryInt32 x)) = .ok x := by
   show decodeValue Oid.int4 1
     (some (Protocol.putInt32 ByteArray.empty x)) = .ok x
-  rw [decodeValue, if_pos (by decide)]
+  rw [decodeValue, ite_eq_left (by decide)]
   simp only [PgDecode.decodeBinary, Protocol.size_putInt32, ByteArray.size_empty,
     Nat.zero_add, rdInt32_putInt32]
 
@@ -1187,7 +1187,7 @@ theorem decode_encode_binaryInt8 (x : Int64) :
     decodeValue (α := Int64) (PgEncode.typeOid BinaryInt64)
       (PgEncode.format BinaryInt64) (PgEncode.encode (binaryInt64 x)) = .ok x := by
   show decodeValue Oid.int8 1 (some (putInt64BE x)) = .ok x
-  rw [decodeValue, if_pos (by decide)]
+  rw [decodeValue, ite_eq_left (by decide)]
   simp only [PgDecode.decodeBinary, size_putInt64BE, rdInt64_putInt64BE]
 
 /-- Every representable `interval` (fields within int32/int64 wire range)
@@ -1247,7 +1247,7 @@ theorem PgInterval.fromBinary_toBinary (m d : Int32) (u : Int64) :
     simp only [h12, Int32.toInt32_toUInt32]
     rfl
   unfold PgInterval.fromBinary
-  rw [hsize, if_pos rfl, hrd64, hrd8, hrd12]
+  rw [hsize, ite_eq_left rfl, hrd64, hrd8, hrd12]
 
 /-!
 ### Temporal text roundtrips
@@ -1283,7 +1283,7 @@ theorem month_ofInt_toNat (m : Std.Time.Month.Ordinal) :
   | ofNat k =>
     show Std.Time.Internal.Bounded.LE.ofInt (Int.ofNat k) = _
     unfold Std.Time.Internal.Bounded.LE.ofInt
-    rw [dif_pos hv]
+    rw [dite_eq_left hv]
     rfl
   | negSucc k => exact absurd hv.1 (by omega)
 
@@ -1294,7 +1294,7 @@ theorem day_ofInt_toNat (d : Std.Time.Day.Ordinal) :
   | ofNat k =>
     show Std.Time.Internal.Bounded.LE.ofInt (Int.ofNat k) = _
     unfold Std.Time.Internal.Bounded.LE.ofInt
-    rw [dif_pos hv]
+    rw [dite_eq_left hv]
     rfl
   | negSucc k => exact absurd hv.1 (by omega)
 
@@ -1308,7 +1308,7 @@ theorem parseDate_renderDate {d : PlainDate} (hyear : 0 ≤ d.year) :
   rw [dateFields_renderDate hyear]
   simp only [month_ofInt_toNat, day_ofInt_toNat, hnat]
   unfold PlainDate.ofYearMonthDay?
-  rw [dif_pos d.valid]
+  rw [dite_eq_left d.valid]
 
 theorem fracNanos_padDigits {x : Nat} (hx : x < 1000000) :
     fracNanos (String.ofList (padDigits 6 x)) = .ok (x * 1000) := by
@@ -1320,7 +1320,7 @@ theorem fracNanos_padDigits {x : Nat} (hx : x < 1000000) :
     rw [String.toList_ofList] at hto
     exact absurd (hto.trans (by rfl)) (padDigits_ne_nil 6 x)
   unfold fracNanos
-  rw [if_neg (by simp [hne]), String.toList_ofList,
+  rw [ite_eq_right (by simp [hne]), String.toList_ofList,
     show List.take 9 (padDigits 6 x ++ List.replicate 9 '0')
         = padDigits 6 x ++ List.replicate 3 '0' from by
       rw [List.take_append, hlen, List.take_of_length_le (by omega), List.take_replicate]
@@ -1349,7 +1349,7 @@ theorem hmsNanos_render {h m sec : Nat} (hh : h < 24) (hm : m < 60) (hs : sec < 
     splitOnChar_cons (not_mem_padDigits hcolon),
     splitOnChar_singleton (by rw [String.toList_ofList]; exact not_mem_padDigits hcolon)]
   simp only [parseNatField_padDigits, hf]
-  rw [if_pos (by simp only [Bool.and_eq_true, decide_eq_true_eq]; exact ⟨⟨hh, hm⟩, hs⟩)]
+  rw [ite_eq_left (by simp only [Bool.and_eq_true, decide_eq_true_eq]; exact ⟨⟨hh, hm⟩, hs⟩)]
 
 /-- **A rendered time-of-day parses back to the same nanosecond count**, at
 PostgreSQL's microsecond resolution (`time` stores microseconds, so a value
@@ -1366,7 +1366,7 @@ theorem parseTimeNanos_renderTimeNanos {n : Nat} (hlt : n < 86400000000000)
         ':' :: (padDigits 2 (n / 1000000000 / 60 % 60) ++
           ':' :: padDigits 2 (n / 1000000000 % 60)) := by
       unfold timeChars
-      rw [if_pos (by simp [hsub]), List.append_nil]
+      rw [ite_eq_left (by simp [hsub]), List.append_nil]
     have hstep := hmsNanos_render hh hm hs (frac := "") (f := 0) rfl
     unfold parseTimeNanos renderTimeNanos
     rw [hchars,
@@ -1384,7 +1384,7 @@ theorem parseTimeNanos_renderTimeNanos {n : Nat} (hlt : n < 86400000000000)
             ':' :: padDigits 2 (n / 1000000000 % 60))) ++
           '.' :: padDigits 6 (n % 1000000000 / 1000) := by
       unfold timeChars
-      rw [if_neg (by simp [hsub])]
+      rw [ite_eq_right (by simp [hsub])]
       simp [List.append_assoc]
     have hstep := hmsNanos_render hh hm hs
       (fracNanos_padDigits (x := n % 1000000000 / 1000) (by omega))
@@ -1461,7 +1461,7 @@ theorem arrayScan_quoted (src : String) : ∀ (body : List Char)
     intro acc buf any rest
     by_cases hc : (c == '"' || c == '\\') = true
     · rw [show escapeArrayChars (c :: t) = '\\' :: c :: escapeArrayChars t from by
-        rw [escapeArrayChars, if_pos hc]]
+        rw [escapeArrayChars, ite_eq_left hc]]
       rw [show ('\\' :: c :: escapeArrayChars t) ++ '"' :: rest
           = '\\' :: (c :: (escapeArrayChars t ++ '"' :: rest)) from rfl]
       rw [show arrayScan src (ArrayScan.mk acc buf true true false false any)
@@ -1477,7 +1477,7 @@ theorem arrayScan_quoted (src : String) : ∀ (body : List Char)
     · have hq : (c == '"') = false := Bool.eq_false_iff.mpr (fun h => hc (by simp [h]))
       have hb : (c == '\\') = false := Bool.eq_false_iff.mpr (fun h => hc (by simp [h]))
       rw [show escapeArrayChars (c :: t) = c :: escapeArrayChars t from by
-        rw [escapeArrayChars, if_neg hc]]
+        rw [escapeArrayChars, ite_eq_right hc]]
       rw [show (c :: escapeArrayChars t) ++ '"' :: rest
           = c :: (escapeArrayChars t ++ '"' :: rest) from rfl]
       rw [show arrayScan src (ArrayScan.mk acc buf true true false false any)
@@ -1535,9 +1535,9 @@ theorem arrayBodyChars_snoc : ∀ es : List (Option String),
 theorem trimAsciiChars_bracketed (mid : List Char) :
     trimAsciiChars ('{' :: (mid ++ ['}'])) = '{' :: (mid ++ ['}']) := by
   unfold trimAsciiChars
-  rw [List.dropWhile_cons, if_neg (by decide)]
+  rw [List.dropWhile_cons, ite_eq_right (by decide)]
   have hrev : ('{' :: (mid ++ ['}'])).reverse = '}' :: (mid.reverse ++ ['{']) := by simp
-  rw [hrev, List.dropWhile_cons, if_neg (by decide)]
+  rw [hrev, List.dropWhile_cons, ite_eq_right (by decide)]
   simp
 
 /-- Scanning the whole body of a non-empty array literal. -/
@@ -1686,7 +1686,7 @@ theorem readNumericDigits_putUInt16s : ∀ (ds : List UInt16) (pre : ByteArray)
       rw [ByteArray.append_assoc]
     rw [← hsplit] at hih
     simp only [List.length_cons, readNumericDigits, hhead,
-      if_pos (hlt d (List.mem_cons_self ..)), hih]
+      ite_eq_left (hlt d (List.mem_cons_self ..)), hih]
     exact congrArg Except.ok List.push_append_toArray
 
 /-- A field of a written 16-bit sequence, read at its own offset from the front
@@ -1767,7 +1767,7 @@ theorem PgNumeric.fromBinary_toBinary {neg : Bool} {digits : Array UInt16}
   rw [h0, h2, h4, h6]
   cases neg with
   | false =>
-    rw [if_neg (by decide : ¬((false : Bool) = true))]
+    rw [ite_eq_right (by decide : ¬((false : Bool) = true))]
     show (if (0 : UInt16).toNat == 0 || (0 : UInt16).toNat == 0x4000 then
       match readNumericDigits _ 8 (UInt16.ofNat digits.size).toInt16.toInt.toNat #[] with
       | .ok ds => Except.ok (PgNumeric.mk ((0 : UInt16).toNat == 0x4000) ds
@@ -1775,10 +1775,10 @@ theorem PgNumeric.fromBinary_toBinary {neg : Bool} {digits : Array UInt16}
           ((UInt16.ofNat dscale).toInt16.toInt.toNat) none)
       | .error e => .error e
     else .error s!"bad numeric sign {(0 : UInt16).toNat}") = _
-    rw [if_pos (by decide), hcnt, hdig, hwt, hsc]
+    rw [ite_eq_left (by decide), hcnt, hdig, hwt, hsc]
     rfl
   | true =>
-    rw [if_pos rfl]
+    rw [ite_eq_left rfl]
     show (if (0x4000 : UInt16).toNat == 0 || (0x4000 : UInt16).toNat == 0x4000 then
       match readNumericDigits _ 8 (UInt16.ofNat digits.size).toInt16.toInt.toNat #[] with
       | .ok ds => Except.ok (PgNumeric.mk ((0x4000 : UInt16).toNat == 0x4000) ds
@@ -1786,7 +1786,7 @@ theorem PgNumeric.fromBinary_toBinary {neg : Bool} {digits : Array UInt16}
           ((UInt16.ofNat dscale).toInt16.toInt.toNat) none)
       | .error e => .error e
     else .error s!"bad numeric sign {(0x4000 : UInt16).toNat}") = _
-    rw [if_pos (by decide), hcnt, hdig, hwt, hsc]
+    rw [ite_eq_left (by decide), hcnt, hdig, hwt, hsc]
     rfl
 
 /-- Reading a written four-word header back, word by word. -/
@@ -1870,13 +1870,13 @@ theorem timeMagnitude_timeBody (orig : String) (us : Nat) :
     timeMagnitude orig (timeBody us) = .ok (Int.ofNat us) := by
   unfold timeMagnitude timeBody
   by_cases hf : us % 1000000 = 0
-  · rw [if_pos hf, List.append_nil,
+  · rw [ite_eq_left hf, List.append_nil,
       List.splitOn_eq_singleton (not_mem_hmsChars (by decide) (by decide) us)]
     show hmsMicros orig (hmsChars us) 0 = _
     rw [hmsMicros_hmsChars]
     congr 1
     exact congrArg Int.ofNat (by omega)
-  · rw [if_neg hf, splitOn_two (not_mem_hmsChars (by decide) (by decide) us)
+  · rw [ite_eq_right hf, splitOn_two (not_mem_hmsChars (by decide) (by decide) us)
       (not_mem_padDigits (by decide))]
     show (match fracMicros (padDigits 6 (us % 1000000)) with
       | some v => hmsMicros orig (hmsChars us) v
@@ -2030,11 +2030,11 @@ private theorem timeChars_ne_nil (v : Int) : timeChars v ≠ [] := by
 theorem intOfChars_intChars (v : Int) : intOfChars (intChars v) = some v := by
   unfold intChars
   by_cases hv : v < 0
-  · rw [if_pos hv]
-    simp only [intOfChars, beq_self_eq_true, if_true, natOfDigitsFull_natDigits,
+  · rw [ite_eq_left hv]
+    simp only [intOfChars, beq_self_eq_true, ite_true, natOfDigitsFull_natDigits,
       Option.map_some, Option.some.injEq, Int.ofNat_eq_natCast]
     omega
-  · rw [if_neg hv]
+  · rw [ite_eq_right hv]
     cases hn : natDigits v.natAbs with
     | nil => exact absurd hn (natDigits_ne_nil _)
     | cons a b =>
@@ -2050,11 +2050,11 @@ theorem parseTime_timeChars (orig : String) (v : Int) :
     parseTime orig (timeChars v) = .ok v := by
   unfold timeChars
   by_cases hv : v < 0
-  · rw [if_pos hv]
-    simp only [List.cons_append, List.nil_append, parseTime, beq_self_eq_true, if_true,
+  · rw [ite_eq_left hv]
+    simp only [List.cons_append, List.nil_append, parseTime, beq_self_eq_true, ite_true,
       timeMagnitude_timeBody, Except.map, Except.ok.injEq, Int.ofNat_eq_natCast]
     omega
-  · rw [if_neg hv, List.nil_append]
+  · rw [ite_eq_right hv, List.nil_append]
     cases hb : timeBody v.natAbs with
     | nil => exact absurd hb (timeBody_ne_nil _)
     | cons a b =>
@@ -2080,7 +2080,7 @@ private theorem step_num (orig : String) (iv : PgInterval) (v : Int)
     step orig iv none (intChars v :: rest) = step orig iv (some v) rest := by
   simp only [step,
     contains_false_of_not_mem (not_mem_intChars (sep := ':') (by decide) (by decide) v),
-    Bool.false_eq_true, if_false, intOfChars_intChars]
+    Bool.false_eq_true, ite_false, intOfChars_intChars]
 
 private theorem step_mons (orig : String) (iv : PgInterval) (n : Int)
     (rest : List (List Char)) :
@@ -2094,7 +2094,7 @@ private theorem step_days (orig : String) (iv : PgInterval) (n : Int)
 
 private theorem step_time (orig : String) (iv : PgInterval) (v : Int) :
     step orig iv none [timeChars v] = .ok { iv with micros := iv.micros + v } := by
-  simp only [step, List.contains_iff_mem, colon_mem_timeChars, if_true,
+  simp only [step, List.contains_iff_mem, colon_mem_timeChars, ite_true,
     Option.isNone_none, parseTime_timeChars]
 
 private theorem mem_tokens (iv : PgInterval) : ∀ t ∈ iv.tokens,
@@ -2155,11 +2155,11 @@ private theorem tokens_list_ne_nil (iv : PgInterval) : iv.tokens ≠ [] := by
   unfold tokens
   by_cases hm : iv.months = 0
   · by_cases hd : iv.days = 0
-    · rw [if_pos hm, if_pos hd, if_neg (by simp [hm, hd])]
+    · rw [ite_eq_left hm, ite_eq_left hd, ite_eq_right (by simp [hm, hd])]
       simp
-    · rw [if_pos hm, if_neg hd]
+    · rw [ite_eq_left hm, ite_eq_right hd]
       simp
-  · rw [if_neg hm]
+  · rw [ite_eq_right hm]
     simp
 
 -- One uniform rewrite set for all eight shapes of the token list; which of the
@@ -2170,35 +2170,35 @@ private theorem step_tokens (orig : String) (iv : PgInterval) :
   obtain ⟨mo, dy, us⟩ := iv
   unfold tokens
   by_cases hm : mo = 0 <;> by_cases hd : dy = 0 <;> by_cases hu : us = 0
-  · rw [if_pos hm, if_pos hd, if_neg (by simp [hm, hd])]
+  · rw [ite_eq_left hm, ite_eq_left hd, ite_eq_right (by simp [hm, hd])]
     simp only [List.nil_append, List.append_nil, List.cons_append, step_num,
       step_mons, step_days, step_time, step_nil]
     simp [hm, hd, hu]
-  · rw [if_pos hm, if_pos hd, if_neg (by simp [hm, hd])]
+  · rw [ite_eq_left hm, ite_eq_left hd, ite_eq_right (by simp [hm, hd])]
     simp only [List.nil_append, List.append_nil, List.cons_append, step_num,
       step_mons, step_days, step_time, step_nil]
     simp [hm, hd, hu]
-  · rw [if_pos hm, if_neg hd, if_pos (by exact ⟨hu, by simp [hd]⟩)]
+  · rw [ite_eq_left hm, ite_eq_right hd, ite_eq_left (by exact ⟨hu, by simp [hd]⟩)]
     simp only [List.nil_append, List.append_nil, List.cons_append, step_num,
       step_mons, step_days, step_time, step_nil]
     simp [hm, hd, hu]
-  · rw [if_pos hm, if_neg hd, if_neg (by simp [hu])]
+  · rw [ite_eq_left hm, ite_eq_right hd, ite_eq_right (by simp [hu])]
     simp only [List.nil_append, List.append_nil, List.cons_append, step_num,
       step_mons, step_days, step_time, step_nil]
     simp [hm, hd, hu]
-  · rw [if_neg hm, if_pos hd, if_pos (by exact ⟨hu, by simp [hm]⟩)]
+  · rw [ite_eq_right hm, ite_eq_left hd, ite_eq_left (by exact ⟨hu, by simp [hm]⟩)]
     simp only [List.nil_append, List.append_nil, List.cons_append, step_num,
       step_mons, step_days, step_time, step_nil]
     simp [hm, hd, hu]
-  · rw [if_neg hm, if_pos hd, if_neg (by simp [hu])]
+  · rw [ite_eq_right hm, ite_eq_left hd, ite_eq_right (by simp [hu])]
     simp only [List.nil_append, List.append_nil, List.cons_append, step_num,
       step_mons, step_days, step_time, step_nil]
     simp [hm, hd, hu]
-  · rw [if_neg hm, if_neg hd, if_pos (by exact ⟨hu, by simp [hm]⟩)]
+  · rw [ite_eq_right hm, ite_eq_right hd, ite_eq_left (by exact ⟨hu, by simp [hm]⟩)]
     simp only [List.nil_append, List.append_nil, List.cons_append, step_num,
       step_mons, step_days, step_time, step_nil]
     simp [hm, hd, hu]
-  · rw [if_neg hm, if_neg hd, if_neg (by simp [hu])]
+  · rw [ite_eq_right hm, ite_eq_right hd, ite_eq_right (by simp [hu])]
     simp only [List.nil_append, List.append_nil, List.cons_append, step_num,
       step_mons, step_days, step_time, step_nil]
     simp [hm, hd, hu]
@@ -2257,11 +2257,11 @@ private theorem digitChar_mod (v : Nat) : digitChar (v % 10) = digitChar v := by
   omega
 
 private theorem natDigits_lt (v : Nat) (h : v < 10) : natDigits v = [digitChar v] := by
-  rw [natDigits, if_pos h]
+  rw [natDigits, ite_eq_left h]
 
 private theorem natDigits_ge (v : Nat) (h : ¬ v < 10) :
     natDigits v = natDigits (v / 10) ++ [digitChar v] := by
-  rw [natDigits, if_neg h, digitChar_mod]
+  rw [natDigits, ite_eq_right h, digitChar_mod]
 
 theorem digits4_eq_padDigits {v : Nat} (h : v < 10000) : digits4 v = padDigits 4 v := by
   unfold digits4 padDigits
@@ -2319,20 +2319,20 @@ theorem group4_flatMap : ∀ (ds : List Nat), (∀ d ∈ ds, d < 10000) →
 -- ── the group list ────────────────────────────────────────────────────────
 
 private theorem digitAt_neg {n : PgNumeric} {i : Int} (h : i < 0) : n.digitAt i = 0 := by
-  unfold digitAt; rw [if_pos h]
+  unfold digitAt; rw [ite_eq_left h]
 
 private theorem digitAt_ge {n : PgNumeric} {i : Int} (h : (n.digits.size : Int) ≤ i) :
     n.digitAt i = 0 := by
   unfold digitAt
   by_cases hn : i < 0
-  · rw [if_pos hn]
-  · rw [if_neg hn, Array.getElem?_eq_none (by omega)]
+  · rw [ite_eq_left hn]
+  · rw [ite_eq_right hn, Array.getElem?_eq_none (by omega)]
     rfl
 
 private theorem digitAt_lt {n : PgNumeric} {s : Nat} (h : s < n.digits.size) :
     n.digitAt (s : Int) = (n.digits[s]'h).toNat := by
   unfold digitAt
-  rw [if_neg (by omega), Array.getElem?_eq_getElem (by omega)]
+  rw [ite_eq_right (by omega), Array.getElem?_eq_getElem (by omega)]
   rfl
 
 theorem groupList_length {n : PgNumeric} : ∀ (k : Nat) (s : Int),
@@ -2529,7 +2529,7 @@ private theorem dropLeadZeros_replicate : ∀ (p : Nat) (l : List UInt16),
     rw [List.replicate_succ, List.cons_append]
     show (if ((0 : UInt16) == 0) = true then dropLeadZeros (List.replicate j 0 ++ l)
       else _) = _
-    simp only [beq_self_eq_true, if_true, ih l]
+    simp only [beq_self_eq_true, ite_true, ih l]
 
 private theorem dropLeadZeros_replicate_nil (p : Nat) :
     dropLeadZeros (List.replicate p 0) = [] := by
@@ -2539,7 +2539,7 @@ private theorem dropLeadZeros_replicate_nil (p : Nat) :
 private theorem dropLeadZeros_cons {d : UInt16} (h : d ≠ 0) (rest : List UInt16) :
     dropLeadZeros (d :: rest) = d :: rest := by
   show (if d == 0 then _ else d :: rest) = _
-  rw [if_neg (by simpa using h)]
+  rw [ite_eq_right (by simpa using h)]
 
 private theorem dropTrailZeros_replicate (l : List UInt16) (q : Nat) :
     dropTrailZeros (l ++ List.replicate q 0) = dropTrailZeros l := by
@@ -2827,11 +2827,11 @@ private theorem dot_not_mem_fracChars {n : PgNumeric} {k : Nat} :
 
 private theorem all_digits_intChars {n : PgNumeric} (hall : ∀ i, n.digitAt i < 10000) :
     n.intChars.all isAsciiDigit = true :=
-  List.all_eq_true.mpr (fun c hc => digits_of_mem_intChars hall hc)
+  List.all_eq_true.mpr (fun _ hc => digits_of_mem_intChars hall hc)
 
 private theorem all_digits_fracChars {n : PgNumeric} {k : Nat} :
     (n.fracChars k).all isAsciiDigit = true :=
-  List.all_eq_true.mpr (fun c hc => digits_of_mem_fracChars hc)
+  List.all_eq_true.mpr (fun _ hc => digits_of_mem_fracChars hc)
 
 private theorem if_isEmpty_intChars {n : PgNumeric} :
     (if n.intChars.isEmpty then ['0'] else n.intChars) = n.intChars := by
@@ -2844,20 +2844,20 @@ private theorem ofSigned_body {n : PgNumeric} (hc : Canonical n) (orig : String)
       (if n.dscale = 0 then [] else '.' :: n.fracChars n.dscale)) = .ok n := by
   unfold ofSigned
   by_cases hd : n.dscale = 0
-  · rw [if_pos hd, List.append_nil,
+  · rw [ite_eq_left hd, List.append_nil,
       List.splitOn_eq_singleton (dot_not_mem_intChars hc.inRange)]
     show ofParts orig n.neg n.intChars [] = _
     unfold ofParts
-    rw [if_pos (by rw [if_isEmpty_intChars, all_digits_intChars hc.inRange]; rfl),
+    rw [ite_eq_left (by rw [if_isEmpty_intChars, all_digits_intChars hc.inRange]; rfl),
       if_isEmpty_intChars,
       show ([] : List Char) = n.fracChars n.dscale from by rw [hd]; rfl,
       ofDigitChars_chars hc]
-  · rw [if_neg hd, List.splitOn_append_cons_self_of_not_mem
+  · rw [ite_eq_right hd, List.splitOn_append_cons_self_of_not_mem
       (dot_not_mem_intChars hc.inRange),
       List.splitOn_eq_singleton (dot_not_mem_fracChars (n := n) (k := n.dscale))]
     show ofParts orig n.neg n.intChars (n.fracChars n.dscale) = _
     unfold ofParts
-    rw [if_pos (by
+    rw [ite_eq_left (by
       rw [if_isEmpty_intChars, all_digits_intChars hc.inRange,
         all_digits_fracChars (n := n) (k := n.dscale)]
       rfl),
@@ -2886,12 +2886,12 @@ theorem fromString_toString {n : PgNumeric} (hc : Canonical n) :
   unfold chars
   cases hneg : n.neg with
   | true =>
-    rw [if_pos rfl]
+    rw [ite_eq_left rfl]
     show ofDecimalChars _ ('-' :: (n.intChars ++ _)) = _
-    simp only [ofDecimalChars, beq_self_eq_true, if_true]
+    simp only [ofDecimalChars, beq_self_eq_true, ite_true]
     exact ofSigned_body' hc _ true hneg.symm
   | false =>
-    rw [if_neg (by simp), List.nil_append]
+    rw [ite_eq_right (by simp), List.nil_append]
     cases hi : n.intChars with
     | nil => exact absurd hi intChars_ne_nil
     | cons c t =>
