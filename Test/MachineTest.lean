@@ -278,6 +278,8 @@ def main : IO Unit := do
   expectSubmitError s1 (.parse "st2" "SELECT 1") .rejectedAborted "parse while aborted"
   expectSubmitError s1 (.execute "") .rejectedAborted "execute while aborted"
   expectSubmitError s1 (.simpleQuery "SELECT 1") .rejectedAborted "simple query while aborted"
+  expectStepError s1 (errorResponse "PANIC" "XX000" "aborting") .serverFatal
+    "PANIC during Flush recovery"
   let s1 ← okSubmit s1 .sync "sync clears abort"
   let s1 ← okFeed s1 (readyForQuery 'I') "ready after sync"
   expect s1.isQuiescent "quiescent after abort recovery"
@@ -335,8 +337,26 @@ def main : IO Unit := do
     "COPY gate inspected a consumed queue prefix"
 
   -- fatal taxonomy
-  expectStepError s (errorResponse "FATAL" "57P01" "shutting down") .serverFatal
-    "unsolicited error while quiescent"
+  let fatal := errorResponse "FATAL" "57P01" "shutting down"
+  expectStepError s fatal .serverFatal "unsolicited error while quiescent"
+  expectStepError queryState fatal .serverFatal "FATAL during simple query"
+  for severity in #["FATAL", "PANIC"] do
+    let localized := errorResponseFields #[('S', "localized"), ('V', severity)]
+    expectStepError parseState localized .serverFatal s!"nonlocalized {severity} during Parse"
+  let recoverable := errorResponseFields #[('S', "FATAL"), ('V', "ERROR")]
+  let recovered ← okFeed queryState (recoverable ++ readyForQuery 'I') "V overrides S"
+  expect recovered.isQuiescent "nonlocalized ERROR did not recover"
+
+  -- A single chunk may retire one caller and then poison the next caller.
+  let pipelined ← okSubmit queryState (.simpleQuery "SELECT next") "queue second query"
+  let success := commandComplete "SELECT 1" ++ readyForQuery 'I'
+  match Machine.feedSpansWithPrefix pipelined (success ++ fatal ++ readyForQuery 'I') with
+  | .error (.serverFatal fields, events) =>
+    expect (fields.sqlState? == some "57P01" && fields.message? == some "shutting down")
+      "lost fatal server fields"
+    expect (events.map SpanEvent.materialize == #[.commandComplete "SELECT 1", .ready .idle])
+      "completed prefix changed on coalesced FATAL"
+  | _ => throw (IO.userError "coalesced FATAL did not end the session")
   let (f0, _) := Machine.start testConfig
   expectStepError f0 (errorResponse "FATAL" "28P01" "password authentication failed")
     .serverFatal "auth rejection"

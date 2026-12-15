@@ -36,14 +36,14 @@ lean_library(
 #   * No constant anywhere under `Pg` reaches `sorryAx`.
 #   * The only axioms in scope are the standard three enumerated in
 #     //:assurance.bzl.
-#   * The bounded ASCII CString scan is the sole first-party extern. Exact
-#     mode pins its symbol and native targets along with the TLS dependency's
+#   * Exact mode pins the bounded ASCII CString scan and TCP abort helper,
+#     their symbols and native targets along with the TLS dependency's
 #     HACL*/Vale, BearSSL, Fiat-Crypto, and mlkem-native targets. pg-lean's
 #     own crypto is pure Lean.
 #   * Four cooperative socket/channel loops are intentionally partial. Exact
 #     mode pins their normalized names; no theorem mentions them — the sans-IO
 #     machine under the Async shell is what the laws are about.
-#   * `unsafe constants: none`, `opaque constants: none`.
+#   * `unsafe constants: none`, one opaque OS binding for TCP abort.
 #
 # The principal theorems are the connection-level ones the per-library targets
 # do not carry: the TLS policy table, the trust-store gate, and URI parsing.
@@ -126,13 +126,15 @@ lean_assurance_test(
         "Pg.Connection.Pg.recvTransport",
         "Pg.Connection.Pg.writerLoop",
     ],
-    expected_opaque_constants = [],
+    expected_opaque_constants = ["Pg.Connection.Pg.tcpAbortAction"],
     expected_implemented_by = {
         "Pg.Protocol.Frontend.bind": "Pg.Protocol.Frontend.bindCandidate",
         "Pg.Protocol.Machine.submitAll": "Pg.Protocol.Machine.submitAllCandidate",
         "Pg.Protocol.Machine.submitUnnamedPrepared": "Pg.Protocol.Machine.submitUnnamedPreparedCandidate",
     },
-    expected_extern_declarations = PG_CSTRING_EXTERNS,
+    expected_extern_declarations = PG_CSTRING_EXTERNS | {
+        "Pg.Connection.Pg.tcpAbortAction": "all:standard:pg_lean_tcp_abort_action",
+    },
     expected_native_targets = PG_CSTRING_NATIVE_TARGETS + [
         "@tls13-lean++_repo_rules+bearssl//:aes_gcm",
         "@tls13-lean++_repo_rules+fiat_crypto//:fiat_nist",

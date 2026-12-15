@@ -37,6 +37,12 @@ def find? (e : ErrorFields) (code : Char) : Option String :=
 def severity? (e : ErrorFields) : Option String := e.find? 'S'
 /-- Nonlocalized severity (always ERROR/FATAL/PANIC/WARNING/...). -/
 def severityCode? (e : ErrorFields) : Option String := e.find? 'V'
+/-- FATAL and PANIC end the session. Older servers omit the nonlocalized
+severity, so consult the localized field only when V is absent. -/
+def isTerminal (e : ErrorFields) : Bool :=
+  match e.severityCode? <|> e.severity? with
+  | some "FATAL" | some "PANIC" => true
+  | _ => false
 /-- SQLSTATE, e.g. "42P01". -/
 def sqlState? (e : ErrorFields) : Option String := e.find? 'C'
 def message? (e : ErrorFields) : Option String := e.find? 'M'

@@ -148,7 +148,8 @@ structure ConnectConfig where
   user : String := ""
   password : Option String := none
   database : Option String := none
-  /-- Extra startup parameters (application_name, search_path, ...). -/
+  /-- Extra server startup parameters (application_name, search_path, ...).
+  Client-only options are rejected before connecting. -/
   parameters : Array (String × String) := #[]
   requestedVersion : Protocol.Machine.ProtocolVersion := .v3_0
   /-- TLS negotiation policy. Plaintext remains the default for backwards
@@ -174,6 +175,15 @@ structure ConnectConfig where
   deriving Repr, Inhabited
 
 namespace ConnectConfig
+
+/-- Validate hand-built configurations as well as parsed URIs. In particular
+an embedded NUL could turn one startup value into extra wire parameters. -/
+def validateStartupParameters (cfg : ConnectConfig) : Except String Unit := do
+  if cfg.user.contains '\x00' || cfg.database.any (·.contains '\x00') then
+    throw "invalid startup user or database"
+  for (key, value) in cfg.parameters do
+    unless Protocol.Machine.validStartupKey key && !value.contains '\x00' do
+      throw "invalid or client-only startup parameter"
 
 /-!
 ### Provable string surgery
@@ -313,14 +323,16 @@ set — every delimiter, and every byte of a non-ASCII character — becomes
 def percentEncode (s : String) : String :=
   String.ofList (asciiChars (percentEncodeBytes s.toUTF8.data.toList))
 
+-- An invalid port can be a password in a URI missing `@host`. Never echo
+-- the offending text, including values and malformed fields in the query.
 private def parsePort (s : String) : Except String UInt16 :=
   match s.toNat? with
-  | none => .error s!"invalid port {s}"
+  | none => .error "invalid port"
   | some n =>
-    if 0 < n && n ≤ 65535 then .ok (UInt16.ofNat n) else .error s!"invalid port {s}"
+    if 0 < n && n ≤ 65535 then .ok (UInt16.ofNat n) else .error "invalid port"
 
-/-- Interpret one `key=value` query parameter. Reject unsupported client-only
-security options before unrecognized keys become startup parameters.
+/-- Interpret one `key=value` query parameter. Reject unsupported libpq
+options before unrecognized keys become startup parameters.
 `applyQueryParam_unknown` proves the latter cannot disturb a recognized
 setting. -/
 def applyQueryParam (cfg : ConnectConfig) (key value : String) :
@@ -337,18 +349,13 @@ def applyQueryParam (cfg : ConnectConfig) (key value : String) :
   | "sslkey" => pure { cfg with sslKey := some (value : System.FilePath) }
   | "sslcertmode" =>
     throw "sslcertmode is not supported (client certificates require sslmode=verify-full)"
-  | "sslpassword" => throw "sslpassword is not supported"
   | "sslcrl" | "sslcrldir" =>
     throw s!"{key} is not supported (CRL revocation checking is not implemented)"
-  | "sslsni" | "sslcompression" | "sslminprotocolversion" | "sslmaxprotocolversion"
-  | "ssl_min_protocol_version" | "ssl_max_protocol_version"
-  | "passfile" | "krbsrvname" | "gsslib" | "gssencmode" | "requirepeer" =>
-    throw s!"{key} is not supported"
   | "sslnegotiation" =>
     match value with
     | "postgres" => pure { cfg with sslNegotiation := .postgres }
     | "direct" => pure { cfg with sslNegotiation := .direct }
-    | _ => throw s!"unknown sslnegotiation {value} (postgres or direct)"
+    | _ => throw "unknown sslnegotiation (postgres or direct)"
   | "sslmode" =>
     match value with
     | "disable" => pure { cfg with sslMode := .disable }
@@ -357,22 +364,31 @@ def applyQueryParam (cfg : ConnectConfig) (key value : String) :
     | "require" => pure { cfg with sslMode := .require }
     | "verify-ca" => pure { cfg with sslMode := .verifyCa }
     | "verify-full" => pure { cfg with sslMode := .verifyFull }
-    | _ => throw s!"unknown sslmode {value} (disable, allow, prefer, require, verify-ca, or verify-full)"
+    | _ => throw "unknown sslmode (disable, allow, prefer, require, verify-ca, or verify-full)"
   | "channel_binding" =>
     match value with
     | "prefer" => pure { cfg with channelBinding := .prefer }
     | "require" => pure { cfg with channelBinding := .require }
     | "disable" => pure { cfg with channelBinding := .disable }
-    | _ => throw s!"unknown channel_binding {value} (prefer, require, or disable)"
+    | _ => throw "unknown channel_binding (prefer, require, or disable)"
   | "connect_timeout" => do
-    let some secs := value.toNat? | throw s!"bad connect_timeout {value}"
+    let some secs := value.toNat? | throw "bad connect_timeout"
     pure { cfg with connectTimeoutMs := secs * 1000 }
   | "protocol" =>
     match value with
     | "3.0" => pure { cfg with requestedVersion := .v3_0 }
     | "3.2" => pure { cfg with requestedVersion := .v3_2 }
-    | _ => throw s!"unknown protocol version {value} (3.0 or 3.2)"
-  | _ => pure { cfg with parameters := cfg.parameters.push (key, value) }
+    | _ => throw "unknown protocol version (3.0 or 3.2)"
+  | _ =>
+    -- In a URI this controls the client socket. The server GUC must be set explicitly.
+    if Protocol.Machine.normalizedClientKey key == "tcp_user_timeout" then
+      throw "tcp_user_timeout is not supported"
+    else if Protocol.Machine.validStartupKey key then
+      pure { cfg with parameters := cfg.parameters.push (key, value) }
+    else if Protocol.Machine.clientOnlyKey key then
+      throw s!"{Protocol.Machine.normalizedClientKey key} is not supported"
+    else
+      throw "invalid startup parameter name"
 
 /-- The `user[:password]` part of the authority. -/
 def applyUserInfo (cfg : ConnectConfig) (userinfo : String) : ConnectConfig :=
@@ -387,7 +403,9 @@ def applyHostPort (cfg : ConnectConfig) (hostport : String) :
   if hostport.startsWith "[" then
     .error "IPv6 bracket literals are not supported"
   else
-    match splitLastChar ':' hostport with
+    -- A second colon is invalid here. Keep it in the port so that a
+    -- misplaced password cannot become part of the host passed to DNS.
+    match splitFirstChar ':' hostport with
     | some (h, p) =>
       match parsePort p with
       | .error e => .error e
@@ -413,7 +431,7 @@ def applyQueryPairs (cfg : ConnectConfig) : List String → Except String Connec
         match applyQueryParam cfg (percentDecode k) (percentDecode v) with
         | .error e => .error e
         | .ok cfg' => applyQueryPairs cfg' rest
-      | none => .error s!"malformed query parameter {field}"
+      | none => .error "malformed query parameter"
 
 /-- Apply the query string (when present) and enforce that a user was given. -/
 private def finishUri (r : Except String ConnectConfig) (query? : Option String) :
@@ -462,9 +480,8 @@ Subset of libpq's syntax: single host, no IPv6 bracket literals, no unix
 sockets. Supported query keys include user, password, dbname, host, port, sslmode
 (disable/allow/prefer/require/verify-ca/verify-full), sslnegotiation
 (postgres/direct), sslrootcert, sslcert, sslkey, channel_binding
-(prefer/require/disable), connect_timeout and protocol. Unsupported client
-security options recognized by `applyQueryParam` fail the parse. Unknown
-keys become startup parameters.
+(prefer/require/disable), connect_timeout and protocol. Unsupported libpq
+options fail the parse. Unknown keys become startup parameters.
 
 Written as a chain of small pure `match`es over the split helpers above (not a
 `do` block with `let mut`) so `parseUri_renderUri` can evaluate it. -/
@@ -954,8 +971,8 @@ private theorem applyHostPort_render {cfg base : ConnectConfig}
       ite_eq_right (by rw [not_startsWith_bracket ha]; exact Bool.false_ne_true),
       show (a :: (rest ++ ':' :: (Nat.repr cfg.port.toNat).toList))
         = (a :: rest) ++ ':' :: (Nat.repr cfg.port.toNat).toList from rfl,
-      splitLastChar_ofList
-        (ne_of_uriSafe (uriSafeChar_repr cfg.port.toNat) (by decide))]
+      splitFirstChar_ofList
+        (ne_of_uriSafe (by rw [← hl]; exact hhostsafe) (by decide))]
     simp only [parsePort_render hpos hmax, hne, Bool.false_eq_true, ite_false]
     rw [← hl, String.ofList_toList, UInt16.ofNat_toNat]
 
@@ -1049,13 +1066,10 @@ startup parameter. -/
   key == "user" || key == "password" || key == "dbname" || key == "host" ||
     key == "port" || key == "sslrootcert" || key == "sslmode" ||
     key == "sslnegotiation" || key == "sslcert" || key == "sslkey" ||
-    key == "sslcertmode" || key == "sslpassword" || key == "sslcrl" || key == "sslcrldir" ||
-    key == "sslsni" || key == "sslcompression" ||
-    key == "sslminprotocolversion" || key == "sslmaxprotocolversion" ||
-    key == "ssl_min_protocol_version" || key == "ssl_max_protocol_version" ||
-    key == "passfile" || key == "krbsrvname" || key == "gsslib" ||
-    key == "gssencmode" || key == "requirepeer" ||
-    key == "channel_binding" || key == "connect_timeout" || key == "protocol"
+    key == "sslcertmode" || key == "sslcrl" || key == "sslcrldir" ||
+    key == "channel_binding" || key == "connect_timeout" || key == "protocol" ||
+    Protocol.Machine.normalizedClientKey key == "tcp_user_timeout" ||
+    !Protocol.Machine.validStartupKey key
 
 /-- **Unknown keys are inert**: an unrecognized query parameter is accepted
 unconditionally and only appends to `parameters` — no recognized field can be

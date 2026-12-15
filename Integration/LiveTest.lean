@@ -434,13 +434,16 @@ def errorFieldCompleteness (ctx : Ctx) : Async (Option String) := do
   pure r
 
 def noticeDelivery (ctx : Ctx) : Async (Option String) := do
-  let collected ← IO.mkRef (#[] : Array String)
-  let conn ← connectUri ctx.url (onNotice := fun fields =>
-    collected.modify (·.push (fields.message?.getD "")))
+  let delivered : Std.Channel Unit ← Std.Channel.new
+  let conn ← connectUri ctx.url (onNotice := fun fields => do
+    if fields.message? == some "pg-lean says hi" then
+      discard <| delivered.trySend ())
   let _ ← ok! (← conn.exec "DO $$ BEGIN RAISE NOTICE 'pg-lean says hi'; END $$")
   conn.close
-  expectIs ((← collected.get).contains "pg-lean says hi")
-    s!"notices {repr (← collected.get)}"
+  -- A callback can itself call close, so close cannot join its worker.
+  Selectable.one #[
+    .case delivered.recvSelector (fun _ => pure none),
+    .case (← Selector.sleep 5000) (fun _ => pure (some "notice delivery timed out"))]
 
 def simpleShapes (ctx : Ctx) : Async (Option String) := do
   let conn ← connectUri ctx.url
@@ -834,7 +837,7 @@ def runChecklist : Async UInt32 := do
       return 2
   let ctx : Ctx := { url, failures := ← IO.mkRef 0 }
   let probe ← connectUri url
-  IO.println s!"live checklist against {url} (server {(← probe.parameter? "server_version").getD "?"})"
+  IO.println s!"live checklist (server {(← probe.parameter? "server_version").getD "?"})"
   probe.close
   item ctx "transport.sslmode" (transportSecurity ctx.url)
   item ctx "simple.shapes" (simpleShapes ctx)

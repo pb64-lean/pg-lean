@@ -44,6 +44,7 @@ def sqlState? : Error → Option String
 
 private def chainFailureCategory : TLS13.X509.Chain.Failure → String
   | .unknownIssuer _ => "unknown issuer"
+  | .unsupportedVersion => "unsupported certificate version"
   | .notYetValid .. => "not yet valid"
   | .expired .. => "expired"
   | .badSignature .. => "bad signature"

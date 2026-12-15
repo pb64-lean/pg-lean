@@ -392,6 +392,49 @@ def mkServer : IO (TCP.Socket.Server × UInt16) := do
   | .v4 sa => pure (server, sa.port)
   | .v6 _ => throw (IO.userError "unexpected v6 loopback")
 
+/-- Withhold ReadyForQuery until a notice handler has started closing the
+connection. Only the reader can drain the query that close is waiting on. -/
+private def noticeCloseChecks : IO Unit := do
+  let (server, port) ← mkServer
+  let closing : IO.Promise Unit ← IO.Promise.new
+  let finished : Std.Channel String ← Std.Channel.new
+  let peer ← IO.asTask do
+    let client ← server.accept.block
+    discard <| readStartup client
+    let sc ← ServerConn.mk' client
+    send client (authOk ++ readyForQuery 'I')
+    expect ((← readTagged sc) == 81) "notice server expected Query"
+    send client (noticeResponse "NOTICE" "00000" "first" ++
+      noticeResponse "NOTICE" "00000" "second")
+    runAsync (await closing)
+    send client (commandComplete "SELECT 1" ++ readyForQuery 'I')
+    expect ((← readTagged sc) == 88) "notice server expected Terminate"
+    client.shutdown.block
+  let target ← IO.mkRef (none : Option Connection)
+  let onNotice : ErrorFields → IO Unit := fun fields => do
+    if fields.message? == some "first" then
+      let some conn ← target.swap none | throw (IO.userError "missing notice target")
+      let close ← Async.toIO conn.close
+      expect (← conn.state.atomically (do pure ((← get).life == .closing)))
+        "close should wait for the pending query"
+      closing.resolve ()
+      runAsync (Async.ofAsyncTask close)
+      discard <| finished.trySend "first"
+      throw (IO.userError "notice handler failure must not suppress the next notice")
+    discard <| finished.trySend (fields.message?.getD "")
+  let conn ← runAsync (connect { host := "127.0.0.1", port, user := "u" } onNotice)
+  target.set (some conn)
+  let query ← Async.toIO (conn.exec "SELECT 1")
+  for expected in ["first", "second"] do
+    let actual ← runAsync do
+      Selectable.one #[
+        .case finished.recvSelector (fun message => pure message),
+        .case (← Selector.sleep 5000) (fun _ => throw (IO.userError "notice close deadlocked"))]
+    expect (actual == expected) "notice callbacks must finish in wire order"
+  let .ok tags ← runAsync (Async.ofAsyncTask query) | throw (IO.userError "lost query during close")
+  expect (tags == #["SELECT 1"]) "wrong query result during close"
+  if let .error e := peer.get then throw e
+
 def expectConnectFailure (cfg : ConnectConfig) (label : String) : IO Unit := do
   let failed ← try
       let conn ← runAsync (connect cfg)
@@ -1138,13 +1181,68 @@ private def tlsConfigChecks : IO Unit := do
   for name in ["sslcrl", "sslcrldir"] do
     rejectOption name "/tmp/crl"
       s!"{name} is not supported (CRL revocation checking is not implemented)"
-  for name in ["sslsni", "sslcompression", "sslminprotocolversion", "sslmaxprotocolversion",
-      "ssl_min_protocol_version", "ssl_max_protocol_version", "passfile", "krbsrvname",
-      "gsslib", "gssencmode", "requirepeer"] do
-    rejectOption name "value" s!"{name} is not supported"
+  let unsupported := [
+      "service", "servicefile", "hostaddr", "target_session_attrs", "load_balance_hosts",
+      "fallback_application_name", "keepalives", "keepalives_idle", "keepalives_interval",
+      "keepalives_count",
+      "sslsni", "sslcompression", "sslminprotocolversion", "sslmaxprotocolversion",
+      "ssl_min_protocol_version", "ssl_max_protocol_version", "min_protocol_version",
+      "max_protocol_version", "passfile", "krbsrvname", "gsslib", "gssencmode",
+      "gssdelegation", "requirepeer", "require_auth", "ssl", "requiressl", "sslkeylogfile",
+      "oauth_issuer", "oauth_client_id", "oauth_client_secret", "oauth_scope", "oauth_ca_file",
+      "scram_client_key", "scram_server_key"]
+  for name in unsupported ++ ["tcp_user_timeout"] do
+    expect (ConnectConfig.knownQueryKey name) s!"unrecognized client option {name}"
+    rejectOption name "SENTINEL" s!"{name} is not supported"
+  rejectOption "%20TCP_USER_TIMEOUT%20" "15000" "tcp_user_timeout is not supported"
+  rejectOption "%20HOST%61DDR%20" "SENTINEL" "hostaddr is not supported"
+  rejectOption "oauth%5fclient_secret" "SENTINEL" "oauth_client_secret is not supported"
+  rejectOption "SCRAM_CLIENT_KEY" "SENTINEL" "scram_client_key is not supported"
+  for invalid in ["postgres://alice:SENTINEL/db", "postgres://alice@h:SENTINEL/db",
+      "postgres://alice:SENTINEL:5432/db?user=alice",
+      "postgres://alice:SENTINEL?malformed@h/db", "postgres://alice@h/db?SENTINEL",
+      "postgres://alice@h/db?password%00SENTINEL=value"] ++
+      ["port", "sslnegotiation", "sslmode", "channel_binding", "connect_timeout",
+       "protocol"].map (fun key => uri ++ "?" ++ key ++ "=SENTINEL") do
+    let .error message := ConnectConfig.parseUri invalid
+      | throw (IO.userError "accepted malformed URI")
+    expect (!message.contains "SENTINEL") "URI diagnostic included a credential"
+  let safe := #[("application_name", "test"), ("options", "-c geqo=off"),
+      ("search_path", "public"), ("scram_iterations", "4096"), ("tcp_keepalives_idle", "30"),
+      ("tcp_keepalives_interval", "10"), ("tcp_keepalives_count", "3"),
+      ("replication", "false"), ("client_encoding", "UTF8")]
+  let parsed ← IO.ofExcept (ConnectConfig.parseUri (uri ++ "?" ++ ConnectConfig.renderQuery safe.toList))
+  expect (parsed.parameters == safe) "URI lost server startup parameters"
+  IO.ofExcept parsed.validateStartupParameters
+  let expected := encodeStartup (#[("user", "u")] ++ safe)
+  let (_, actual) := Machine.start { user := "u", parameters := parsed.parameters }
+  expect (actual == expected) "StartupMessage lost server parameters"
+  -- The URI option controls the client socket. An explicit parameter sets the server GUC.
+  let explicit : ConnectConfig := { user := "u", parameters := #[("tcp_user_timeout", "15000")] }
+  IO.ofExcept explicit.validateStartupParameters
+  let (_, startup) := Machine.start { user := explicit.user, parameters := explicit.parameters }
+  expect (startup == encodeStartup #[("user", "u"), ("tcp_user_timeout", "15000"),
+      ("client_encoding", "UTF8")]) "StartupMessage lost explicit tcp_user_timeout"
+  -- Hand-built configurations bypass the URI parser. The connection must
+  -- reject these before dialing, and the pure encoder must omit them too.
+  let clientOnly := unsupported ++ ["host", "port", "dbname", "password", "connect_timeout",
+      "protocol", "channel_binding", "SSLMode", "sslnegotiation", "sslkey", "sslcert",
+      "sslrootcert", "sslcertmode", "sslpassword", "sslcrl", "sslcrldir"]
+  for (key, value) in clientOnly.map (fun k => (k, "SENTINEL")) ++ [
+      ("password\x00", "SENTINEL"),
+      ("search_path", "x\x00password\x00SENTINEL")] do
+    let parameters := safe.push (key, value)
+    expectConnectFailureContaining {
+      host := "127.0.0.1", port := 0, user := "u", parameters }
+      "invalid or client-only startup parameter" "unsafe extra startup parameter"
+    let (_, bytes) := Machine.start { user := "u", parameters }
+    expect (bytes == expected) s!"unsafe option {key} reached StartupMessage"
+  for cfg in [({ user := "u\x00password\x00SENTINEL" } : ConnectConfig),
+      { user := "u", database := some "db\x00password\x00SENTINEL" }] do
+    expect (cfg.validateStartupParameters matches .error _) "NUL in startup identity"
   let .error message := ConnectConfig.parseUri (uri ++ "?sslnegotiation=bogus")
     | throw (IO.userError "accepted unknown sslnegotiation")
-  expect (message == "unknown sslnegotiation bogus (postgres or direct)") message
+  expect (message == "unknown sslnegotiation (postgres or direct)") message
   for mode in [SslMode.require, .verifyCa, .verifyFull] do
     expect (mode.initialAttemptWith .direct matches .ok .directTls) "expected direct TLS"
   -- A socket attempt at port zero would give a different error.
@@ -1439,6 +1537,7 @@ public def main : IO Unit := do
 
   mixedSpanChecks
   pendingLifecycleFailureChecks
+  noticeCloseChecks
 
   -- COPY IN / COPY OUT through the shell
   let (server4, port4) ← mkServer

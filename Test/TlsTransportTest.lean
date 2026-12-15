@@ -85,10 +85,16 @@ private def testRead (read write : Record.TrafficKeys) : IO Unit := do
   expect (committed.isEmpty && alert.isEmpty && (← ref.get).fatalClosed)
     "sent an alert after local close"
 
+private def within (ms : Nat) (op : Async α) : Async (Option α) := do
+  let some result ← Pg.selectUntil ((← IO.monoNanosNow) + ms * 1000000)
+      (Pg.completionSelector (← op.toIO)) | return none
+  return some (← IO.ofExcept result)
+
 private def readExact (socket : TCP.Socket.Client) (size : Nat) : IO ByteArray := do
   let mut bytes := ByteArray.empty
   while bytes.size < size do
-    let some chunk ← (Pg.timedIO 5000 (socket.recv? (size - bytes.size).toUInt64)).block
+    let some chunk ← (Pg.selectUntil ((← IO.monoNanosNow) + 5000000000)
+        (socket.recvSelector (size - bytes.size).toUInt64)).block
       | throw (IO.userError "timed out waiting for client record")
     let some chunk := chunk | throw (IO.userError "unexpected client EOF")
     bytes := bytes ++ chunk
@@ -99,7 +105,7 @@ private def readRecord (socket : TCP.Socket.Client) : IO ByteArray := do
   return header ++ (← readExact socket (Record.getUInt16 header 3).toNat)
 
 private def expectSilentEof (socket : TCP.Socket.Client) : IO Unit := do
-  let some reply ← (Pg.timedIO 5000 (socket.recv? 1)).block
+  let some reply ← (Pg.selectUntil ((← IO.monoNanosNow) + 5000000000) (socket.recvSelector 1)).block
     | throw (IO.userError "timed out waiting for client FIN")
   expect reply.isNone "expected TCP EOF, received additional TLS output"
 
@@ -110,6 +116,100 @@ private def testServer (cert : ByteArray) : Server.State :=
     mlkemEntropy := some ⟨Array.replicate 32 0x66⟩
     certificateChain := #[cert], cipherSuites := [.aes256GcmSha384]
     signingKey := .ed25519 (hex "471761974da12938977eca1b40cc0ea3d6e9c52897648a1661681e88fd31f4be") }
+
+private def loopback : IO (Pg.Attempt × TCP.Socket.Client) := do
+  let listener ← TCP.Socket.Server.mk
+  listener.bind (.v4 { addr := Std.Net.IPv4Addr.ofParts 127 0 0 1, port := 0 })
+  listener.listen 1
+  let .v4 addr ← listener.getSockName | throw (IO.userError "expected IPv4")
+  let a ← (Pg.connectSocket "127.0.0.1" addr.port (← (Pg.deadlineFromNow 5000).block)).block
+  return (a, ← listener.accept.block)
+
+/-- No sleeps to guess whether a losing receive is still live. Send only
+after timeout, then require the *next* read to collect the complete record.
+A late TLS decode would also advance the epoch and answer the KeyUpdate. -/
+private def testReadTimeout (read write : Record.TrafficKeys) : IO Unit := do
+  let (a, peer) ← loopback
+  let state := connected read write
+  let ref ← IO.mkRef state
+  let update ← IO.ofExcept (Client.requestKeyUpdate (connected write read) true)
+  let timed := { a with deadline := ← (Pg.deadlineFromNow 30).block }
+  let .error e ← (Pg.recvTransport timed (some ref)).block.toBaseIO
+    | throw (IO.userError "stalled TLS receive succeeded")
+  expect ((toString e).contains "timed out") (toString e)
+  (peer.send update.wireBytes).block
+  expect ((← readExact a.socket update.wireBytes.size) == update.wireBytes)
+    "a stale receive consumed the next record"
+  let actual ← ref.get
+  expect (actual.readKeys? == state.readKeys? && actual.writeKeys? == state.writeKeys?)
+    "timed-out TLS read changed keys"
+  a.shutdown.block
+  expectSilentEof peer
+
+/-- Hold the receive window shut until the write deadline fires. Only then
+drain the kernel's accepted prefix. A detached uv_write would now finish
+sending the entire message, or keep the socket open indefinitely. -/
+private def testStalledWrite (peerFin : Bool) : IO Unit := do
+  let (a, peer) ← loopback
+  if peerFin then
+    -- Observe the FIN before queuing the write. The peer can still receive.
+    peer.shutdown.block
+    expectSilentEof a.socket
+  let mut payload := hex "61"
+  for _ in [:24] do payload := payload ++ payload
+  let timed := { a with deadline := ← (Pg.deadlineFromNow 100).block }
+  let send ← (Pg.sendTransport timed none payload).toIO
+  let some (.error e) ← (Pg.selectUntil ((← IO.monoNanosNow) + 5000000000)
+      (Pg.completionSelector send)).block
+    | throw (IO.userError "stalled startup write did not fail within budget")
+  expect ((toString e).contains "write timed out") (toString e)
+  let mut received := 0
+  let endNs := (← IO.monoNanosNow) + 5000000000
+  repeat
+    let some chunk ← (Pg.selectUntil endNs (peer.recvSelector 65536)).block
+      | throw (IO.userError "stalled write survived the timeout")
+    let some chunk := chunk | break
+    received := received + chunk.size
+  expect (0 < received && received < payload.size) "expected a truncated startup write"
+
+/-- Seed the decoder with Finished and an exact prefix of the next encrypted
+record. TCP segmentation cannot move the split point in this regression. -/
+private def testFinishedBoundary (cert : ByteArray) : IO Unit := do
+  let client ← IO.ofExcept (Client.start {
+    clientRandom := ⟨Array.replicate 32 0x11⟩, x25519Private := ⟨Array.replicate 32 0x22⟩ })
+  let flight ← IO.ofExcept (Server.feed (testServer cert) client.wireBytes)
+  let server := { flight.state with phase := .connected }
+  let some keys := server.writeKeys? | throw (IO.userError "missing server application keys")
+  let early ← IO.ofExcept (Server.sealApplication server (authOk ++ readyForQuery 'I'))
+  let close ← IO.ofExcept (Server.closeNotify server)
+  let ticket ← IO.ofExcept (Handshake.encodeNewSessionTicket 60 17 (hex "01") (hex "ab"))
+  let (_, ticketWire) ← IO.ofExcept (Record.«seal» keys .handshake ticket.encoded)
+  for split in [2, Record.headerLength + 3] do
+    for wire in [early.wireBytes, close.wireBytes, ticketWire] do
+      let (a, peer) ← loopback
+      let first := wire.extract 0 split
+      let output ← IO.ofExcept (Client.feed client.state (flight.wireBytes ++ first))
+      expect (output.state.connected && output.state.decoder.buffered == first)
+        "fixture did not split a record at Finished"
+      let ref ← IO.mkRef output.state
+      (peer.send (wire.extract split wire.size)).block
+      let result ← (Pg.checkStartupBoundary a ref).block.toBaseIO
+      if wire == ticketWire then
+        let .ok () := result | throw (IO.userError "partial NewSessionTicket rejected")
+        let state ← ref.get
+        expect (state.decoder.buffered.isEmpty && state.receivedTickets.size == 1)
+          "partial ticket escaped the startup boundary"
+      else
+        let .error e := result | throw (IO.userError "partial record bypassed startup guard")
+        let expected := if wire == close.wireBytes then toString Pg.Error.disconnected
+          else "TLS server sent application data before PostgreSQL startup"
+        expect (toString e == expected) (toString e)
+        if wire == close.wireBytes then
+          let finished ← IO.ofExcept (Server.feed flight.state output.wireBytes)
+          let ack ← IO.ofExcept (Server.feed finished.state (← readRecord peer))
+          expect ack.state.peerClosed "no response to split close_notify"
+      a.shutdown.block
+      expectSilentEof peer
 
 private def fatalFlight (flight : Server.Output) : IO ByteArray := do
   -- The server has installed application write keys. Use them before waiting
@@ -154,10 +254,10 @@ private def testWriterFailure (read write : Record.TrafficKeys) : IO Unit := do
   -- An unconnected socket makes the first send fail without a racing reader.
   let ref ← IO.mkRef (connected read write)
   let (conn, completion) ← queuedQuery (← TCP.Socket.Client.mk) ref
-  let some () ← (Pg.timedIO 5000 (Pg.writerLoop conn)).block
+  let some () ← (within 5000 (Pg.writerLoop conn)).block
     | throw (IO.userError "writer failed to stop on send error")
   let some (.error (.transport _)) ←
-      (Pg.timedIO 5000 (Pg.Connection.awaitCallCompletion completion)).block
+      (within 5000 (Pg.Connection.awaitCallCompletion completion)).block
     | throw (IO.userError "writer failure did not fail the pending call")
   expectTerminated (← ref.get) "writer failure"
 
@@ -176,11 +276,11 @@ private def testPeerFatal (read write : Record.TrafficKeys) : IO Unit := do
     | throw (IO.userError "peer fatal alert did not abort the writer")
   Pg.finishFailure conn error calls
   let some (.error (.transport message)) ←
-      (Pg.timedIO 5000 (Pg.Connection.awaitCallCompletion completion)).block
+      (within 5000 (Pg.Connection.awaitCallCompletion completion)).block
     | throw (IO.userError "queued query did not fail with a transport error")
   expect (message == toString (Pg.tlsFailure "read failed" (.peerAlert 2 42))) message
   expectTerminated (← ref.get) "peer alert with queued query"
-  let some () ← (Pg.timedIO 5000 (Pg.writerLoop conn)).block
+  let some () ← (within 5000 (Pg.writerLoop conn)).block
     | throw (IO.userError "writer failed to stop")
   socket.shutdown.block
   expectSilentEof peer
@@ -192,9 +292,12 @@ private inductive Scenario where
   | peerFatalHandshake
   | peerFatal
   | startupClose
+  | startupReject (peerClose : Bool)
+  | afterReadyFatal
   | finalResult
   | truncated
   | serverFatal
+  | copyInFatal
   deriving BEq, Repr
 
 private def serverFlight (socket : TCP.Socket.Client) (cert : ByteArray) : IO Server.Output := do
@@ -240,6 +343,17 @@ private def serve (listener : TCP.Socket.Server) (cert : ByteArray) (scenario : 
     let startup ← IO.ofExcept next
     expect (Pg.Protocol.getUInt32? startup.plaintext 4 == some Pg.Protocol.protocolVersion)
       "missing StartupMessage"
+    if let .startupReject peerClose := scenario then
+      -- Whether the server also closes or withholds its alert, require
+      -- exactly one decrypted client close_notify followed by TCP EOF.
+      let fatal := errorResponse "FATAL" "28000" "startup denied"
+      let rejection ← IO.ofExcept (Server.run startup.state
+        (if peerClose then [.send fatal, .close] else [.send fatal]))
+      (socket.send rejection.wireBytes).block
+      let ack ← IO.ofExcept (Server.feed rejection.state (← readRecord socket))
+      expect (ack.state.peerClosed && !ack.state.fatalClosed && ack.plaintext.isEmpty)
+        "missing client close_notify on startup rejection"
+      return ← expectSilentEof socket
     let ready ← IO.ofExcept (Server.sealApplication startup.state (authOk ++ readyForQuery 'I'))
     let result ← if scenario == .startupClose then pure ready else do
       (socket.send ready.wireBytes).block
@@ -251,9 +365,18 @@ private def serve (listener : TCP.Socket.Server) (cert : ByteArray) (scenario : 
         (socket.send fatal.wireBytes).block
         return ← expectSilentEof socket
       let response := commandComplete "SELECT 0" ++ readyForQuery 'I'
-      -- The machine is idle after ReadyForQuery. An unsolicited ErrorResponse
-      -- in this same record fails the feed before the query promise is routed.
-      let final := if scenario == .serverFatal then errorResponse "FATAL" "57P01" "shutdown"
+      let fatal := errorResponseFields #[('S', "localized"), ('V', "FATAL"),
+        ('C', "57P01"), ('M', "shutdown")]
+      if scenario == .serverFatal || scenario == .copyInFatal then
+        -- No ReadyForQuery and no peer closure to wake a mistaken recovery loop.
+        -- One TLS record keeps CopyInResponse and FATAL in the same plaintext read.
+        let bytes := if scenario == .copyInFatal then copyInResponse 0 #[] ++ fatal else fatal
+        let failure ← IO.ofExcept (Server.sealApplication query.state bytes)
+        (socket.send failure.wireBytes).block
+        let ack ← IO.ofExcept (Server.feed failure.state (← readRecord socket))
+        expect ack.state.peerClosed "in-flight FATAL did not close the connection"
+        return ← expectSilentEof socket
+      let final := if scenario == .afterReadyFatal then fatal
         else noticeResponse "NOTICE" "00000" "closing" ++ notification 7 "jobs" "done"
       IO.ofExcept (Server.sealApplication query.state (response ++ final))
     let close ← IO.ofExcept (Server.closeNotify result.state)
@@ -281,9 +404,9 @@ private def testSocket (cert : ByteArray) (scenario : Scenario) : IO Unit := do
   let onNotice : Pg.Protocol.ErrorFields → IO Unit := fun fields => do
     let some conn ← target.swap none | throw (IO.userError "unexpected notice")
     let done ← conn.closeDone.isResolved
-    let closed ← (Pg.timedIO 1000 conn.close).block
+    let closed ← (within 1000 conn.close).block
     noticeDone.resolve (done && closed.isSome && fields.message? == some "closing")
-    -- A throwing callback must still allow the writer to finish the alert.
+    -- A throwing callback cannot change the final query result.
     throw (IO.userError "test notice exception")
   try
     -- Check startup errors directly, before any query can fail on a closed connection.
@@ -291,6 +414,8 @@ private def testSocket (cert : ByteArray) (scenario : Scenario) : IO Unit := do
     | .error e =>
       let message := toString e
       match scenario with
+      | .startupReject _ =>
+        expect (message == "fatal server error 28000: startup denied") message
       | .startupClose => expect (message == toString Pg.Error.disconnected) message
       | .untrusted =>
         let leaf ← IO.ofExcept (TLS13.X509.Certificate.decode cert)
@@ -304,14 +429,23 @@ private def testSocket (cert : ByteArray) (scenario : Scenario) : IO Unit := do
     | .ok conn =>
       expect (← conn.alpnProtocol?.block).isNone "SSLRequest connection negotiated ALPN"
       if scenario == .finalResult then target.set (some conn)
-      unless scenario matches .finalResult | .truncated | .serverFatal | .peerFatal do
+      unless scenario matches .finalResult | .truncated | .serverFatal | .copyInFatal |
+          .afterReadyFatal | .peerFatal do
         throw (IO.userError s!"connect unexpectedly succeeded for {repr scenario}")
-      let some result ← (Pg.timedIO 5000 (conn.exec "SELECT 1 WHERE false")).block
+      let producerRan ← IO.mkRef false
+      let query : Async (Except Pg.Error (Array String)) := do
+        if scenario == .copyInFatal then
+          let result ← conn.copyIn "COPY t FROM STDIN" do
+            producerRan.set true
+            pure none
+          return result.map fun tag => #[tag]
+        conn.exec "SELECT 1 WHERE false"
+      let some result ← (within 5000 query).block
         | throw (IO.userError "timed out awaiting query completion")
       match scenario, result with
       | .finalResult, .ok tags =>
         expect (tags == #["SELECT 0"]) "last query result lost"
-        expect ((← (Pg.timedIO 5000 (await noticeDone)).block) == some true)
+        expect ((← (within 5000 (await noticeDone)).block) == some true)
           "final notice missing or reentrant close blocked"
         let some n ← conn.notifications.tryRecv | throw (IO.userError "final notification lost")
         expect (n.processId == 7 && n.channel == "jobs" && n.payload == "done")
@@ -323,10 +457,20 @@ private def testSocket (cert : ByteArray) (scenario : Scenario) : IO Unit := do
         let some ref := conn.tls | throw (IO.userError "expected TLS")
         let state ← conn.tlsLock.atomically do ref.get
         expectTerminated state message
-      | .serverFatal, .error (.fatal (.serverFatal fields)) =>
-        expect (fields.severity? == some "FATAL" && fields.sqlState? == some "57P01" &&
+      | .afterReadyFatal, .ok tags =>
+        expect (tags == #["SELECT 0"]) "FATAL stole a completed query"
+        expect (← conn.quiescentTransactionStatus?.block).isNone "FATAL left a usable connection"
+      | .serverFatal, .error (.fatal (.serverFatal fields))
+      | .copyInFatal, .error (.fatal (.serverFatal fields)) =>
+        expect (fields.severityCode? == some "FATAL" && fields.sqlState? == some "57P01" &&
           fields.message? == some "shutdown") "lost server fatal error fields"
+        expect (!(← producerRan.get)) "COPY IN producer ran after a coalesced FATAL"
       | _, _ => throw (IO.userError s!"unexpected {repr scenario} result {repr result}")
+      if scenario matches .serverFatal | .copyInFatal | .afterReadyFatal then
+        let some () ← (within 5000 conn.close).block
+          | throw (IO.userError "close blocked after fatal error")
+        let some writer := (← conn.background.get).writer | throw (IO.userError "missing writer")
+        expect (← IO.hasFinished writer) "close returned before the final writer flush"
   finally
     -- Keep the join sequenced after connect. A pure Task.get can be hoisted.
     if let .error e ← IO.wait server then throw e
@@ -436,7 +580,7 @@ private def finishHandshake (socket : TCP.Socket.Client) (initial : Server.State
 
 private def serveDirect (listener : TCP.Socket.Server) (server : Server.State)
     (scenario : DirectCase) : IO Unit := do
-  let some socket ← (Pg.timedIO 5000 listener.accept).block
+  let some socket ← (Pg.selectUntil ((← IO.monoNanosNow) + 5000000000) listener.acceptSelector).block
     | throw (IO.userError "no direct connection")
   try
     if scenario matches .postgresError | .garbage | .earlyEof then
@@ -463,7 +607,7 @@ private def serveDirect (listener : TCP.Socket.Server) (server : Server.State)
       (authOk ++ backendKeyData 17 secret ++ readyForQuery 'I'))
     (socket.send ready.wireBytes).block
     if scenario == .mutual then
-      let some cancel ← (Pg.timedIO 5000 listener.accept).block
+      let some cancel ← (Pg.selectUntil ((← IO.monoNanosNow) + 5000000000) listener.acceptSelector).block
         | throw (IO.userError "missing cancellation connection")
       try
         let fresh ← finishHandshake cancel (← directFlight cancel server scenario)
@@ -548,13 +692,18 @@ public def main (args : List String) : IO Unit := do
   let read ← IO.ofExcept (Record.deriveTrafficKeys ⟨Array.replicate 32 1⟩)
   let write ← IO.ofExcept (Record.deriveTrafficKeys ⟨Array.replicate 32 2⟩)
   testRead read write
+  testReadTimeout read write
+  testStalledWrite false
+  testStalledWrite true
   testWriterFailure read write
   testPeerFatal read write
   let [path, clientCA] := args | throw (IO.userError "missing certificate paths")
   let certs ← IO.ofExcept (TLS13.X509.PEM.decodeCertificates (← IO.FS.readFile path))
   testHandshakeFatal certs[0]!
+  testFinishedBoundary certs[0]!
   for scenario in [Scenario.malformed, .untrusted, .peerFatalHandshake, .peerFatal, .startupClose,
-      .finalResult, .truncated, .serverFatal] do
+      .startupReject false, .startupReject true, .finalResult, .truncated, .serverFatal,
+      .copyInFatal, .afterReadyFatal] do
     testSocket certs[0]! scenario
   for scenario in [DirectCase.encrypted, .missingAlpn false, .missingAlpn true,
       .wrongAlpn "h2".toUTF8, .wrongAlpn ⟨#[0xff]⟩, .mutual, .untrusted .coalesced,

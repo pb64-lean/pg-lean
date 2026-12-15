@@ -5,14 +5,15 @@
 A PostgreSQL client for Lean 4 built on the standard library's networking
 foundations (`Std.Async.TCP`). Lean implements the PostgreSQL and TLS 1.3
 state machines. PostgreSQL message decoding uses a bounded C scan for ASCII
-CStrings. The cooperative connection loop drives the sans-I/O `Tls.Client`
+CStrings. A second C helper interrupts stalled socket operations at their
+deadline. The cooperative connection loop drives the sans-I/O `Tls.Client`
 state machine from `tls13-lean`, which provides native cryptographic primitives
 from HACL\*/Vale, BearSSL, Fiat-Crypto, and mlkem-native.
 
 Bazel fetches `rules_lean` and `tls13-lean` as public GitHub source archives
 pinned by full commit SHA and SHA-256 integrity in `MODULE.bazel`. Lake
 fetches `tls13-lean` from its public Git repository at the same commit.
-`lake build` produces the `Pg` static library, including the CString helper.
+`lake build` produces the `Pg` static library, including both C helpers.
 Bazel and Lake both support native executables. Lake automatically builds and
 links the dependency's `tls13_native` archive for downstream executables.
 For offline native builds, set `TLS13_LAKE_ARCHIVE_CACHE` to a directory
@@ -80,6 +81,18 @@ def main : IO Unit := demo.block
 Connection and query operations return `Std.Async.Async`. Multiple callers may
 submit bounded batches to one connection concurrently; none of them drives the
 socket or occupies a worker while waiting for its reply.
+
+`ConnectConfig.connectTimeoutMs` defaults to 15 seconds. One monotonic
+deadline covers address resolution, connection attempts (including fallback),
+TLS negotiation, startup, authentication and cleanup. Cancellation uses the
+same budget on a fresh socket. Set it to `0` to disable this timeout. Timed
+reads unregister their receive selector. A stalled connect or write triggers
+socket shutdown and the client waits for the native operation to finish.
+
+The optional `onNotice` callback runs asynchronously in wire order, one notice
+at a time per connection. It can call `conn.close` while a query is in flight.
+Neither query completion nor `close` waits for callbacks. Callback exceptions
+leave the connection and later notices unaffected.
 
 For independent PostgreSQL backends, use the fixed-size connection pool. Pool
 construction opens every physical connection concurrently and succeeds
@@ -257,9 +270,12 @@ bazel run //Cmd:pg_lean -- -e -b postgres://postgres@localhost/postgres \
   `Connection.alpnProtocol?` exposes the selection and
   `Connection.verifiedPeerChain?` exposes the chain verified by the engine
   under `verify-full`.
-  The URI parser rejects unsupported client options such as `sslcertmode`,
-  `sslpassword`, `sslcrl` and `passfile` before connecting. It never sends
-  these options as PostgreSQL startup parameters.
+  The URI parser rejects unsupported libpq client options such as `service`,
+  `hostaddr`, `target_session_attrs`, `load_balance_hosts` and `sslpassword`.
+  Parse errors omit parameter values and malformed URI text. Before opening a
+  socket, `connect` rejects client-only options in `ConnectConfig.parameters`.
+  Server settings such as `application_name`, `options` and `search_path`
+  still go into the startup message.
 
 ## Security compromises (by design, documented)
 
@@ -346,13 +362,15 @@ section docstring states its scope.
   runs backwards, `authStep_scram` that SCRAM's server-signature check can
   never be skipped, and `startup_ready` that a completed startup enters
   `running` with an empty pipeline.
-- **Progress and completion** — `step_progress` (an expected reply always
-  steps), `step_errorResponse_progress` (a server error never poisons a
-  mid-pipeline connection), `expectedReply_nonempty` (the expected-reply table
-  is nowhere vacuous), and per-`OpKind` completion: the documented reply
-  sequence pops the operation, for Parse/Bind/Close/Describe/Sync, Execute with
-  any number of streamed rows, Execute over COPY IN and COPY OUT, and the
-  simple-query cycle.
+- **Progress and completion** — `step_progress` covers expected replies.
+  `step_errorResponse_progress` proves that a recoverable error during an
+  operation emits exactly one error event and no bytes.
+  `step_terminal_errorResponse` proves that FATAL and PANIC end the session
+  with the original server fields.
+  `expectedReply_nonempty` proves every coherent operation has an expected
+  reply. The documented reply sequence pops the operation for
+  Parse/Bind/Close/Describe/Sync, Execute with any number of streamed rows,
+  Execute over COPY IN and COPY OUT, and the simple-query cycle.
 - **SCRAM** (`Pg/Sasl/Scram.lean`) — construction laws,
   `parseServerFirst_render` (render→parse roundtrip), and `verifyServerFinal`'s
   byte-exact mutual-authentication spec.
@@ -457,17 +475,26 @@ the toolchain allowlist. The root target declares `HaclStar`/`TLS13`/`Tls` as
 unaudited here because the tls13-lean dependency's own assurance targets audit
 them; the three per-library targets import nothing outside `Pg` and the
 toolchain, so importing an unlisted module anywhere fails the build.
-The whole-client inventory contains no `sorry`, no `unsafe`, no `opaque`, four
-`partial` definitions (the pinned socket/channel loops `recvTransport`,
-`readerLoop`, `writerLoop`, and `pumpCopyOut` in `Pg/Connection.lean`), and
-one first-party `@[extern]` constant, `Pg.Protocol.getAsciiCString?`. Its C
-implementation scans up to 8192 bytes for a NUL-terminated ASCII string. On
-a miss, the decoder uses the full UTF-8 path. The protocol, types and
-whole-client audits pin the extern symbol and its native targets. The Lean
-definition specifies the expected behavior, and the message tests exercise
-the compiled implementation. The whole-client audit also pins the native TLS
-targets. The SASL audit has no native dependencies. `tls13-lean` audits its
-own native bindings.
+The whole-client inventory contains no `sorry` or `unsafe` constants. It
+pins four `partial` definitions (the loops `recvTransport`, `readerLoop`,
+`writerLoop`, and `pumpCopyOut` in `Pg/Connection.lean`) and two first-party
+`@[extern]` declarations.
+
+- `Pg.Protocol.getAsciiCString?` scans up to 8192 bytes for a NUL-terminated
+  ASCII string. On a miss, the decoder uses the full UTF-8 path. The Lean
+  definition specifies the expected behavior, and the message tests exercise
+  the compiled implementation.
+- `tcpAbortAction` is the sole opaque first-party declaration. It captures
+  the descriptor of an idle, bound Lean TCP socket using libuv's `uv_fileno`.
+  Its C binding depends on the handle pointer being the first field of
+  Lean 4.35's `lean_uv_tcp_socket_object`. Recheck that layout on toolchain
+  upgrades. The action retains the socket while shutting down both directions.
+  Lean's runtime owns the descriptor and all outstanding I/O buffers.
+
+The protocol and types audits pin the CString declaration. The whole-client
+audit pins both symbols, their native targets, and the native TLS targets.
+The SASL audit has no native dependencies. `tls13-lean` audits its own native
+bindings.
 
 The allowed axiom set is **exactly the standard three** — `propext`,
 `Classical.choice`, `Quot.sound` — and the scan reports `declared axioms in

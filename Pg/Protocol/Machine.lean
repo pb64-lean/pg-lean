@@ -58,9 +58,9 @@ structure Config where
   user : String
   database : Option String := none
   password : Option String := none
-  /-- Extra startup parameters (application_name, ...). `user`, `database`,
-  and `client_encoding` here are ignored — the dedicated fields win and
-  UTF-8 is always requested. -/
+  /-- Extra startup parameters (application_name, ...). `start` ignores
+  client-only options and invalid C strings. The dedicated `user` and
+  `database` fields win and UTF-8 is always requested. -/
   parameters : Array (String × String) := #[]
   requestedVersion : ProtocolVersion := .v3_0
   /-- Fresh entropy per connection (`Sasl.Scram.genNonce`); the machine is
@@ -208,8 +208,8 @@ inductive PgError where
   -- fatal (step/feed): connection poisoned
   | decode (message : String)
   | protocol (message : String)
-  /-- ErrorResponse with no recovery path: during startup, or unsolicited
-  while quiescent (e.g. 57P01 admin shutdown). -/
+  /-- ErrorResponse with no recovery path: FATAL or PANIC in any phase,
+  any startup error, or an unsolicited error while quiescent. -/
   | serverFatal (fields : ErrorFields)
   | authFailed (why : String)
   | unsupportedAuth (method : String)
@@ -316,6 +316,41 @@ private def upsert (params : Array (String × String)) (name value : String) :
   | some i => params.set! i (name, value)
   | none => params.push (name, value)
 
+/-- Work on character lists so `knownQueryKey` still reduces under `decide`
+for literal keys in downstream URI proofs. -/
+@[expose] def normalizedClientKey (key : String) : String :=
+  let chars := key.toList.dropWhile Char.isWhitespace
+  let chars := (chars.reverse.dropWhile Char.isWhitespace).reverse
+  String.ofList (chars.map Char.toLower)
+
+/-- Connection options that cannot be set at session startup (PostgreSQL 18
+§19.3 and §32.1.2). The server settings `port`, `ssl` and the SSL protocol
+limits are server-wide. `tcp_user_timeout` and `tcp_keepalives_*` are valid
+session settings. -/
+@[expose] def clientOnlyKey (key : String) : Bool :=
+  match normalizedClientKey key with
+  | "service" | "servicefile" | "host" | "hostaddr" | "port" | "dbname"
+  | "target_session_attrs" | "load_balance_hosts" | "fallback_application_name"
+  | "connect_timeout" | "protocol"
+  | "keepalives" | "keepalives_idle" | "keepalives_interval" | "keepalives_count"
+  | "password" | "passfile" | "channel_binding" | "require_auth" | "requirepeer"
+  | "ssl" | "requiressl" | "sslmode" | "sslnegotiation" | "sslrootcert"
+  | "sslcert" | "sslkey" | "sslcertmode" | "sslpassword" | "sslkeylogfile"
+  | "sslcrl" | "sslcrldir" | "sslsni" | "sslcompression"
+  | "sslminprotocolversion" | "sslmaxprotocolversion"
+  | "ssl_min_protocol_version" | "ssl_max_protocol_version"
+  | "min_protocol_version" | "max_protocol_version"
+  | "krbsrvname" | "gsslib" | "gssencmode" | "gssdelegation"
+  | "scram_client_key" | "scram_server_key"
+  | "oauth_issuer" | "oauth_client_id" | "oauth_client_secret" | "oauth_scope"
+  | "oauth_ca_file" => true
+  | _ => false
+
+/-- Each startup key and value must occupy exactly one C string. An empty
+key is the end marker, and an embedded NUL can introduce a second pair. -/
+@[expose] def validStartupKey (key : String) : Bool :=
+  !key.isEmpty && !key.toList.contains '\x00' && !clientOnlyKey key
+
 /-- Initial state plus the StartupMessage bytes. (SSLRequest negotiation, if
 any, happens in the shell before this — its unframed 1-byte reply cannot flow
 through `step`.) -/
@@ -333,7 +368,8 @@ def start (cfg : Config) : State × ByteArray :=
   ({ cfg
      phase := .startup .awaitingRequest
      protocolVersion := cfg.requestedVersion },
-   encodeStartup params version)
+   encodeStartup (params.filter fun (key, value) =>
+     validStartupKey key && !value.contains '\x00') version)
 
 private def requirePassword (s : State) : Except PgError String :=
   match s.cfg.password with
@@ -479,10 +515,6 @@ def abortToSync (pipe : Pipeline) : Pipeline :=
       queued := CursorQueue.ofArray (rest.extract 1 rest.size) }
   | (_, false) => { pipe with current := none, queued := {}, aborted := true }
 
-/-- Ops answered by the simple-query statement cycle vs the extended protocol
-— determines which error-recovery path an ErrorResponse takes. -/
-private def isSimple (op : CurrentOp) : Bool := op.kind == .simpleQuery
-
 /-- The running-phase transition: `step` minus decoding and the asynchronous
 pre-filter (`step_eq_stepRunning`). Public so the completion theorems at the end
 of this file can state what a documented reply sequence does. -/
@@ -490,22 +522,23 @@ def stepRunning (s : State) (pipe : Pipeline) (m : BackendMsg) :
     Except PgError (State × Array Event × ByteArray) :=
   match m with
   | .errorResponse fields =>
-    match pipe.current with
-    | none =>
-      if pipe.aborted then
-        -- already draining a Flush-caused abort; nothing further to cancel
-        pure (s, #[.errorResponse fields], ByteArray.empty)
-      else
-        -- unsolicited while quiescent: the backend is going down
-        throw (.serverFatal fields)
-    | some op =>
-      if isSimple op then
-        pure (progressTo s pipe op .drainError (.errorResponse fields))
-      else if op.kind == .sync then
-        -- keep draining to this sync's ReadyForQuery
-        pure (progressTo s pipe op .drainError (.errorResponse fields))
-      else
-        pure (withPipe s (abortToSync pipe), #[.errorResponse fields], ByteArray.empty)
+    if fields.isTerminal then
+      throw (.serverFatal fields)
+    else
+      match pipe.current with
+      | none =>
+        if pipe.aborted then
+          -- already draining a Flush-caused abort; nothing further to cancel
+          pure (s, #[.errorResponse fields], ByteArray.empty)
+        else
+          -- unsolicited while quiescent: the backend is going down
+          throw (.serverFatal fields)
+      | some op =>
+        if op.kind == .sync || op.kind == .simpleQuery then
+          -- keep draining to this cycle's ReadyForQuery
+          pure (progressTo s pipe op .drainError (.errorResponse fields))
+        else
+          pure (withPipe s (abortToSync pipe), #[.errorResponse fields], ByteArray.empty)
   | .readyForQuery tx =>
     match pipe.current with
     | some op =>
@@ -785,18 +818,18 @@ well-formedness, FIFO, and startup-order assurance theorems.
 -/
 private def runArraySpanSteps (s : State) (msgs : @& Array RawMessage) (index : Nat)
     (events : Array SpanEvent) (out : ByteArray) :
-    Except PgError (State × Array SpanEvent × ByteArray) :=
+    Except (PgError × Array SpanEvent) (State × Array SpanEvent × ByteArray) :=
   if h : index < msgs.size then
     let msg := msgs[index]
     match s.phase, msg.tag == BackendTag.dataRow.toUInt8 with
     | .running pipe, true =>
       match stepDataRowSpans s pipe msg with
-      | .error e => .error e
+      | .error e => .error (e, events)
       | .ok (s', row) =>
         runArraySpanSteps s' msgs (index + 1) (events.push (.dataRow row)) out
     | _, _ =>
       match stepSpans s msg with
-      | .error e => .error e
+      | .error e => .error (e, events)
       | .ok (s', evs, bytes) =>
         let out :=
           if bytes.isEmpty then out
@@ -818,17 +851,24 @@ def feed (s : State) (chunk : ByteArray) : Except PgError (State × Array Event 
     let (msgs, decode) := fed.take
     runSteps { s with decode } msgs.toList #[] ByteArray.empty
 
-/-- Buffer a TCP chunk and emit row-owned DataRow spans. -/
-def feedSpans (s : State) (chunk : ByteArray) :
-    Except PgError (State × Array SpanEvent × ByteArray) :=
+/-- On a failing frame, return events from preceding steps so the shell
+can retire calls that completed before the failure in the same read.
+A poisoned connection still yields no resumable state or outgoing bytes. -/
+def feedSpansWithPrefix (s : State) (chunk : ByteArray) :
+    Except (PgError × Array SpanEvent) (State × Array SpanEvent × ByteArray) :=
   match s.decode.feed chunk with
-  | .error e => throw (.decode e)
+  | .error e => throw (.decode e, #[])
   | .ok fed =>
     let (msgs, decode) := fed.take
     let events :=
       if msgs.isEmpty then #[]
       else Array.emptyWithCapacity msgs.size
     runArraySpanSteps { s with decode } msgs 0 events ByteArray.empty
+
+/-- Buffer a TCP chunk and emit row-owned DataRow spans. -/
+def feedSpans (s : State) (chunk : ByteArray) :
+    Except PgError (State × Array SpanEvent × ByteArray) :=
+  (feedSpansWithPrefix s chunk).mapError Prod.fst
 
 /-- Queue an op behind the pipeline. -/
 private def enqueue (pipe : Pipeline) (kind : OpKind) : Pipeline :=
@@ -1945,22 +1985,17 @@ private theorem stepRunning_wf {s : State} {pipe : Pipeline} {m : BackendMsg}
     ∀ {s' : State} {evs : Array Event} {out : ByteArray},
       stepRunning s pipe m = .ok (s', evs, out) → s'.WellFormed := by
   fun_cases stepRunning s pipe m <;> intro s' evs out h <;> cases h
-  case case1 =>
+  case case2 =>
     exact wf_of_phase_running hphase hwf
-  case case3 =>
-    rename_i fields op hcur hsimple
-    show Pipeline.WellFormed _
-    refine progressTo_wf hwf hcur ?_ True.intro
-    show op.kind = .sync ∨ op.kind = .simpleQuery
-    exact Or.inr (opKind_eq_of_beq (by simpa [isSimple] using hsimple))
   case case4 =>
-    rename_i fields op hcur hnotsimple hsync
+    rename_i fields hrec op hcur hkind
     show Pipeline.WellFormed _
     refine progressTo_wf hwf hcur ?_ True.intro
     show op.kind = .sync ∨ op.kind = .simpleQuery
-    exact Or.inl (opKind_eq_of_beq hsync)
+    simp only [Bool.or_eq_true] at hkind
+    exact hkind.imp opKind_eq_of_beq opKind_eq_of_beq
   case case5 =>
-    rename_i fields op hcur hnotsimple hnotsync
+    rename_i fields hrec op hcur hkind
     show Pipeline.WellFormed (abortToSync pipe)
     exact abortToSync_wf (aborted_false_of_current hwf hcur)
   case case6 =>
@@ -2349,9 +2384,9 @@ Preservation alone would be satisfied by a machine that rejects everything.
 reply and the backend sends a message of the expected class, `step` succeeds
 (no `.ok` obligations beyond decoding — not even `WellFormed`). The expected
 classes are exactly PostgreSQL's documented reply sets per request type.
-`step_errorResponse_progress` complements it: an ErrorResponse is always
-accepted while an op is pending — server errors during a pipeline can never
-poison the connection. `expectedReply_nonempty` turns preservation +
+`step_errorResponse_progress` covers recoverable errors during a pipeline.
+`step_terminal_errorResponse` ensures that FATAL and PANIC end the session
+even with an operation pending. `expectedReply_nonempty` turns preservation +
 progress into liveness: a coherent head op always *has* an expected reply, so
 the table is nowhere vacuous and the machine can always be driven forward.
 -/
@@ -2364,8 +2399,8 @@ def CopyStartGate (pipe : Pipeline) : Prop :=
 
 /-- Backend messages that legitimately answer the pipeline's head op in its
 current reply-progress state. Async messages are always accepted
-(`step_async_preserves_pipeline`) and ErrorResponse is always accepted while
-an op is pending (`step_errorResponse_progress`), so neither is listed here.
+(`step_async_preserves_pipeline`) and recoverable errors are always accepted
+while an op is pending (`step_errorResponse_progress`), so neither is listed here.
 The COPY-start responses additionally depend on the queue behind the head op,
 which is why this takes the whole pipeline. -/
 def ExpectedReply (pipe : Pipeline) (op : CurrentOp) (m : BackendMsg) : Prop :=
@@ -2471,22 +2506,35 @@ theorem expectedReply_nonempty {pipe : Pipeline} {op : CurrentOp}
     | inr hk =>
       exact ⟨.readyForQuery .idle, by unfold ExpectedReply; rw [hk, hp]; exact True.intro⟩
 
-/-- An ErrorResponse is always accepted while an op is pending: recoverable
-server errors can never poison a mid-pipeline connection. -/
+/-- Every recoverable ErrorResponse with an operation in flight produces
+exactly the corresponding error event and no outgoing bytes. -/
 theorem step_errorResponse_progress {s : State} {pipe : Pipeline} {op : CurrentOp}
     {msg : RawMessage} {fields : ErrorFields}
     (hph : s.phase = .running pipe) (hcur : pipe.current = some op)
-    (hdec : Backend.decode msg = .ok (.errorResponse fields)) :
-    ∃ r, step s msg = .ok r := by
-  cases hsimple : isSimple op <;> cases hsync : op.kind == OpKind.sync <;>
+    (hdec : Backend.decode msg = .ok (.errorResponse fields))
+    (hrec : fields.isTerminal = false) :
+    ∃ s', step s msg = .ok (s', #[.errorResponse fields], ByteArray.empty) := by
+  cases hkind : (op.kind == OpKind.sync || op.kind == OpKind.simpleQuery) <;>
     (unfold step stepRunning
-     simp only [hph, hdec, hcur, hsimple, hsync]
+     simp only [hph, hdec, hrec, hcur, hkind]
      exact ⟨_, rfl⟩)
+
+/-- A terminal error ends the session with its original fields regardless
+of which operations are in flight, including during error recovery. -/
+theorem step_terminal_errorResponse {s : State} {pipe : Pipeline}
+    {msg : RawMessage} {fields : ErrorFields}
+    (hph : s.phase = .running pipe)
+    (hdec : Backend.decode msg = .ok (.errorResponse fields))
+    (hterminal : fields.isTerminal = true) :
+    step s msg = .error (.serverFatal fields) := by
+  unfold step stepRunning
+  simp only [hph, hdec, hterminal]
+  rfl
 
 /-!
 ### Error/Sync recovery attribution
 
-After an extended-protocol `ErrorResponse`, PostgreSQL discards frontend
+After a recoverable extended-protocol `ErrorResponse`, PostgreSQL discards frontend
 messages until a Sync. These theorems pin down the client-side mirror of that
 rule, so no backend response can ever be attributed to the wrong request:
 
@@ -2573,9 +2621,9 @@ theorem error_enters_drain_until_sync {s : State} {pipe : Pipeline} {op : Curren
     s'.phase = .running (abortToSync pipe) ∧ evs = #[.errorResponse fields] ∧
       out = ByteArray.empty := by
   unfold step stepRunning at h
-  simp only [hph, hdec, hcur, isSimple, opKind_beq_eq_false hnotsimple,
-    opKind_beq_eq_false hnotsync] at h
-  cases h
+  simp only [hph, hdec, hcur, opKind_beq_eq_false hnotsimple,
+    opKind_beq_eq_false hnotsync, Bool.false_or, Bool.false_eq_true, ite_false] at h
+  split at h <;> cases h
   exact ⟨rfl, rfl, rfl⟩
 
 /-- The post-error pipeline when a Sync was queued at index `i`: everything
@@ -3140,29 +3188,22 @@ private theorem stepRunning_fifo {s : State} {pipe : Pipeline} {m : BackendMsg}
       stepRunning s pipe m = .ok (s', evs, out) →
       ∃ pipe', s'.phase = .running pipe' ∧ pipe'.pending = shellRun pipe.pending evs := by
   fun_cases stepRunning s pipe m <;> intro s' evs out h <;> cases h
-  case case1 =>
-    rename_i fields hcur habt
+  case case2 =>
+    rename_i fields hrec hcur habt
     refine ⟨pipe, hph, ?_⟩
     rw [shellRun_single, pending_nil hcur (hwf.1 habt).2, shellStep_nil]
-  case case3 =>
-    rename_i fields op hcur hsimple
-    refine ⟨_, rfl, ?_⟩
-    rw [progressTo_pending, shellRun_single, pending_cons hcur]
-    refine (shellStep_drain (Or.inr ?_)).symm
-    unfold isSimple at hsimple
-    exact opKind_eq_of_beq hsimple
   case case4 =>
-    rename_i fields op hcur hnotsimple hsync
+    rename_i fields hrec op hcur hkind
     refine ⟨_, rfl, ?_⟩
     rw [progressTo_pending, shellRun_single, pending_cons hcur]
-    exact (shellStep_drain (Or.inl (opKind_eq_of_beq hsync))).symm
+    simp only [Bool.or_eq_true] at hkind
+    exact (shellStep_drain (hkind.imp opKind_eq_of_beq opKind_eq_of_beq)).symm
   case case5 =>
-    rename_i fields op hcur hnotsimple hnotsync
+    rename_i fields hrec op hcur hkind
     refine ⟨_, rfl, ?_⟩
     rw [abortToSync_pending, shellRun_single, pending_cons hcur]
-    unfold isSimple at hnotsimple
-    exact (shellStep_abort (Bool.eq_false_iff.mpr hnotsync)
-      (Bool.eq_false_iff.mpr hnotsimple)).symm
+    simp only [Bool.or_eq_true, not_or, Bool.not_eq_true] at hkind
+    exact (shellStep_abort hkind.1 hkind.2).symm
   case case6 =>
     rename_i tx op hcur hkind
     refine ⟨_, rfl, ?_⟩

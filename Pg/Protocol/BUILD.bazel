@@ -7,9 +7,11 @@ load("//:assurance_types.bzl", "PG_PROTOCOL_PRINCIPAL_TYPES")
 
 lean_runtime_headers(name = "cstring_runtime_headers")
 
+# The historical target name is pinned by downstream exact native audits.
+# Keep the two helpers in separate objects. Only Connection uses socket_abort.
 cc_library(
     name = "cstring_ascii",
-    srcs = ["cstring_ascii.c"],
+    srcs = ["cstring_ascii.c", "socket_abort.c"],
     deps = [":cstring_runtime_headers"],
 )
 
@@ -106,6 +108,7 @@ lean_assurance_test(
         "Pg.Protocol.Machine.step_progress",
         "Pg.Protocol.Machine.expectedReply_nonempty",
         "Pg.Protocol.Machine.step_errorResponse_progress",
+        "Pg.Protocol.Machine.step_terminal_errorResponse",
         "Pg.Protocol.Machine.error_enters_drain_until_sync",
         "Pg.Protocol.Machine.drained_operation_cannot_succeed",
         "Pg.Protocol.Machine.readyForQuery_clears_recovery_state",

@@ -45,6 +45,13 @@ case "$AUTH" in
     ;;
 esac
 
+# All fixtures, including trust authentication, stay on loopback. The shared
+# CI workflow supplies a unique label for cleanup if the EXIT trap cannot run.
+ARGS+=(-p "127.0.0.1:${PORT}:5432")
+if [[ -n "${PB64_DOCKER_CLEANUP_LABEL:-}" ]]; then
+  ARGS+=(--label "$PB64_DOCKER_CLEANUP_LABEL")
+fi
+
 case "$TRANSPORT" in
   plain) ;;
   tls) URL="${URL}?sslmode=require" ;;
@@ -98,7 +105,7 @@ start_tls_server() {
   local key="$2"
   local auth="${3:-}"
   docker rm -fv "$NAME" >/dev/null 2>&1 || true
-  docker run --rm -d --name "$NAME" -p "127.0.0.1:${PORT}:5432" "${ARGS[@]}" \
+  docker run --rm -d --name "$NAME" "${ARGS[@]}" \
     -v "${WORK}:/certs:ro" --entrypoint bash "postgres:${VERSION}" -ceu '
       install -o postgres -g postgres -m 0644 "$1" /tmp/server.crt
       install -o postgres -g postgres -m 0600 "$2" /tmp/server.key
@@ -383,8 +390,7 @@ if [[ "$TRANSPORT" == "tls" ]]; then
     -keyout "$WORK/server.key" -out "$WORK/server.crt" >/dev/null 2>&1
   start_tls_server server.crt server.key
 else
-  docker run --rm -d --name "$NAME" -p "${PORT}:5432" \
-    "${ARGS[@]}" "postgres:${VERSION}" >/dev/null
+  docker run --rm -d --name "$NAME" "${ARGS[@]}" "postgres:${VERSION}" >/dev/null
   wait_for_postgres
 fi
 

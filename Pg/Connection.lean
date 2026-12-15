@@ -215,6 +215,7 @@ inductive Outbound where
   | wire (bytes : ByteArray)
 
 structure Background where
+  abort : IO Unit := pure ()
   reader : Option (AsyncTask Unit) := none
   writer : Option (AsyncTask Unit) := none
 
@@ -304,9 +305,83 @@ private example :
     (ReceiveSizing.afterReads { bytes := maxReceiveBytes }
       #[1, 1, 1, 1]).bytes = maxReceiveBytes / 2 := by decide
 
-private def sendWire (socket : TCP.Socket.Client) (bytes : ByteArray) : Async Unit := do
-  if bytes.size > 0 then
-    socket.send bytes
+private def deadlineFromNow (ms : Nat) : Async (Option Nat) := do
+  if ms == 0 then return none
+  return some ((← IO.monoNanosNow) + ms * 1000000)
+
+private def checkDeadline (deadline : Option Nat) (context : String) : IO Unit := do
+  if let some endNs := deadline then
+    if (← IO.monoNanosNow) >= endNs then throw (IO.userError s!"{context} timed out")
+
+/-- Selection unregisters both the timer and any pending read before returning.
+Round up to libuv's millisecond resolution, then enforce the original deadline
+even when both sides were ready or scheduling the winner took too long. -/
+private def selectUntil (endNs : Nat) (source : Selector α) : Async (Option α) := do
+  let now ← IO.monoNanosNow
+  if endNs <= now then return none
+  let timer ← Selector.sleep (.ofNat ((endNs - now + 999999) / 1000000))
+  let result ← Selectable.one #[
+    .case source (fun value => pure (some value)),
+    .case timer (fun _ => pure none)]
+  if (← IO.monoNanosNow) >= endNs then return none
+  return result
+
+/-- Only signal completion. The task has no continuation that touches a
+socket, interprets DNS results, decodes bytes, or advances TLS state. -/
+private def completionSelector (task : Task α) : Selector α := {
+  tryFn := do
+    if ← IO.hasFinished task then return some (← Async.ofTask task)
+    return none
+  registerFn := fun waiter => do
+    BaseIO.chainTask task fun result =>
+      waiter.race (pure ()) (fun promise => promise.resolve (.ok result))
+  unregisterFn := pure () }
+
+/-- Std's shutdown waits behind queued writes. Capture a hard shutdown action
+on the idle, bound socket so a timeout can also interrupt connect or send. -/
+@[extern "pg_lean_tcp_abort_action"]
+private opaque tcpAbortAction (socket : Std.Internal.UV.TCP.Socket) : IO (IO Unit)
+
+/-- Own the native request until completion, including on a timer failure.
+Aborting interrupts the OS operation. Its callback still owns the buffers
+and socket, so join it before reporting the timeout. -/
+private def awaitOwned (task : AsyncTask Unit) (endNs : Nat) (abort : IO Unit)
+    (context : String) : Async Unit := do
+  let result ← try
+      selectUntil endNs (completionSelector task)
+    catch e =>
+      try abort finally discard (Async.ofTask task)
+      throw e
+  let some result := result | do
+    try abort finally discard (Async.ofTask task)
+    throw (IO.userError s!"{context} timed out")
+  IO.ofExcept result
+
+/-- One owner and one budget from address selection through startup (or
+cancellation), including every generated TLS reply and shutdown. -/
+private structure Attempt where
+  socket : TCP.Socket.Client
+  deadline : Option Nat
+  abort : IO Unit
+
+private def Attempt.run (a : Attempt) (context : String) (op : Async Unit) : Async Unit := do
+  let some endNs := a.deadline | return ← op
+  checkDeadline a.deadline context
+  awaitOwned (← op.toIO) endNs a.abort context
+
+private def Attempt.send (a : Attempt) (bytes : ByteArray) : Async Unit := do
+  unless bytes.isEmpty do a.run "PostgreSQL transport write" (a.socket.send bytes)
+
+private def Attempt.recv (a : Attempt) (context : String) (bytes : Nat := 64 * 1024) :
+    Async (Option ByteArray) := do
+  let some endNs := a.deadline | return ← a.socket.recv? bytes.toUInt64
+  let some chunk ← selectUntil endNs (a.socket.recvSelector bytes.toUInt64)
+    | throw (IO.userError s!"{context} timed out")
+  return chunk
+
+private def Attempt.shutdown (a : Attempt) : Async Unit := do
+  try a.run "PostgreSQL transport shutdown" a.socket.shutdown
+  catch _ => discard a.abort.toBaseIO
 
 private inductive TlsFailureReply where
   | abort
@@ -321,25 +396,13 @@ private def tlsFailureReply (failure : Tls.Client.Failure) : TlsFailureReply :=
     let alert := Tls.Client.sealFatalAlert failure.state (error.fatalAlertDescription?.getD 80)
     .flush failure.wireBytes ((alert.toOption.map (·.wireBytes)).getD .empty)
 
-private def sendTlsFailure (socket : TCP.Socket.Client) (reply : TlsFailureReply) : Async Unit := do
+private def sendTlsFailure (a : Attempt) (reply : TlsFailureReply) : Async Unit := do
   if let .flush committed alert := reply then
     -- If the prefix send fails, the alert's sequence number is unusable.
     try
-      sendWire socket committed
-      sendWire socket alert
+      a.send committed
+      a.send alert
     catch _ => pure ()
-
--- Startup and TLS handshake reads use a fixed request. Only the steady-state
--- reader supplies a size from the adaptive policy.
-private def recvWire (socket : TCP.Socket.Client)
-    (bytes : Nat := 64 * 1024) : Async (Option ByteArray) :=
-  socket.recv? bytes.toUInt64
-
-private example (socket : TCP.Socket.Client) :
-    recvWire socket = socket.recv? (64 * 1024) := rfl
-
-private def shutdownSocket (socket : TCP.Socket.Client) : Async Unit := do
-  try socket.shutdown catch _ => pure ()
 
 private def tlsFailure (context : String) (e : Tls.Client.Error) : IO.Error :=
   IO.userError s!"TLS {context}: {e}"
@@ -414,13 +477,10 @@ private def sealTransportBytes (tls : Option (IO.Ref Tls.Client.State))
 
 /-- Protect and write application bytes during single-threaded startup or a
 fresh cancellation connection. -/
-private def sendTransport (socket : TCP.Socket.Client)
-    (tls : Option (IO.Ref Tls.Client.State)) (bytes : ByteArray) : Async Unit := do
-  try
-    sendWire socket (← sealTransportBytes tls bytes)
-  catch e =>
-    shutdownSocket socket
-    throw e
+private def sendTransport (a : Attempt) (tls : Option (IO.Ref Tls.Client.State))
+    (bytes : ByteArray) : Async Unit := do
+  checkDeadline a.deadline "PostgreSQL startup or cancellation"
+  a.send (← sealTransportBytes tls bytes)
 
 private inductive OpenTransportResult where
   | ok (plaintext : Option ByteArray) (reply : ByteArray) (peerClosed : Bool := false)
@@ -470,6 +530,7 @@ private def enqueueApplicationLocked (conn : Connection) (bytes : ByteArray) :
 transport exclusively or holds the TLS lock. -/
 private def sealCloseNotify (ref : IO.Ref Tls.Client.State) : IO ByteArray := do
   let state ← ref.get
+  if state.localClosed then return .empty
   match Tls.Client.closeNotify state with
   | .error _ =>
     ref.set state.terminate
@@ -478,42 +539,40 @@ private def sealCloseNotify (ref : IO.Ref Tls.Client.State) : IO ByteArray := do
     ref.set output.state
     pure output.wireBytes
 
-/-- Feed one raw socket chunk through TLS. `some #[]` means a control-only TLS
-record (for example NewSessionTicket); `none` means authenticated close_notify.
-Any generated control reply (currently KeyUpdate) is written before returning.
--/
-private def decodeTransport (socket : TCP.Socket.Client)
-    (tls : Option (IO.Ref Tls.Client.State)) (chunk : ByteArray) :
-    Async (Option ByteArray) := do
+/-- Best effort only. In particular, preserve a server rejection if the
+connection has already been closed or its write budget is exhausted. -/
+private def sendCloseNotify (a : Attempt) (ref : IO.Ref Tls.Client.State) : Async Unit := do
+  try
+    checkDeadline a.deadline "TLS close_notify"
+    a.send (← sealCloseNotify ref)
+  catch _ => pure ()
+
+/-- Decode only the winning receive, and finish any generated control
+reply under the same deadline before the next receive. -/
+private def decodeTransport (a : Attempt) (tls : Option (IO.Ref Tls.Client.State))
+    (chunk : ByteArray) : Async (Option ByteArray) := do
   match ← openTransportBytes tls chunk with
   | .error error reply =>
-      sendTlsFailure socket reply
-      shutdownSocket socket
-      throw (tlsFailure "read failed" error)
+    sendTlsFailure a reply
+    throw (tlsFailure "read failed" error)
   | .ok plaintext reply peerClosed =>
-      try sendWire socket reply catch e =>
-        shutdownSocket socket
-        throw e
-      if peerClosed then
-        if let some ref := tls then
-          try sendWire socket (← sealCloseNotify ref) catch _ => pure ()
-      pure plaintext
+    a.send reply
+    if peerClosed then
+      if let some ref := tls then sendCloseNotify a ref
+    pure plaintext
 
-private partial def recvTransport (socket : TCP.Socket.Client)
+private partial def recvTransport (a : Attempt)
     (tls : Option (IO.Ref Tls.Client.State)) : Async (Option ByteArray) := do
-  match ← recvWire socket with
+  match ← a.recv "PostgreSQL startup handshake" with
   | none =>
-    match tls with
-    | none => pure none
-    | some ref =>
-      if (Tls.Client.receiveEOF (← ref.get)).isOk then
-        pure none
-      else
+    if let some ref := tls then
+      unless (Tls.Client.receiveEOF (← ref.get)).isOk do
         throw (IO.userError "TLS connection closed without close_notify")
+    pure none
   | some chunk =>
-    match ← decodeTransport socket tls chunk with
+    match ← decodeTransport a tls chunk with
     | some plaintext =>
-      if plaintext.isEmpty then recvTransport socket tls else pure (some plaintext)
+      if plaintext.isEmpty then recvTransport a tls else pure (some plaintext)
     | none => pure none
 
 /-- Mirror the response-bearing cases admitted by `Machine.submit`: control
@@ -1128,7 +1187,18 @@ private def applyRouteActions (conn : Connection) (actions : RouteActions) : IO 
   if actions.resolveDrained then
     discard <| conn.drained.resolve ()
 
-private def deliverNotices (conn : Connection) (actions : RouteActions) : IO Unit := do
+/-- One serialized worker per connection, including during startup and retries.
+Each notice schedules its callback after the previous one, with no idle task
+or shutdown join. In particular a callback can block on `close` while the
+reader continues to process ReadyForQuery. Callback failures are isolated. -/
+private def noticeDispatcher (onNotice : ErrorFields → IO Unit) : IO (ErrorFields → IO Unit) := do
+  let tail ← Std.Mutex.new (Task.pure ())
+  return fun fields => tail.atomically do
+    let next ← BaseIO.mapTask (sync := false)
+      (fun _ => discard (onNotice fields).toBaseIO) (← get)
+    set next
+
+private def dispatchNotices (conn : Connection) (actions : RouteActions) : IO Unit := do
   for fields in actions.notices do
     conn.onNotice fields
 
@@ -1268,7 +1338,7 @@ end ConnectionQueueBenchmark
 
 /-- Apply failure effects after the coordinator has atomically detached every
 pending caller. -/
-private def finishFailure (conn : Connection) (error : Error)
+private def resolveFailure (conn : Connection) (error : Error)
     (calls : Array PendingCall) : IO Unit := do
   for call in calls do
     match call with
@@ -1282,9 +1352,16 @@ private def finishFailure (conn : Connection) (error : Error)
       discard <| completion.resolve (.error error)
     | .cleared => pure ()
   discard <| conn.drained.resolve ()
-  discard <| conn.closeDone.resolve ()
   discard <| conn.notifications.close.toBaseIO
   discard <| conn.outbound.close.toBaseIO
+
+/-- On an abort there is no final TLS flight. Interrupt both directions,
+including a blocked reader after an admission or write failure. -/
+private def finishFailure (conn : Connection) (error : Error)
+    (calls : Array PendingCall) : IO Unit := do
+  discard (← conn.background.get).abort.toBaseIO
+  resolveFailure conn error calls
+  discard <| conn.closeDone.resolve ()
 
 /-- The coordinator is held. No further records can be sealed after a
 transport failure, even if another task already detached the callers. -/
@@ -1314,6 +1391,15 @@ private def failConnection (conn : Connection) (error : Error) : IO Unit := do
     return some (cause, calls)
   if let some (cause, calls) := failure? then finishFailure conn cause calls
 
+/-- A single grace period covers all queued output, the half-close and (on
+local close) the final peer read. Abort and join a stuck worker on expiry. -/
+private def drainWriter (conn : Connection) (endNs : Nat) : Async Unit := do
+  let bg ← conn.background.get
+  if let some writer := bg.writer then
+    try awaitOwned writer endNs bg.abort "PostgreSQL writer" catch _ => pure ()
+  let a : Attempt := { socket := conn.socket, deadline := some endNs, abort := bg.abort }
+  a.shutdown
+
 private partial def writerLoop (conn : Connection) : Async Unit := do
   match ← await (← conn.outbound.recv) with
   | none => pure ()
@@ -1325,11 +1411,10 @@ private partial def writerLoop (conn : Connection) : Async Unit := do
         while (← conn.outbound.tryRecv).isSome do pure ()
         return
     try
-      sendWire conn.socket wire
+      conn.socket.send wire
       writerLoop conn
     catch e =>
       failConnection conn (.transport (toString e))
-      shutdownSocket conn.socket
 
 private def enqueueTlsWire (conn : Connection) (wire : ByteArray) : IO Bool := do
   if wire.isEmpty then return true
@@ -1354,7 +1439,14 @@ private def closeReaderLocked (conn : Connection) (error : Error)
     (actions : Option RouteActions := none) : Std.AtomicT ConnState IO ReaderOutcome := do
   let queued ← enqueueCloseNotifyLocked conn
   unless queued && (error matches .disconnected) do terminateTlsLocked conn
-  return .failed error (← modifyGet detachFailure) actions
+  let calls ← modifyGet detachFailure
+  -- COPY admission is exclusive. If COPY IN is still pending, its start in
+  -- this read must be resolved by resolveFailure before any producer runs.
+  -- Keep completed calls and COPY OUT's buffered data deliverable.
+  let actions := match calls[0]? with
+    | some (.ordinary _ _ (some _) none) => actions.map fun a => { a with copyStarts := #[] }
+    | _ => actions
+  return .failed error calls actions
 
 /-- The coordinator orders TLS read transitions, generated replies, application
 sealing and writer-queue insertion. No socket I/O runs under either lock. -/
@@ -1382,8 +1474,14 @@ private def processWireChunk (conn : Connection) (wireChunk : ByteArray) : IO Re
       let mut actions? := none
       if let some chunk := plaintext then
         unless chunk.isEmpty do
-          match Machine.feedSpans st.machine chunk with
-          | .error e => return ← closeReaderLocked conn (.fatal e)
+          match Machine.feedSpansWithPrefix st.machine chunk with
+          | .error (e, events) =>
+            -- ReadyForQuery may retire one or more callers before a terminal
+            -- ErrorResponse in the same read. Fail only the remaining suffix.
+            let actions ← modifyGet fun current =>
+              let (next, actions) := routeSpanEvents current events
+              (actions, next)
+            return ← closeReaderLocked conn (.fatal e) (some actions)
           | .ok (machine, events, out) =>
             if let .error error ← enqueueApplicationLocked conn out then
               return ← closeReaderLocked conn error
@@ -1399,10 +1497,9 @@ private def processWireChunk (conn : Connection) (wireChunk : ByteArray) : IO Re
 private partial def readerLoop (conn : Connection)
     (receiveSizing : ReceiveSizing := {}) : Async Unit := do
   try
-    match ← recvWire conn.socket receiveSizing.bytes with
+    match ← conn.socket.recv? receiveSizing.bytes.toUInt64 with
     | none =>
       failConnection conn .disconnected
-      shutdownSocket conn.socket
     | some wireChunk =>
       let nextReceiveSizing := receiveSizing.afterRead wireChunk.size
       match ← processWireChunk conn wireChunk with
@@ -1410,72 +1507,35 @@ private partial def readerLoop (conn : Connection)
       | .abort error calls =>
         -- Do not wait for the writer or flush pending application records.
         finishFailure conn error calls
-        shutdownSocket conn.socket
       | .failed error calls finalActions =>
         if let some actions := finalActions then applyRouteActions conn actions
-        finishFailure conn error calls
-        -- A handler may reenter close (which awaits closeDone), or throw.
-        if let some actions := finalActions then
-          try deliverNotices conn actions catch _ => pure ()
-        -- The writer can now flush a local alert or close_notify.
-        if let some writer := (← conn.background.get).writer then
-          try
-            discard <| Async.race (Async.ofAsyncTask writer)
-              (Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat 1000))
-          catch _ => pure ()
-        shutdownSocket conn.socket
+        resolveFailure conn error calls
+        -- The reader owns the final alert. A concurrent close must wait
+        -- for the writer even after the last query promise is resolved.
+        drainWriter conn ((← IO.monoNanosNow) + 1000000000)
+        discard <| conn.closeDone.resolve ()
+        if let some actions := finalActions then dispatchNotices conn actions
       | .continued none => readerLoop conn nextReceiveSizing
       | .continued (some actions) =>
         applyRouteActions conn actions
-        deliverNotices conn actions
+        dispatchNotices conn actions
         readerLoop conn nextReceiveSizing
   catch e =>
     failConnection conn (.transport (toString e))
-    shutdownSocket conn.socket
 
-private def startBackgroundTasks (conn : Connection) : IO Unit := do
+private def startBackgroundTasks (conn : Connection) (abort : IO Unit) : IO Unit := do
   let writer ← Async.toIO (writerLoop conn)
-  conn.background.set { writer := some writer }
+  conn.background.set { writer := some writer, abort }
   let reader ← Async.toIO (readerLoop conn)
-  conn.background.set { reader := some reader, writer := some writer }
+  conn.background.set { reader := some reader, writer := some writer, abort }
 
 private def toSocketAddress (addr : Std.Net.IPAddr) (port : UInt16) : Std.Net.SocketAddress :=
   match addr with
   | .v4 a => .v4 { addr := a, port }
   | .v6 a => .v6 { addr := a, port }
 
-/-- Run `act` with a cooperative relative timeout; `none` on timeout.  Neither
-branch occupies a worker while waiting. -/
-private def timedIO (ms : Nat) (act : Async α) : Async (Option α) := do
-  if ms == 0 then
-    some <$> act
-  else
-    Async.race (some <$> act) do
-      Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat ms)
-      pure none
-
-private def deadlineFromNow (ms : Nat) : Async (Option Nat) := do
-  if ms == 0 then
-    pure none
-  else
-    pure (some ((← IO.monoNanosNow) + ms * 1000000))
-
-private def timedIOUntil (deadline : Option Nat) (act : Async α) : Async (Option α) := do
-  match deadline with
-  | none => some <$> act
-  | some deadline =>
-    let now ← IO.monoNanosNow
-    if deadline <= now then
-      pure none
-    else
-      let remainingMs := (deadline - now + 999999) / 1000000
-      timedIO remainingMs act
-
-private def recvSslResponse (socket : TCP.Socket.Client) (deadline : Option Nat) :
-    Async UInt8 := do
-  let some response? ← timedIOUntil deadline (socket.recv? 1)
-    | throw (IO.userError "PostgreSQL SSLRequest timed out")
-  let some response := response?
+private def recvSslResponse (a : Attempt) : Async UInt8 := do
+  let some response ← a.recv "PostgreSQL SSLRequest" 1
     | throw (IO.userError "server closed the connection during SSL negotiation")
   -- `recv? 1` should enforce this itself. Keep the check at the trust boundary:
   -- accepting bytes beyond S/N enables pre-handshake buffer injection.
@@ -1486,8 +1546,22 @@ private def recvSslResponse (socket : TCP.Socket.Client) (deadline : Option Nat)
 private def missingDirectAlpn : IO.Error :=
   IO.userError "direct TLS negotiation failed: server did not select ALPN protocol postgresql"
 
-private def startTls (socket : TCP.Socket.Client) (cfg : ConnectConfig)
-    (deadline : Option Nat) (requireAlpn : Option String := none) :
+/-- Finished can share a receive with the start of another record. That
+record predates StartupMessage even if its last byte arrives later. Never
+wait for a fresh record here. Control-only records may generate replies. -/
+private def checkStartupBoundary (a : Attempt) (ref : IO.Ref Tls.Client.State) : Async Unit := do
+  while !(← ref.get).decoder.buffered.isEmpty && !(← ref.get).peerClosed do
+    let some chunk ← a.recv "TLS handshake"
+      | throw (IO.userError "server closed the connection during TLS handshake")
+    if let some data ← decodeTransport a (some ref) chunk then
+      unless data.isEmpty do
+        throw (IO.userError "TLS server sent application data before PostgreSQL startup")
+  if (← ref.get).peerClosed then
+    sendCloseNotify a ref
+    throw (IO.userError (toString Error.disconnected))
+
+private def startTls (a : Attempt) (cfg : ConnectConfig)
+    (requireAlpn : Option String := none) :
     Async (IO.Ref Tls.Client.State) := do
   let now := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.toInt
   -- connect has resolved both paths. An anonymous connection stays anonymous
@@ -1528,14 +1602,12 @@ private def startTls (socket : TCP.Socket.Client) (cfg : ConnectConfig)
   let mut pending := initial.wireBytes
   while !state.connected do
     -- Initial or retry ClientHello. Hold the final flight until the check below.
-    sendWire socket pending
-    let some chunk? ← timedIOUntil deadline (recvWire socket)
-      | throw (IO.userError s!"TLS handshake with {cfg.host} timed out")
-    let some chunk := chunk?
+    a.send pending
+    let some chunk ← a.recv s!"TLS handshake with {cfg.host}"
       | throw (IO.userError "server closed the connection during TLS handshake")
     match Tls.Client.feedWithFailure state chunk with
     | .error failure =>
-      sendTlsFailure socket (tlsFailureReply failure)
+      sendTlsFailure a (tlsFailureReply failure)
       match failure.error with
       | .peerChainVerification f => throw (IO.userError (toString (Error.tlsChainVerification f)))
       | .peerHostnameVerification f => throw (IO.userError (toString (Error.tlsHostnameVerification f)))
@@ -1551,15 +1623,13 @@ private def startTls (socket : TCP.Socket.Client) (cfg : ConnectConfig)
     -- An engine invariant failed. Discard even an already sealed client identity.
     state := state.terminate
     throw missingDirectAlpn
-  sendWire socket pending
+  a.send pending
   if cfg.sslMode == .verifyCa then
     try verifyTlsPeer cfg state catch e =>
-      sendTlsFailure socket (tlsFailureReply { state, error := .badCertificate (toString e) })
+      sendTlsFailure a (tlsFailureReply { state, error := .badCertificate (toString e) })
       throw e
   let ref ← IO.mkRef state
-  if state.peerClosed then
-    try sendWire socket (← sealCloseNotify ref) catch _ => pure ()
-    throw (IO.userError (toString Error.disconnected))
+  checkStartupBoundary a ref
   pure ref
 
 /-- The transport an individual connection attempt uses. -/
@@ -1609,18 +1679,18 @@ def SslMode.fallbackAttempt : SslMode → Option ConnectPolicy
   | .prefer => some .plaintext
   | _ => none
 
-private def negotiateTransport (socket : TCP.Socket.Client) (cfg : ConnectConfig)
-    (policy : ConnectPolicy) (deadline : Option Nat) :
+private def negotiateTransport (a : Attempt) (cfg : ConnectConfig)
+    (policy : ConnectPolicy) :
     Async (Option (IO.Ref Tls.Client.State)) := do
   unless cfg.sslNegotiation.validFor cfg.sslMode do
     throw (IO.userError directModeError)
   match policy with
   | .plaintext => pure none
-  | .directTls => some <$> startTls socket cfg deadline (requireAlpn := some "postgresql")
+  | .directTls => some <$> startTls a cfg (requireAlpn := some "postgresql")
   | .negotiateTls required =>
-    sendWire socket encodeSSLRequest
-    match ← recvSslResponse socket deadline with
-    | 83 => some <$> startTls socket cfg deadline  -- 'S'
+    a.send encodeSSLRequest
+    match ← recvSslResponse a with
+    | 83 => some <$> startTls a cfg  -- 'S'
     | 78 =>                            -- 'N'
       if required then
         throw (IO.userError "server does not support TLS, but sslmode requires it")
@@ -1631,31 +1701,45 @@ private def negotiateTransport (socket : TCP.Socket.Client) (cfg : ConnectConfig
       -- the one-byte reply (CVE-2024-10977).
       throw (IO.userError "server sent an invalid response to PostgreSQL SSLRequest")
 
-private def connectSocket (host : String) (port : UInt16) : Async TCP.Socket.Client := do
-  let addrs ← DNS.getAddrInfo host (toString port.toNat)
-  if addrs.isEmpty then
-    throw (IO.userError s!"could not resolve {host}")
+private def connectSocket (host : String) (port : UInt16) (deadline : Option Nat) :
+    Async Attempt := do
+  let context := s!"connecting to {host}:{port.toNat}"
+  -- A resolver callback can only produce addresses. Start each individual
+  -- connect here, after selection, so late DNS completion cannot open sockets.
+  checkDeadline deadline context
+  let resolve := DNS.getAddrInfo host (toString port.toNat)
+  let addrs ← match deadline with
+    | none => resolve
+    | some endNs => do
+      let some result ← selectUntil endNs (completionSelector (← resolve.toIO))
+        | throw (IO.userError s!"{context} timed out")
+      IO.ofExcept result
+  if addrs.isEmpty then throw (IO.userError s!"could not resolve {host}")
   let mut lastError : Option IO.Error := none
   for addr in addrs do
+    checkDeadline deadline context
     let socket ← TCP.Socket.Client.mk
     try
-      socket.connect (toSocketAddress addr port)
+      -- Acquire the descriptor before connect, while the socket is idle.
+      socket.bind (match addr with
+        | .v4 _ => .v4 ⟨.ofParts 0 0 0 0, 0⟩
+        | .v6 _ => .v6 ⟨.ofParts 0 0 0 0 0 0 0 0, 0⟩)
+      let a : Attempt := { socket, deadline, abort := ← tcpAbortAction socket.native }
+      a.run context (socket.connect (toSocketAddress addr port))
       socket.noDelay
-      return socket
+      return a
     catch e =>
       lastError := some e
   throw (lastError.getD (IO.userError s!"could not connect to {host}:{port.toNat}"))
 
 private def connectAttempt (cfg : ConnectConfig) (onNotice : ErrorFields → IO Unit)
-    (policy : ConnectPolicy) (statementCacheCapacity : Nat) :
+    (policy : ConnectPolicy) (statementCacheCapacity : Nat) (deadline : Option Nat) :
     Async (Except Machine.PgError Connection) := do
-  let deadline ← deadlineFromNow cfg.connectTimeoutMs
-  let some socket ← timedIOUntil deadline (connectSocket cfg.host cfg.port)
-    | throw (IO.userError s!"connecting to {cfg.host}:{cfg.port.toNat} timed out")
+  let a ← connectSocket cfg.host cfg.port deadline
   try
-    let tls ← negotiateTransport socket cfg policy deadline
+    let tls ← negotiateTransport a cfg policy
     if cfg.channelBinding == .require && tls.isNone then
-      shutdownSocket socket
+      a.shutdown
       return .error (.channelBinding .tlsRequired)
     let tlsServerEndPoint ← match tls with
       | none => pure none
@@ -1675,19 +1759,18 @@ private def connectAttempt (cfg : ConnectConfig) (onNotice : ErrorFields → IO 
       scramNonce := nonce
       channelBinding := cfg.channelBinding
       tlsServerEndPoint }
-    sendTransport socket tls startBytes
+    sendTransport a tls startBytes
     let mut m := m0
     let mut notifications : Array Notification := #[]
     let mut ready := false
     while !ready do
-      let some chunk? ← timedIOUntil deadline (recvTransport socket tls)
-        | throw (IO.userError s!"startup handshake with {cfg.host} timed out")
-      match chunk? with
+      match ← recvTransport a tls with
       | none => throw (IO.userError (toString Error.disconnected))
       | some chunk =>
         match Machine.feed m chunk with
         | .error e =>
-          shutdownSocket socket
+          if let some ref := tls then sendCloseNotify a ref
+          a.shutdown
           return .error e
         | .ok (m', events, out) =>
           -- A startup reply, even ReadyForQuery, can share a read with
@@ -1696,7 +1779,7 @@ private def connectAttempt (cfg : ConnectConfig) (onNotice : ErrorFields → IO 
             if (Tls.Client.receiveEOF (← ref.get)).isOk then
               throw (IO.userError (toString Error.disconnected))
           m := m'
-          sendTransport socket tls out
+          sendTransport a tls out
           for ev in events do
             match ev with
             | .ready _ => ready := true
@@ -1706,7 +1789,7 @@ private def connectAttempt (cfg : ConnectConfig) (onNotice : ErrorFields → IO 
             | _ => pure ()
     let state ← Std.Mutex.new { machine := m }
     let conn : Connection := {
-      socket, tls, state, onNotice, host := cfg.host, port := cfg.port
+      socket := a.socket, tls, state, onNotice, host := cfg.host, port := cfg.port
       tlsLock := ← Std.Mutex.new ()
       outbound := ← Std.CloseableChannel.new
       notifications := ← Std.CloseableChannel.new
@@ -1723,10 +1806,10 @@ private def connectAttempt (cfg : ConnectConfig) (onNotice : ErrorFields → IO 
       statements := ← IO.mkRef { capacity := statementCacheCapacity } }
     for notification in notifications do
       discard <| conn.notifications.trySend notification
-    startBackgroundTasks conn
+    startBackgroundTasks conn a.abort
     pure (.ok conn)
   catch e =>
-    shutdownSocket socket
+    a.shutdown
     throw e
 
 private def indicatesTlsRequired (fields : ErrorFields) : Bool :=
@@ -1795,7 +1878,9 @@ private def finishConnectAttempt (result : Except Machine.PgError Connection) :
 proof of possession but deliberately does not validate certificate identity.
 `verify-ca` additionally validates a path to the configured trust store;
 `verify-full` also verifies the connection hostname. Fatal problems throw
-`IO.Error`; `onNotice` receives server notices for the connection lifetime.
+`IO.Error`. `onNotice` runs asynchronously in wire order, one callback at a
+time per connection. Callbacks may reenter `close`, which does not wait for
+their completion. Throwing from a callback leaves the connection unaffected.
 
 Both transport decisions come from the pure tables `SslMode.initialAttemptWith`
 and `SslMode.fallbackAttempt`, which are proved to follow `SslMode.policy` —
@@ -1804,6 +1889,8 @@ in particular no encryption-requiring mode has any retry
 def connect (cfg : ConnectConfig) (onNotice : ErrorFields → IO Unit := fun _ => pure ())
     (statementCacheCapacity : Nat := StatementCache.defaultCapacity) :
     Async Connection := do
+  IO.ofExcept cfg.validateStartupParameters
+  let deadline ← deadlineFromNow cfg.connectTimeoutMs
   let policy ← IO.ofExcept (cfg.sslMode.initialAttemptWith cfg.sslNegotiation)
   -- Resolve once so plaintext attempts reject explicit credentials too, and
   -- retries and cancellation use the same selection without retaining secrets.
@@ -1811,7 +1898,8 @@ def connect (cfg : ConnectConfig) (onNotice : ErrorFields → IO Unit := fun _ =
   let cfg := { cfg with
     sslCert := credentials.map (·.certPath)
     sslKey := credentials.map (·.keyPath) }
-  match ← connectAttempt cfg onNotice policy statementCacheCapacity with
+  let onNotice ← noticeDispatcher onNotice
+  match ← connectAttempt cfg onNotice policy statementCacheCapacity deadline with
   | .ok conn => pure conn
   | .error e =>
     match cfg.sslMode.fallbackAttempt with
@@ -1821,7 +1909,7 @@ def connect (cfg : ConnectConfig) (onNotice : ErrorFields → IO Unit := fun _ =
       | .serverFatal fields =>
         if cfg.sslMode.fallbackTriggered fields then
           finishConnectAttempt
-            (← connectAttempt cfg onNotice fallback statementCacheCapacity)
+            (← connectAttempt cfg onNotice fallback statementCacheCapacity deadline)
         else
           finishConnectAttempt (.error e)
       | _ => finishConnectAttempt (.error e)
@@ -2666,9 +2754,7 @@ def cancel (conn : Connection) : Async Unit := do
   | none => pure ()
   | some key =>
     let deadline ← deadlineFromNow conn.connectTimeoutMs
-    let some socket ← timedIOUntil deadline (connectSocket conn.host conn.port)
-      | throw (IO.userError
-          s!"connecting cancellation socket to {conn.host}:{conn.port.toNat} timed out")
+    let a ← connectSocket conn.host conn.port deadline
     try
       let cancelCfg : ConnectConfig := {
         host := conn.host
@@ -2682,15 +2768,12 @@ def cancel (conn : Connection) : Async Unit := do
       let tls ← if conn.tls.isSome then
           let policy := if conn.sslNegotiation == .direct then ConnectPolicy.directTls
             else .negotiateTls true
-          negotiateTransport socket cancelCfg policy deadline
+          negotiateTransport a cancelCfg policy
         else pure none
-      sendTransport socket tls (encodeCancelRequest key.processId key.secret)
-      if let some ref := tls then
-        try sendWire socket (← sealCloseNotify ref) catch _ => pure ()
-      shutdownSocket socket
-    catch e =>
-      shutdownSocket socket
-      throw e
+      sendTransport a tls (encodeCancelRequest key.processId key.secret)
+      if let some ref := tls then sendCloseNotify a ref
+    finally
+      a.shutdown
 
 def parameter? (conn : Connection) (name : String) : Async (Option String) :=
   conn.state.atomically do pure ((← get).machine.parameter? name)
@@ -2770,9 +2853,9 @@ def close (conn : Connection) : Async Unit := do
     return
   if drainNow then discard <| conn.drained.resolve ()
   discard <| await conn.drained
-  let closeFailure? ← conn.state.atomically (m := IO) do
+  let closing : CoordinatorResult Unit ← conn.state.atomically (m := IO) do
     let st ← get
-    if st.life == .closed then pure none
+    if st.life == .closed then pure (.rejected .closed)
     else
       let (machine, terminateBytes) :=
         match Machine.submit st.machine .terminate with
@@ -2781,35 +2864,29 @@ def close (conn : Connection) : Async Unit := do
       match ← enqueueApplicationLocked conn terminateBytes with
       | .error error =>
         let calls ← abortLocked conn
-        pure (some (error, calls))
+        pure (.failed error calls)
       | .ok () =>
         -- Every earlier application item is already sealed and ahead of
         -- Terminate in the writer FIFO.  Advancing TLS to close_notify here
         -- therefore cannot invalidate a deferred application seal.
         if !(← enqueueCloseNotifyLocked conn) then
           let calls ← abortLocked conn
-          pure (some (Error.closed, calls))
+          pure (.failed .closed calls)
         else
-          modifyGet fun current => (none, { current with machine })
-  if let some (error, calls) := closeFailure? then
-    finishFailure conn error calls
+          -- Claim shutdown while holding the coordinator. The reader can
+          -- no longer start a second drain of the same writer.
+          modifyGet fun current => (.ok (), { current with machine, life := .closed })
+  match closing with
+  | .rejected _ => return ← await conn.closeDone
+  | .failed error calls => return ← finishFailure conn error calls
+  | .ok () => pure ()
   discard <| conn.outbound.close.toBaseIO
-  if let some writer := (← conn.background.get).writer then
-    try
-      discard <| Async.race (Async.ofAsyncTask writer)
-        (Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat 1000))
-    catch _ => pure ()
-  conn.state.atomically do modify fun st => { st with life := .closed }
+  let endNs := (← IO.monoNanosNow) + 1000000000
+  drainWriter conn endNs
   discard <| conn.notifications.close.toBaseIO
-  try
-    discard <| Async.race conn.socket.shutdown
-      (Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat 1000))
-  catch _ => pure ()
-  if let some reader := (← conn.background.get).reader then
-    try
-      discard <| Async.race (Async.ofAsyncTask reader)
-        (Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat 1000))
-    catch _ => pure ()
+  let bg ← conn.background.get
+  if let some reader := bg.reader then
+    try awaitOwned reader endNs bg.abort "PostgreSQL reader" catch _ => pure ()
   discard <| conn.closeDone.resolve ()
 
 end Connection
