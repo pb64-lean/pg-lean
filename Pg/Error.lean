@@ -51,6 +51,8 @@ private def chainFailureCategory : TLS13.X509.Chain.Failure → String
   | .keyCertSignMissing _ => "issuer cannot sign certificates"
   | .leafDigitalSignatureMissing _ => "leaf certificate cannot sign TLS handshakes"
   | .purposeNotPermitted .. => "certificate purpose not permitted"
+  | .nameConstraints .. => "name constraints violated"
+  | .invalidPolicies => "certificate policies invalid"
   | .pathLenExceeded .. => "path length exceeded"
   | .unhandledCriticalExtension .. => "unhandled critical extension"
   | .loop _ => "certificate path loop"

@@ -2,9 +2,8 @@ import Tls.Record
 import Tls.Handshake
 import Tls.Client
 import HaclStar.Curve25519
-import HaclStar.Hmac
+import HaclStar.ECDH
 import HaclStar.P256
-import HaclStar.Sha256
 import Pg.Crypto.Hex
 import TLS13.KeySchedule
 import TLS13.X509
@@ -202,7 +201,7 @@ def clientHelloExtensions (hello : Handshake.Message) :
   let (_, reader) ← reader.take 32
   let (_, reader) ← reader.readVector8
   let (cipherSuites, reader) ← reader.readVector16
-  unless cipherSuites == u16 Handshake.tlsChaCha20Poly1305Sha256 do
+  unless cipherSuites == Handshake.uint16ListBytes (CipherSuite.all.map CipherSuite.code) do
     throw "unexpected cipher suites"
   let (compression, reader) ← reader.readVector8
   unless compression == ByteArray.mk #[0] do throw "bad compression methods"
@@ -298,6 +297,9 @@ def testHandshakeCodecs : IO Unit := do
     ByteArray.mk #[Handshake.clientHelloType] ++ u24 hello.body.size) "ClientHello frame"
   let decoded ← must (Handshake.decode hello.encoded) "ClientHello decode"
   expect (decoded == hello) "ClientHello exact encoded roundtrip"
+  let parsed ← must (Handshake.parseClientHello hello) "parse default cipher offer"
+  expect (parsed.cipherSuites == #[0x1303, 0x1301, 0x1302])
+    "expected ChaCha20-Poly1305, AES-128-GCM and AES-256-GCM in ClientHello"
   expect ((← must (extractClientHelloKey hello) "parse ClientHello key") ==
     config.x25519PublicKey) "ClientHello x25519 key"
 
@@ -352,16 +354,16 @@ def testHandshakeCodecs : IO Unit := do
     parsedP256ServerHello.keyExchange == p256Public)
     "P-256 ServerHello key extraction"
 
-  let hrrRandom := ByteArray.mk #[
-    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11,
-    0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
-    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e,
-    0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c
-  ]
-  let hrr ← must (makeServerHello hrrRandom serverPublic) "make HRR"
-  match Handshake.parseServerHello hrr with
-  | .error _ => pure ()
-  | .ok _ => throw (IO.userError "HelloRetryRequest was accepted")
+  let cookie := bytes 8 0xab
+  let hrr ← must (Handshake.encodeHelloRetryRequest config.legacySessionId
+    (some .secp384r1) CipherSuite.aes256GcmSha384.code (some cookie)) "encode HRR"
+  expect (Handshake.isHelloRetryRequest hrr && !Handshake.isHelloRetryRequest serverHello)
+    "HelloRetryRequest random discriminator"
+  expect (!(Handshake.parseServerHello hrr).isOk) "parsed HRR as a regular ServerHello"
+  let retry ← must (Handshake.parseHelloRetryRequest hrr) "parse HRR"
+  expect (retry.selectedGroup == some .secp384r1 && retry.cookie == some cookie &&
+    retry.cipherSuite == CipherSuite.aes256GcmSha384.code && retry.encoded == hrr.encoded)
+    "HelloRetryRequest fields"
 
   let ee ← must makeEncryptedExtensions "make EE"
   let _ ← must (Handshake.parseEncryptedExtensions ee) "parse EE"
@@ -429,15 +431,19 @@ def decodeRecords (wire : ByteArray) : IO (Array Record.RawRecord) := do
   expect decoder.buffered.isEmpty "record stream ended with a partial record"
   pure records
 
-def tlsFinishedVerifyData (trafficSecret transcript : ByteArray) : ByteArray :=
-  let finishedKey := TLS13.KeySchedule.expandLabel trafficSecret "finished"
-    ByteArray.empty TLS13.KeySchedule.hashLen
-  HaclStar.hmacSha256 finishedKey (HaclStar.sha256 transcript)
+def tlsFinishedVerifyData (hash : TLS13.KeySchedule.Hash)
+    (trafficSecret transcript : ByteArray) : ByteArray :=
+  let finishedKey := TLS13.KeySchedule.expandLabelFor hash trafficSecret "finished"
+    ByteArray.empty hash.length
+  hash.hmac finishedKey (hash.digest transcript)
 
 structure CertificateVerifyVector where
   name : String
   certificatePath : String
   algorithm : UInt16
+  group : Handshake.NamedGroup := .x25519
+  suite : CipherSuite := .chacha20Poly1305Sha256
+  legacySessionId : ByteArray := bytes 8 0xa5
   expectedTranscriptHashHex : String
   signatureHex : String
 
@@ -446,16 +452,16 @@ def rsaCertificateVerifyVector : CertificateVerifyVector := {
   certificatePath := "Test/Fixtures/TlsCertificateVerify/rsa.pem"
   algorithm := Handshake.rsaPssRsaeSha256
   expectedTranscriptHashHex :=
-    "368c513aa3d01a41d9fc4a8da5719b1a97d7dde25a08dc99f43637239d36ba82"
+    "6ee4d5f61128c3da17fdd619782ba70b7a05f2a49d0fc46811403ba8ae2c887a"
   signatureHex :=
-    "47438834ee11a837b4003b33a946b3aeb588978a5c1b244161fba3f6aa8859d6" ++
-    "912d6e8c5f5cfeac949c29d5207a5dc4e5b6333842016156f5627f6b7775933a" ++
-    "b7f4f08772441415c64860b27cfa84765d5ce5035dc8ad16d60d72de1f18ca34" ++
-    "9f7e76dddff7616b5d2e4505866da4ef55bdaf471737adca311e050e00f5e233c" ++
-    "73db9ee540aa5179d80e4ac2ce28ab1a768bf84f2e185cab324857ba3f936ca65" ++
-    "13836074d6de48e3ce04df94aade9bce9b69936ec0fd3dd277e6af947c99eb760" ++
-    "2d5007d600fe8c89d01f0a7cf0142c967555e8459f2446c6d1f12e12692a55b6" ++
-    "3f17f05109892cc1478165f1d7b2b58c7c0d8fe92c4d6dd68b3062780f177"
+    "05c0d1a8f5888b9c85fbd5fc82afc20169443fac65b048ebb06d63d96acd4851" ++
+    "3515de2a23ef10cd452bbdf533f8467fd16da8acb23b338abdd433dd0c1a872d" ++
+    "7557ac893bb172eacb3b64307acbc387f73d36d34129dccc7d7a9b14e6328ca2" ++
+    "bb85eaac575ad3260865144d8881a9976910fc38f873b0135e9db5afe5f0031b" ++
+    "df8478f7d2dc8506f84199d8f5fcb7fd3eae0c2df38807612d3c3791f0772496" ++
+    "cac22f731b3831f584b434f04c968b8161155e8b74759fc6a45180680860eb54" ++
+    "9984052c3b0a28023fa59f996f30fab21e4b5b761004775b0b3553270736059c" ++
+    "18e4b35886330881cf1f5b762e9cdff1ddf1beaca24191ded8a90e5f40a79a4a"
 }
 
 def p256CertificateVerifyVector : CertificateVerifyVector := {
@@ -463,11 +469,11 @@ def p256CertificateVerifyVector : CertificateVerifyVector := {
   certificatePath := "Test/Fixtures/TlsCertificateVerify/p256.pem"
   algorithm := Handshake.ecdsaSecp256r1Sha256
   expectedTranscriptHashHex :=
-    "bb2c338022742ce6e43e99f959f18a3a69b22510654c139069d2b159dc7fb866"
+    "f07991b1205b6d59c5ca0c248c53878fe5564c06f8d14f9a1ca1c1d60c5177d9"
   signatureHex :=
-    "3046022100be8664214c5f50bed8bea249cd122e896d400af8f6bd9979762eeb9c" ++
-    "32fde1b0022100a03da6a3b5d0a16ffc282c002159eb69c051faa1f1ec902e907" ++
-    "68f05eb3b5594"
+    "304502210092bc15d379a3c104fec4e725309834e8f0ba8a2178c65b36d2ce8a" ++
+    "9e3fa392f902206e26d6ed37a347d1c42392ed6c7bb3bfc948831ac8094a8bed" ++
+    "51bcca53dfbfb9"
 }
 
 def ed25519CertificateVerifyVector : CertificateVerifyVector := {
@@ -475,30 +481,71 @@ def ed25519CertificateVerifyVector : CertificateVerifyVector := {
   certificatePath := "Test/Fixtures/TlsCertificateVerify/ed25519.pem"
   algorithm := Handshake.ed25519
   expectedTranscriptHashHex :=
-    "3352d1586a02a02145b4a28363fbb06a520b69ee6496df910a53f844b0010958"
+    "f30c2911864c90ffe2bb975220e680b1d9766df35c85a76329b72eca132d5e29"
   signatureHex :=
-    "63fde6a0c6a018f241f25d163c006ee4e8b1f619a0ff9d19cd2893707d41e73b" ++
-    "86f9cacc969c4f255dd412dd5dc24cc4460643d8fbc6147adb45cb496874c701"
+    "d53d12e9ca1ebade0b1130f35ff7535b863c0858abc2369b446a0e2e82dafdc1" ++
+    "6c28b52ef4d6679ccf42125d418083d0be7833a645e8c2dc83a7fa1e539c6108"
 }
 
 def ed25519EmptySessionIdVector : CertificateVerifyVector :=
   { ed25519CertificateVerifyVector with
     name := "Ed25519-empty-session-id"
+    legacySessionId := .empty
     expectedTranscriptHashHex :=
-      "a40e84207b92becf29dbfe44f55a2991d81960413db3ae6899c695f8cb2ca873"
+      "bbf0bac149953adcbcf59f979e52fd6e0e089c6f05446b722932a39fbbb69556"
     signatureHex :=
-      "d1259cb7c9df4f9b92f87cd506a240e8ed04a6b9b7edeaf1b347a7e3bdb5a83" ++
-      "d21eafb66fcab02563350bf507679dae4a2b8c27d5080518be1e395f054f4260c"
+      "ce38b7657facd3fcb5a800c20d7693e6aaa2bd3e0b6a8b37ec605fa32e74ec67" ++
+      "e914086549e28f432638de09c081037f89005b5d4ddd78f84c9add7b0eef4401"
   }
 
 def ed25519P256KeyExchangeVector : CertificateVerifyVector :=
   { ed25519CertificateVerifyVector with
     name := "Ed25519-P256-key-exchange"
+    group := .secp256r1
+    suite := .aes128GcmSha256
     expectedTranscriptHashHex :=
-      "d9ca90f7686b9d776991ee32eaca1c769f1177ffe0557ac59c5c48e446a2224b"
+      "88549441b4ba1b34d724449bc5eb153aa0856a6a1bcedf416bbe95db46fd2771"
     signatureHex :=
-      "136ca2c5875875b9b4ec7a2acc2474515f573aaa29341792063504f0aa95f43c" ++
-      "3fb1b9ef6d462b0d94c7a8f536c1ce815060f3c1ae0fd1b1823cd75137953301"
+      "f921ed1615acd4c59a94de215e59da26bbfeda871c6a243d644a7f46fc8760e4" ++
+      "d49a4698e01381d63beb7bc91cfe927712be326190b0c6e1165d5303a2a27206"
+  }
+
+def hybridVector : CertificateVerifyVector :=
+  { ed25519CertificateVerifyVector with
+    name := "Ed25519-X25519MLKEM768"
+    group := .x25519mlkem768
+    suite := .aes256GcmSha384
+    expectedTranscriptHashHex :=
+      "3ad35a3dfcee1576e2ef72d74e4f3aa67213dd0d4dadcf2b7a7f3ec2526ee05a" ++
+      "4a6e5266072e65eaf953248ce5d7e745"
+    signatureHex :=
+      "f711aed48f7169aaaa62dda7235479fc1b533c1e57c29335308c2352e6574293" ++
+      "646cd357904b6e1c0a2d6be56fe961e9396c1b4c4a152165af0aa22894f72c0c"
+  }
+
+def p384RetryVector : CertificateVerifyVector :=
+  { ed25519CertificateVerifyVector with
+    name := "Ed25519-P384-HRR"
+    group := .secp384r1
+    suite := .aes256GcmSha384
+    expectedTranscriptHashHex :=
+      "2c2b827fd07d1d81c7bc44fecf5bc492fd6e42b526f8fca986c55228d75c9212" ++
+      "1a3f1d63a17c2bdcc51d42e54a0c2478"
+    signatureHex :=
+      "a82c37c6245c517538eb75fe5387e4ba4d7cda055827aedc60c8013ed540cc64" ++
+      "ae05f6448cb37230e5fe10a8d24aa9f185038da6e07aa2c3d076f871d87a6c04"
+  }
+
+def p521RetryVector : CertificateVerifyVector :=
+  { ed25519CertificateVerifyVector with
+    name := "Ed25519-P521-HRR"
+    group := .secp521r1
+    suite := .aes128GcmSha256
+    expectedTranscriptHashHex :=
+      "6753b9bae8afe1731027fea0b208bbf5f93331dd169dce1cda9359ec7b3927f6"
+    signatureHex :=
+      "8bd28cdb9ee4308e9e504dab04cff17626b9c7265e352247464145342ed3baa3" ++
+      "2498cea9901c60ec81f86f93fe67eacaec087e0a9089cdcdc0231e5462fb400b"
   }
 
 inductive CertificateVerifyMode where
@@ -538,93 +585,133 @@ structure SyntheticPeer where
   serverApplicationKeys : Record.TrafficKeys
   leafCertificate : ByteArray
 
+def initialGroups : Array Handshake.NamedGroup := #[.x25519mlkem768, .x25519, .secp256r1]
+
+/-- Ask for a deferred NIST share and independently rebuild the RFC 8446 §4.4.1
+transcript. The compatibility CCS precedes CH2, so it must not recur at Finished. -/
+def retryClient (state : Client.State) (first : Handshake.ClientHello)
+    (group : Handshake.NamedGroup) (suite : CipherSuite) (chunkSize : Nat) :
+    IO (Client.State × Handshake.ClientHello × ByteArray) := do
+  let cookie := bytes 8 0xab
+  let retry ← must (Handshake.encodeHelloRetryRequest first.legacySessionId
+    (some group) suite.code (some cookie)) "make HRR"
+  let wire ← must (Record.encodePlaintext .handshake retry.encoded) "frame HRR"
+  let second ← must (driveClientChunks state wire chunkSize) "feed HRR"
+  expect (second.state.phase == .waitingRetryServerHello &&
+    second.state.readKeys?.isNone && second.state.writeKeys?.isNone)
+    "HRR installed traffic keys"
+  let records ← decodeRecords second.wireBytes
+  expect (records.map (·.contentType) == #[.changeCipherSpec, .handshake] &&
+    records[0]!.fragment == ByteArray.mk #[1]) "expected CCS before second ClientHello"
+  let message ← must (Handshake.decode records[1]!.fragment) "decode second ClientHello"
+  let hello ← must (Handshake.parseClientHello message) "parse second ClientHello"
+  expect (hello.keyShareGroupIds == #[group.toUInt16] && hello.cookie == some cookie &&
+    hello.supportedGroups == first.supportedGroups && hello.cipherSuites == first.cipherSuites &&
+    hello.random == first.random && hello.legacySessionId == first.legacySessionId &&
+    hello.serverName == first.serverName) "unexpected second ClientHello"
+  let messageHash := ByteArray.mk #[254] ++ vec24 (suite.hash.digest first.encoded)
+  let transcript := messageHash ++ retry.encoded ++ hello.encoded
+  expect (second.state.transcript == transcript) "retry transcript mismatch"
+  pure (second.state, hello, transcript)
+
+def serverNistExchange (curve : HaclStar.ECDSA.Curve) (peerKey : ByteArray) :
+    IO (ByteArray × ByteArray) := do
+  let privateKey := (bytes (curve.scalarBytes - 1) 0).push 0x4b
+  let some publicKey := HaclStar.ECDSA.publicKey curve privateKey
+    | throw (IO.userError "synthetic server NIST scalar rejected")
+  let some secret := HaclStar.ECDH.ecdh curve privateKey peerKey
+    | throw (IO.userError "synthetic server NIST ECDH failed")
+  pure (publicKey, secret)
+
+def serverExchange (share : Handshake.ClientKeyShare) : IO (ByteArray × ByteArray) := do
+  let scalar := bytes 32 0x39
+  match share.group with
+  | .x25519 =>
+    let some secret := HaclStar.X25519.ecdh scalar share.keyExchange
+      | throw (IO.userError "synthetic server X25519 failed")
+    pure (HaclStar.X25519.base scalar, secret)
+  | .x25519mlkem768 =>
+    let some exchange := Hybrid.encapsulate .native scalar (bytes 32 0x5d) share.keyExchange
+      | throw (IO.userError "synthetic server X25519MLKEM768 failed")
+    pure exchange
+  | .secp256r1 => serverNistExchange .p256 share.keyExchange
+  | .secp384r1 => serverNistExchange .p384 share.keyExchange
+  | .secp521r1 => serverNistExchange .p521 share.keyExchange
+
 def prepareSyntheticPeer (chunkSize : Nat) (badFinished : Bool := false)
-    (legacySessionId : ByteArray := bytes 8 0xa5)
-    (selectedGroup : Handshake.NamedGroup := .x25519)
     (certificateVerifyVector : CertificateVerifyVector :=
       ed25519CertificateVerifyVector)
     (certificateVerifyMode : CertificateVerifyMode := .valid) :
     IO SyntheticPeer := do
+  let selectedGroup := certificateVerifyVector.group
+  let suite := certificateVerifyVector.suite
+  let hash := suite.hash
+  let legacySessionId := certificateVerifyVector.legacySessionId
   let clientPrivate := bytes 32 0x17
-  let clientP256Private :=
-    if selectedGroup == .secp256r1 then some (bytes 32 0x23) else none
+  let clientP256Private := bytes 32 0x23
   let started ← must (Client.start {
     clientRandom := bytes 32 0x21
     x25519Private := clientPrivate
-    p256Private := clientP256Private
+    p256Private := some clientP256Private
+    p384Private := some (bytes 48 0x24)
+    p521Private := some ((bytes 65 0).push 0x25)
+    mlkemSeed := some (bytes 64 0x26)
+    initialKeyShareGroups := some initialGroups
     legacySessionId
     serverName := some "db.example.test"
   }) "start TLS client"
-  let clientRecords ← decodeRecords started.wireBytes
-  expect (clientRecords.size == 1 &&
-    clientRecords[0]!.contentType == .handshake) "initial ClientHello record"
-  let clientHello ← must (Handshake.decode clientRecords[0]!.fragment)
-    "decode emitted ClientHello"
-  let clientShares ← must (extractClientHelloShares clientHello) "client key shares"
-  let some selectedClientShare := clientShares.find? (·.group == selectedGroup)
+  let clientRecord ← decodeSingleRecord started.wireBytes
+  expect (clientRecord.contentType == .handshake) "initial ClientHello record"
+  let clientHello ← must (Handshake.decode clientRecord.fragment) "decode emitted ClientHello"
+  let first ← must (Handshake.parseClientHello clientHello) "parse emitted ClientHello"
+  let some p256Public := HaclStar.P256.publicKey clientP256Private
+    | throw (IO.userError "synthetic client P-256 scalar rejected")
+  expect (first.cipherSuites == CipherSuite.all.toArray.map CipherSuite.code &&
+    first.supportedGroups == initialGroups ++ #[.secp384r1, .secp521r1] &&
+    first.keyShares.map (·.group) == initialGroups &&
+    first.keyShares[1]!.keyExchange == HaclStar.X25519.base clientPrivate &&
+    first.keyShares[2]!.keyExchange == p256Public) "unexpected initial TLS offer"
+  let (initialState, offer, prior) ←
+    if initialGroups.contains selectedGroup then
+      pure (started.state, first, first.encoded)
+    else
+      retryClient started.state first selectedGroup suite chunkSize
+  let some selectedClientShare := offer.keyShares.find? (·.group == selectedGroup)
     | throw (IO.userError s!"ClientHello omitted {repr selectedGroup} key share")
-  match selectedGroup with
-  | .x25519 =>
-    expect (selectedClientShare.keyExchange == HaclStar.X25519.base clientPrivate)
-      "ClientHello x25519 public key does not match private scalar"
-  | .secp256r1 =>
-    let some privateKey := clientP256Private
-      | throw (IO.userError "synthetic client P-256 private key missing")
-    let some expectedPublic := HaclStar.P256.publicKey privateKey
-      | throw (IO.userError "synthetic client P-256 scalar rejected")
-    expect (clientShares.map (·.group) == #[.x25519, .secp256r1] &&
-      selectedClientShare.keyExchange == expectedPublic)
-      "ClientHello P-256 share/order does not match private scalar"
-
-  let serverPrivate := if selectedGroup == .x25519 then bytes 32 0x39 else bytes 32 0x4b
-  let serverPublic ← match selectedGroup with
-    | .x25519 => pure (HaclStar.X25519.base serverPrivate)
-    | .secp256r1 =>
-      let some publicKey := HaclStar.P256.publicKey serverPrivate
-        | throw (IO.userError "synthetic server P-256 scalar rejected")
-      pure publicKey
+  let (serverPublic, sharedSecret) ← serverExchange selectedClientShare
   let serverHello ← must
-    (makeServerHelloForGroup (bytes 32 0x31) serverPublic selectedGroup legacySessionId)
-    "make ServerHello"
+    (Handshake.encodeServerHello (bytes 32 0x31) legacySessionId selectedGroup
+      serverPublic suite.code) "make ServerHello"
   let serverHelloWire ← must
     (Record.encodePlaintext .handshake serverHello.encoded) "frame ServerHello record"
   let afterServerHello ← must
-    (driveClientChunks started.state serverHelloWire chunkSize) "feed ServerHello"
+    (driveClientChunks initialState serverHelloWire chunkSize) "feed ServerHello"
   expect (afterServerHello.state.phase == .waitingEncryptedExtensions)
     "client did not install handshake keys after ServerHello"
   expect (afterServerHello.wireBytes.isEmpty && afterServerHello.plaintext.isEmpty)
     "ServerHello produced output"
 
-  let sharedSecret ← match selectedGroup with
-    | .x25519 =>
-      let some secret := HaclStar.X25519.ecdh serverPrivate selectedClientShare.keyExchange
-        | throw (IO.userError "synthetic server X25519 failed")
-      pure secret
-    | .secp256r1 =>
-      let some secret := HaclStar.P256.ecdh serverPrivate selectedClientShare.keyExchange
-        | throw (IO.userError "synthetic server P-256 ECDH failed")
-      pure secret
-  let emptyHash := HaclStar.sha256 ByteArray.empty
-  let earlySecret := TLS13.KeySchedule.earlySecret
+  let emptyHash := hash.digest ByteArray.empty
+  let earlySecret := TLS13.KeySchedule.earlySecretFor hash
   let handshakeSecret :=
-    TLS13.KeySchedule.handshakeSecret earlySecret sharedSecret emptyHash
-  let helloTranscript := clientHello.encoded ++ serverHello.encoded
-  let helloHash := HaclStar.sha256 helloTranscript
+    TLS13.KeySchedule.handshakeSecretFor hash earlySecret sharedSecret emptyHash
+  let helloTranscript := prior ++ serverHello.encoded
+  let helloHash := hash.digest helloTranscript
   let clientHandshakeSecret :=
-    TLS13.KeySchedule.deriveSecret handshakeSecret "c hs traffic" helloHash
+    TLS13.KeySchedule.deriveSecretFor hash handshakeSecret "c hs traffic" helloHash
   let serverHandshakeSecret :=
-    TLS13.KeySchedule.deriveSecret handshakeSecret "s hs traffic" helloHash
+    TLS13.KeySchedule.deriveSecretFor hash handshakeSecret "s hs traffic" helloHash
   let clientHandshakeKeys ← must
-    (Record.deriveTrafficKeys clientHandshakeSecret) "client handshake keys"
+    (Record.deriveTrafficKeys clientHandshakeSecret suite) "client handshake keys"
   let serverHandshakeKeys ← must
-    (Record.deriveTrafficKeys serverHandshakeSecret) "server handshake keys"
+    (Record.deriveTrafficKeys serverHandshakeSecret suite) "server handshake keys"
 
   let encryptedExtensions ← must makeEncryptedExtensions "make EncryptedExtensions"
   let leafCertificate ← readCertificateDER certificateVerifyVector.certificatePath
   let certificate ← must (makeCertificate leafCertificate) "make Certificate"
   let transcriptThroughCertificate :=
     helloTranscript ++ encryptedExtensions.encoded ++ certificate.encoded
-  let transcriptHash := HaclStar.sha256 transcriptThroughCertificate
+  let transcriptHash := hash.digest transcriptThroughCertificate
   expect
     (Pg.Crypto.toHexLower transcriptHash ==
       certificateVerifyVector.expectedTranscriptHashHex)
@@ -652,13 +739,13 @@ def prepareSyntheticPeer (chunkSize : Nat) (badFinished : Bool := false)
       transcriptThroughCertificate ++ certificateVerify.encoded
     | none => transcriptThroughCertificate
   let correctVerifyData :=
-    tlsFinishedVerifyData serverHandshakeSecret beforeServerFinished
+    tlsFinishedVerifyData hash serverHandshakeSecret beforeServerFinished
   let verifyData :=
     if badFinished then
       correctVerifyData.set! 0 (correctVerifyData.get! 0 ^^^ 1)
     else
       correctVerifyData
-  let serverFinished ← must (Handshake.encodeFinished verifyData) "make server Finished"
+  let serverFinished ← must (Handshake.encodeFinished verifyData hash) "make server Finished"
   let transcriptThroughServerFinished := beforeServerFinished ++ serverFinished.encoded
   let protectedHandshake :=
     encryptedExtensions.encoded ++ certificate.encoded ++
@@ -673,20 +760,20 @@ def prepareSyntheticPeer (chunkSize : Nat) (badFinished : Bool := false)
     (Record.encodePlaintext .changeCipherSpec (ByteArray.mk #[1])) "server CCS"
   let encryptedFlight := ccs ++ protectedWire
 
-  let masterSecret := TLS13.KeySchedule.masterSecret handshakeSecret emptyHash
-  let applicationHash := HaclStar.sha256 transcriptThroughServerFinished
+  let masterSecret := TLS13.KeySchedule.masterSecretFor hash handshakeSecret emptyHash
+  let applicationHash := hash.digest transcriptThroughServerFinished
   let clientApplicationSecret :=
-    TLS13.KeySchedule.deriveSecret masterSecret "c ap traffic" applicationHash
+    TLS13.KeySchedule.deriveSecretFor hash masterSecret "c ap traffic" applicationHash
   let serverApplicationSecret :=
-    TLS13.KeySchedule.deriveSecret masterSecret "s ap traffic" applicationHash
+    TLS13.KeySchedule.deriveSecretFor hash masterSecret "s ap traffic" applicationHash
   let clientApplicationKeys ← must
-    (Record.deriveTrafficKeys clientApplicationSecret) "client application keys"
+    (Record.deriveTrafficKeys clientApplicationSecret suite) "client application keys"
   let serverApplicationKeys ← must
-    (Record.deriveTrafficKeys serverApplicationSecret) "server application keys"
+    (Record.deriveTrafficKeys serverApplicationSecret suite) "server application keys"
 
   pure {
     selectedGroup
-    initialState := started.state
+    initialState
     serverHelloWire
     stateAfterServerHello := afterServerHello.state
     encryptedFlight
@@ -705,17 +792,16 @@ def prepareSyntheticPeer (chunkSize : Nat) (badFinished : Bool := false)
   }
 
 def completeSyntheticHandshake (chunkSize : Nat)
-    (legacySessionId : ByteArray := bytes 8 0xa5)
-    (selectedGroup : Handshake.NamedGroup := .x25519)
     (certificateVerifyVector : CertificateVerifyVector :=
       ed25519CertificateVerifyVector) :
     IO (SyntheticPeer × Client.State) := do
-  let peer ← prepareSyntheticPeer chunkSize false legacySessionId selectedGroup
-    certificateVerifyVector
+  let peer ← prepareSyntheticPeer chunkSize false certificateVerifyVector
+  let suite := certificateVerifyVector.suite
   let connected ← must
     (driveClientChunks peer.stateAfterServerHello peer.encryptedFlight chunkSize)
     s!"feed encrypted server flight/{chunkSize}"
   expect connected.state.connected s!"client did not connect under {chunkSize}-byte fragmentation"
+  expect (connected.state.suite == suite) "negotiated cipher suite"
   expect connected.plaintext.isEmpty "handshake surfaced application plaintext"
   expect (connected.state.leafCertificate? == some peer.leafCertificate)
     "client did not retain the leaf certificate"
@@ -725,8 +811,9 @@ def completeSyntheticHandshake (chunkSize : Nat)
 
   let clientRecords ← decodeRecords connected.wireBytes
   let encryptedFinished ←
-    if legacySessionId.isEmpty then do
-      expect (clientRecords.size == 1) "empty-SID client flight should contain only Finished"
+    if certificateVerifyVector.legacySessionId.isEmpty ||
+        peer.initialState.hrrCipherSuite?.isSome then do
+      expect (clientRecords.size == 1) "expected Finished without a compatibility CCS"
       pure clientRecords[0]!
     else do
       expect (clientRecords.size == 2) "compatibility client flight should contain CCS + Finished"
@@ -740,14 +827,20 @@ def completeSyntheticHandshake (chunkSize : Nat)
   expect (finishedPlaintext.contentType == .handshake) "client Finished inner type"
   let finishedMessage ← must
     (Handshake.decode finishedPlaintext.fragment) "decode client Finished"
-  let finished ← must (Handshake.parseFinished finishedMessage) "parse client Finished"
+  let finished ← must (Handshake.parseFinished finishedMessage suite.hash) "parse client Finished"
   let expectedVerifyData :=
-    tlsFinishedVerifyData peer.clientHandshakeKeys.secret
+    tlsFinishedVerifyData suite.hash peer.clientHandshakeKeys.secret
       peer.transcriptThroughServerFinished
   expect (finished.verifyData == expectedVerifyData) "client Finished verify_data"
   expect (connected.state.transcript.isEmpty &&
     connected.state.x25519Private.isEmpty &&
     connected.state.p256Private.isNone &&
+    connected.state.p384Private.isNone &&
+    connected.state.p521Private.isNone &&
+    connected.state.mlkemKeys.isNone &&
+    connected.state.initialHello?.isNone &&
+    connected.state.hrrCipherSuite?.isNone &&
+    connected.state.hrrSelectedGroup?.isNone &&
     connected.state.leafPublicKey?.isNone &&
     connected.state.handshakeSecret?.isNone &&
     connected.state.clientHandshakeTrafficSecret?.isNone &&
@@ -761,8 +854,16 @@ def testSyntheticHandshake : IO Unit := do
   for chunkSize in [1, 3, 7, 65536] do
     discard <| completeSyntheticHandshake chunkSize
   -- Zero-length session IDs deliberately opt out of compatibility CCS.
-  discard <| completeSyntheticHandshake 5 ByteArray.empty .x25519
-    ed25519EmptySessionIdVector
+  discard <| completeSyntheticHandshake 5 ed25519EmptySessionIdVector
+  for vector in [hybridVector, p384RetryVector, p521RetryVector] do
+    let (peer, state) ← completeSyntheticHandshake 7 vector
+    let payload := vector.name.toUTF8
+    let sent ← must (Client.sealApplication state payload) "seal after handshake"
+    let record ← decodeSingleRecord sent.wireBytes
+    let (_, opened) ← must (Record.open peer.clientApplicationKeys record)
+      s!"{vector.name}: decrypt application data"
+    expect (opened.contentType == .applicationData && opened.fragment == payload)
+      s!"{vector.name}: application traffic keys disagree"
 
   let badPeer ← prepareSyntheticPeer 3 true
   match driveClientChunks badPeer.stateAfterServerHello badPeer.encryptedFlight 3 with
@@ -771,7 +872,6 @@ def testSyntheticHandshake : IO Unit := do
   | .ok _ => throw (IO.userError "bad server Finished was accepted")
 
 def testCertificateVerify : IO Unit := do
-  let sessionId := bytes 8 0xa5
   -- Each captured OpenSSL signature covers the deterministic raw synthetic
   -- transcript through Certificate. Completion proves the engine dispatches
   -- on the wire scheme and the leaf SPKI for all three supported key types.
@@ -780,11 +880,10 @@ def testCertificateVerify : IO Unit := do
       p256CertificateVerifyVector,
       ed25519CertificateVerifyVector
     ] do
-    let (_, connected) ←
-      completeSyntheticHandshake 3 sessionId .x25519 vector
+    let (_, connected) ← completeSyntheticHandshake 3 vector
     expect connected.connected s!"{vector.name}: CertificateVerify handshake"
 
-  let tampered ← prepareSyntheticPeer 3 false sessionId .x25519
+  let tampered ← prepareSyntheticPeer 3 false
     ed25519CertificateVerifyVector .tamperedSignature
   match driveClientChunks tampered.stateAfterServerHello tampered.encryptedFlight 3 with
   | .error .certificateVerifyFailed => pure ()
@@ -820,7 +919,7 @@ def testCertificateVerify : IO Unit := do
     fatalPlaintext.fragment == ByteArray.mk #[2, 51])
     "CertificateVerify failure alert payload"
 
-  let mismatch ← prepareSyntheticPeer 3 false sessionId .x25519
+  let mismatch ← prepareSyntheticPeer 3 false
     ed25519CertificateVerifyVector
     (.scheme Handshake.ecdsaSecp256r1Sha256)
   match driveClientChunks mismatch.stateAfterServerHello mismatch.encryptedFlight 3 with
@@ -836,7 +935,7 @@ def testCertificateVerify : IO Unit := do
         some 47)
     "CertificateVerify scheme mismatch did not map to illegal_parameter"
 
-  let forbidden ← prepareSyntheticPeer 3 false sessionId .x25519
+  let forbidden ← prepareSyntheticPeer 3 false
     rsaCertificateVerifyVector (.scheme Handshake.rsaPkcs1Sha256)
   match driveClientChunks forbidden.stateAfterServerHello forbidden.encryptedFlight 3 with
   | .error (.certificateVerifySchemeMismatch algorithm) =>
@@ -846,7 +945,7 @@ def testCertificateVerify : IO Unit := do
     throw (IO.userError s!"PKCS#1 CertificateVerify: unexpected error {error}")
   | .ok _ => throw (IO.userError "TLS 1.3 PKCS#1 CertificateVerify was accepted")
 
-  let omitted ← prepareSyntheticPeer 3 false sessionId .x25519
+  let omitted ← prepareSyntheticPeer 3 false
     ed25519CertificateVerifyVector .omitted
   match driveClientChunks omitted.stateAfterServerHello omitted.encryptedFlight 3 with
   | .error (.unexpectedHandshake .waitingCertificateVerify actual) =>
@@ -897,10 +996,7 @@ def testCertificateListRetention : IO Unit := do
     throw (IO.userError "malformed intermediate certificate was retained")
 
 def testP256Client : IO Unit := do
-  let sessionId := bytes 8 0xb6
-  let (peer, connectedState) ←
-    completeSyntheticHandshake 3 sessionId .secp256r1
-      ed25519P256KeyExchangeVector
+  let (peer, connectedState) ← completeSyntheticHandshake 3 ed25519P256KeyExchangeVector
   expect (peer.selectedGroup == .secp256r1 && connectedState.connected)
     "P-256 synthetic handshake did not connect"
   let payload := "P-256 application traffic".toUTF8
@@ -914,6 +1010,7 @@ def testP256Client : IO Unit := do
 
   -- The SEC1 shape is valid, so the handshake codec accepts it; (0,0) is not
   -- on P-256, and the ECDH primitive must reject it before any key is derived.
+  let sessionId := bytes 8 0xb6
   let clientStarted ← must (Client.start {
     clientRandom := bytes 32 0x61
     x25519Private := bytes 32 0x17

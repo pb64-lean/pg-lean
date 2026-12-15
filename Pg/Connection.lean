@@ -15,6 +15,7 @@ public import Pg.Config
 public import Pg.Error
 public import Pg.StatementCache
 public import Pg.Types.Codec
+import HaclStar.Random
 
 public section
 
@@ -199,6 +200,9 @@ structure ConnState where
   /-- Monotone source for internally generated transaction savepoint names. -/
   nextSavepoint : Nat := 0
   life : Life := .open
+  /-- Closing the channel normally drains sealed records. A peer fatal alert
+  instead revokes permission to send records still waiting in the FIFO. -/
+  abortWriter : Bool := false
   /-- COPY reverses or streams the wire direction.  No later batch is admitted
   until its ReadyForQuery boundary has retired this owner. -/
   exclusiveOwner : Option Machine.OwnerId := none
@@ -300,14 +304,26 @@ private def sendWire (socket : TCP.Socket.Client) (bytes : ByteArray) : Async Un
   if bytes.size > 0 then
     socket.send bytes
 
-private def sendTlsFatalAlert (socket : TCP.Socket.Client)
-    (state : Tls.Client.State) (error : Tls.Client.Error) : Async Unit := do
-  let some description := error.fatalAlertDescription?
-    | return
-  match Tls.Client.sealFatalAlert state description with
-  | .error _ => pure ()
-  | .ok output =>
-    try sendWire socket output.wireBytes catch _ => pure ()
+private inductive TlsFailureReply where
+  | abort
+  | flush (committed alert : ByteArray)
+
+/-- A peer alert invalidates *all* pending output. Only a local error can
+use the write epoch reached by a preceding Finished or KeyUpdate. -/
+private def tlsFailureReply (failure : Tls.Client.Failure) : TlsFailureReply :=
+  match failure.error with
+  | .peerAlert .. | .peerClosedDuringHandshake => .abort
+  | error =>
+    let alert := Tls.Client.sealFatalAlert failure.state (error.fatalAlertDescription?.getD 80)
+    .flush failure.wireBytes ((alert.toOption.map (·.wireBytes)).getD .empty)
+
+private def sendTlsFailure (socket : TCP.Socket.Client) (reply : TlsFailureReply) : Async Unit := do
+  if let .flush committed alert := reply then
+    -- If the prefix send fails, the alert's sequence number is unusable.
+    try
+      sendWire socket committed
+      sendWire socket alert
+    catch _ => pure ()
 
 -- Startup and TLS handshake reads use a fixed request. Only the steady-state
 -- reader supplies a size from the adaptive policy.
@@ -324,7 +340,15 @@ private def shutdownSocket (socket : TCP.Socket.Client) : Async Unit := do
 private def tlsFailure (context : String) (e : Tls.Client.Error) : IO.Error :=
   IO.userError s!"TLS {context}: {e}"
 
-/-- Apply the libpq peer-verification policy after Finished, while the socket
+/-- RFC 6066 §3 permits only a DNS name without its trailing root dot in SNI.
+Verification still uses the original host, including for IP connections. -/
+def tlsServerName? (host : String) : Option String :=
+  let name := if host.endsWith "." then (host.dropEnd 1).toString else host
+  if name.isEmpty || (TLS13.X509.Hostname.parseIPLiteral name).isSome ||
+      !TLS13.X509.PeerNames.validDNSHost name then none
+  else some name
+
+/-- Apply chain and SAN-only identity checks after Finished, while the socket
 is still owned by startup. The TLS engine has already strict-parsed the exact
 Certificate-list bytes and verified CertificateVerify proof of possession. -/
 private def verifyTlsPeer (cfg : ConnectConfig) (state : Tls.Client.State) :
@@ -362,12 +386,26 @@ private def sealTransportBytes (tls : Option (IO.Ref Tls.Client.State))
   match tls with
   | none => pure bytes
   | some ref =>
-    let state ← ref.get
-    match Tls.Client.sealApplication state bytes with
-    | .error e => throw (tlsFailure "write failed" e)
-    | .ok output =>
-      ref.set output.state
-      pure output.wireBytes
+    let mut state ← ref.get
+    let mut wire := ByteArray.empty
+    -- One PostgreSQL write can cross the rekey threshold. Protect the
+    -- KeyUpdate with the old keys before sealing the next record.
+    let limit := Tls.Record.maxPlaintextLength
+    for offset in [0:bytes.size:limit] do
+      if state.writeKeys?.any (·.shouldRekey) then
+        match Tls.Client.requestKeyUpdate state false with
+        | .error e => throw (tlsFailure "key update failed" e)
+        | .ok update =>
+          wire := wire ++ update.wireBytes
+          state := update.state
+      let chunk := if bytes.size ≤ limit then bytes else bytes.extract offset (offset + limit)
+      match Tls.Client.sealApplication state chunk with
+      | .error e => throw (tlsFailure "write failed" e)
+      | .ok output =>
+        wire := if wire.isEmpty then output.wireBytes else wire ++ output.wireBytes
+        state := output.state
+    ref.set state
+    pure wire
 
 /-- Protect and write application bytes during single-threaded startup or a
 fresh cancellation connection. -/
@@ -380,8 +418,8 @@ private def sendTransport (socket : TCP.Socket.Client)
     throw e
 
 private inductive OpenTransportResult where
-  | ok (plaintext : Option ByteArray) (reply : ByteArray)
-  | error (failure : IO.Error) (alert : ByteArray)
+  | ok (plaintext : Option ByteArray) (reply : ByteArray) (peerClosed : Bool := false)
+  | error (error : Tls.Client.Error) (reply : TlsFailureReply)
 
 /-- Advance the TLS read sequence.  Generated control bytes are returned to
 the caller for the single writer; this function itself never writes. -/
@@ -393,19 +431,14 @@ private def openTransportBytes (tls : Option (IO.Ref Tls.Client.State))
     let state ← ref.get
     match Tls.Client.feedWithFailure state chunk with
     | .error failure =>
-      let alert := match failure.error.fatalAlertDescription? with
-        | none => ByteArray.empty
-        | some description =>
-          match Tls.Client.sealFatalAlert failure.state description with
-          | .ok output => output.wireBytes
-          | .error _ => ByteArray.empty
-      pure (.error (tlsFailure "read failed" failure.error) alert)
+      ref.set failure.state.terminate
+      pure (.error failure.error (tlsFailureReply failure))
     | .ok output =>
       ref.set output.state
       let plaintext :=
-        if output.plaintext.isEmpty && output.state.closed then none
+        if output.plaintext.isEmpty && output.state.peerClosed then none
         else some output.plaintext
-      pure (.ok plaintext output.wireBytes)
+      pure (.ok plaintext output.wireBytes output.state.peerClosed)
 
 /-- Seal application data while its coordinator admission is sequenced, then
 enqueue only socket-ready bytes.  Callers hold `conn.state`; the nested lock
@@ -428,6 +461,18 @@ private def enqueueApplicationLocked (conn : Connection) (bytes : ByteArray) :
   catch e =>
     pure (.error (.transport (toString e)))
 
+/-- Best-effort close of the local write direction. The caller owns this
+transport exclusively or holds the TLS lock. -/
+private def sealCloseNotify (ref : IO.Ref Tls.Client.State) : IO ByteArray := do
+  let state ← ref.get
+  match Tls.Client.closeNotify state with
+  | .error _ =>
+    ref.set state.terminate
+    pure ByteArray.empty
+  | .ok output =>
+    ref.set output.state
+    pure output.wireBytes
+
 /-- Feed one raw socket chunk through TLS. `some #[]` means a control-only TLS
 record (for example NewSessionTicket); `none` means authenticated close_notify.
 Any generated control reply (currently KeyUpdate) is written before returning.
@@ -436,14 +481,17 @@ private def decodeTransport (socket : TCP.Socket.Client)
     (tls : Option (IO.Ref Tls.Client.State)) (chunk : ByteArray) :
     Async (Option ByteArray) := do
   match ← openTransportBytes tls chunk with
-  | .error error alert =>
-      try sendWire socket alert catch _ => pure ()
+  | .error error reply =>
+      sendTlsFailure socket reply
       shutdownSocket socket
-      throw error
-  | .ok plaintext reply =>
+      throw (tlsFailure "read failed" error)
+  | .ok plaintext reply peerClosed =>
       try sendWire socket reply catch e =>
         shutdownSocket socket
         throw e
+      if peerClosed then
+        if let some ref := tls then
+          try sendWire socket (← sealCloseNotify ref) catch _ => pure ()
       pure plaintext
 
 private partial def recvTransport (socket : TCP.Socket.Client)
@@ -453,7 +501,7 @@ private partial def recvTransport (socket : TCP.Socket.Client)
     match tls with
     | none => pure none
     | some ref =>
-      if (← ref.get).peerClosed then
+      if (Tls.Client.receiveEOF (← ref.get)).isOk then
         pure none
       else
         throw (IO.userError "TLS connection closed without close_notify")
@@ -1070,12 +1118,14 @@ private def applyRouteActions (conn : Connection) (actions : RouteActions) : IO 
     discard <| action.channel.trySend action.data
   for channel in actions.closeCopyData do
     discard <| channel.close.toBaseIO
-  for fields in actions.notices do
-    conn.onNotice fields
   for notification in actions.notifications do
     discard <| conn.notifications.trySend notification
   if actions.resolveDrained then
     discard <| conn.drained.resolve ()
+
+private def deliverNotices (conn : Connection) (actions : RouteActions) : IO Unit := do
+  for fields in actions.notices do
+    conn.onNotice fields
 
 private def failedState (st : ConnState) : ConnState :=
   { st with
@@ -1231,124 +1281,152 @@ private def finishFailure (conn : Connection) (error : Error)
   discard <| conn.notifications.close.toBaseIO
   discard <| conn.outbound.close.toBaseIO
 
+/-- The coordinator is held. No further records can be sealed after a
+transport failure, even if another task already detached the callers. -/
+private def terminateTlsLocked (conn : Connection) : IO Unit := do
+  if let some ref := conn.tls then
+    conn.tlsLock.atomically do ref.set (← ref.get).terminate
+
+private def abortLocked (conn : Connection) : Std.AtomicT ConnState IO (Array PendingCall) := do
+  terminateTlsLocked conn
+  modifyGet fun st => detachFailure { st with abortWriter := true }
+
 private def failConnection (conn : Connection) (error : Error) : IO Unit := do
-  let calls ← conn.state.atomically do
-    modifyGet fun st =>
-      if st.life == .closed then
-        (#[], st)
-      else
-        detachFailure st
-  finishFailure conn error calls
+  let failure? ← conn.state.atomically do
+    let cause ← match error, conn.tls with
+      | .disconnected, some ref => conn.tlsLock.atomically do
+        if (Tls.Client.receiveEOF (← ref.get)).isOk then pure Error.disconnected
+        else pure (.transport "TLS connection closed without close_notify")
+      | _, _ => pure error
+    -- Only the task detaching the calls may close the notification channel.
+    -- A concurrent reader may still be delivering its final actions.
+    if (← get).life == .closed then
+      unless cause matches .disconnected do terminateTlsLocked conn
+      return none
+    let calls ← match cause with
+      | .disconnected => modifyGet detachFailure
+      | _ => abortLocked conn
+    return some (cause, calls)
+  if let some (cause, calls) := failure? then finishFailure conn cause calls
 
 private partial def writerLoop (conn : Connection) : Async Unit := do
   match ← await (← conn.outbound.recv) with
   | none => pure ()
   | some (.wire wire) =>
+    -- Channel close leaves queued values readable. Order permission for
+    -- each TLS send with the reader's abort, then release the lock for I/O.
+    if conn.tls.isSome then
+      if ← conn.state.atomically (do pure (← get).abortWriter) then
+        while (← conn.outbound.tryRecv).isSome do pure ()
+        return
     try
       sendWire conn.socket wire
       writerLoop conn
     catch e =>
       failConnection conn (.transport (toString e))
-      try conn.socket.shutdown catch _ => pure ()
+      shutdownSocket conn.socket
+
+private def enqueueTlsWire (conn : Connection) (wire : ByteArray) : IO Bool := do
+  if wire.isEmpty then return true
+  conn.outbound.trySend (.wire wire)
+
+/-- Queue a close_notify after all previously sealed records. The caller
+holds the coordinator lock, and the writer owns the eventual socket send. -/
+private def enqueueCloseNotifyLocked (conn : Connection) : IO Bool := do
+  let some ref := conn.tls | return true
+  let wire ← conn.tlsLock.atomically do sealCloseNotify ref
+  enqueueTlsWire conn wire
 
 private inductive ReaderOutcome where
   | stop
-  | failed (error : Error) (calls : Array PendingCall)
+  | abort (error : Error) (calls : Array PendingCall)
+  | failed (error : Error) (calls : Array PendingCall) (finalActions : Option RouteActions := none)
   | continued (actions : Option RouteActions)
+
+/-- A PostgreSQL failure still leaves a usable TLS write direction. Queue
+close_notify before detaching callers, preserving the original error. -/
+private def closeReaderLocked (conn : Connection) (error : Error)
+    (actions : Option RouteActions := none) : Std.AtomicT ConnState IO ReaderOutcome := do
+  let queued ← enqueueCloseNotifyLocked conn
+  unless queued && (error matches .disconnected) do terminateTlsLocked conn
+  return .failed error (← modifyGet detachFailure) actions
+
+/-- The coordinator orders TLS read transitions, generated replies, application
+sealing and writer-queue insertion. No socket I/O runs under either lock. -/
+private def processWireChunk (conn : Connection) (wireChunk : ByteArray) : IO ReaderOutcome :=
+  conn.state.atomically do
+    let st ← get
+    if st.life == .closed then return .stop
+    let opened ← match conn.tls with
+      | none => pure (.ok (some wireChunk) ByteArray.empty)
+      | some _ => conn.tlsLock.atomically do openTransportBytes conn.tls wireChunk
+    match opened with
+    | .error error reply =>
+      let cause := Error.transport (toString (tlsFailure "read failed" error))
+      match reply with
+      | .abort =>
+        let calls ← modifyGet fun current => detachFailure { current with abortWriter := true }
+        return .abort cause calls
+      | .flush committed alert =>
+        if ← enqueueTlsWire conn committed then
+          discard <| enqueueTlsWire conn alert
+        return .failed cause (← modifyGet detachFailure)
+    | .ok plaintext tlsReply peerClosed =>
+      unless ← enqueueTlsWire conn tlsReply do
+        return .abort .closed (← abortLocked conn)
+      let mut actions? := none
+      if let some chunk := plaintext then
+        unless chunk.isEmpty do
+          match Machine.feedSpans st.machine chunk with
+          | .error e => return ← closeReaderLocked conn (.fatal e)
+          | .ok (machine, events, out) =>
+            if let .error error ← enqueueApplicationLocked conn out then
+              return ← closeReaderLocked conn error
+            let actions ← modifyGet fun current =>
+              let (next, actions) := routeSpanEvents { current with machine } events
+              (actions, next)
+            actions? := some actions
+      if peerClosed then
+        -- Route the last records before detaching the remaining calls.
+        return ← closeReaderLocked conn .disconnected actions?
+      return .continued actions?
 
 private partial def readerLoop (conn : Connection)
     (receiveSizing : ReceiveSizing := {}) : Async Unit := do
   try
     match ← recvWire conn.socket receiveSizing.bytes with
     | none =>
-      let cleanTlsEof ← conn.tlsLock.atomically do
-        match conn.tls with
-        | none => pure true
-        | some ref => pure (← ref.get).peerClosed
-      failConnection conn (if cleanTlsEof then .disconnected
-        else .transport "TLS connection closed without close_notify")
+      failConnection conn .disconnected
+      shutdownSocket conn.socket
     | some wireChunk =>
       let nextReceiveSizing := receiveSizing.afterRead wireChunk.size
-      -- The coordinator orders TLS read transitions, generated TLS replies,
-      -- application sealing, and writer-queue insertion.  In particular a
-      -- KeyUpdate reply is queued before any caller can seal later data.
-      let outcome ← conn.state.atomically do
-        let st ← get
-        if st.life == .closed then
-          pure ReaderOutcome.stop
-        else
-          -- As on the write side, plaintext has no record-layer state.  The
-          -- reader is unique, so only TLS connections need the nested lock.
-          let opened ← match conn.tls with
-            | none => pure (.ok (some wireChunk) ByteArray.empty)
-            | some _ => conn.tlsLock.atomically do
-              openTransportBytes conn.tls wireChunk
-          match opened with
-          | .error error alert =>
-            unless alert.isEmpty do discard <| conn.outbound.trySend (.wire alert)
-            let calls ← modifyGet detachFailure
-            pure (.failed (.transport (toString error)) calls)
-          | .ok plaintext tlsReply =>
-            if !tlsReply.isEmpty && !(← conn.outbound.trySend (.wire tlsReply)) then
-              let calls ← modifyGet detachFailure
-              pure (.failed .closed calls)
-            else
-              match plaintext with
-              | none =>
-                -- The TLS engine models half-close explicitly. PostgreSQL has
-                -- no useful work after the peer closes its write direction,
-                -- so reciprocate under the same ordering critical section.
-                let closeWire ← conn.tlsLock.atomically do
-                  match conn.tls with
-                  | none => pure ByteArray.empty
-                  | some ref =>
-                    match Tls.Client.closeNotify (← ref.get) with
-                    | .error _ => pure ByteArray.empty
-                    | .ok output =>
-                      ref.set output.state
-                      pure output.wireBytes
-                unless closeWire.isEmpty do
-                  discard <| conn.outbound.trySend (.wire closeWire)
-                let calls ← modifyGet detachFailure
-                pure (.failed .disconnected calls)
-              | some chunk =>
-                if chunk.isEmpty then
-                  pure (.continued none)
-                else
-                  match Machine.feedSpans st.machine chunk with
-                  | .error e =>
-                    let calls ← modifyGet detachFailure
-                    pure (.failed (.fatal e) calls)
-                  | .ok (machine, events, out) =>
-                    match ← enqueueApplicationLocked conn out with
-                    | .error error =>
-                      let calls ← modifyGet detachFailure
-                      pure (.failed error calls)
-                    | .ok () =>
-                      let actions ← modifyGet fun current =>
-                        let (next, actions) :=
-                          routeSpanEvents { current with machine } events
-                        (actions, next)
-                      pure (.continued (some actions))
-      match outcome with
+      match ← processWireChunk conn wireChunk with
       | .stop => pure ()
-      | .failed error calls =>
+      | .abort error calls =>
+        -- Do not wait for the writer or flush pending application records.
         finishFailure conn error calls
-        -- `finishFailure` closes the queue, so the sole writer can flush a
-        -- queued TLS alert/close_notify before the socket is torn down.
+        shutdownSocket conn.socket
+      | .failed error calls finalActions =>
+        if let some actions := finalActions then applyRouteActions conn actions
+        finishFailure conn error calls
+        -- A handler may reenter close (which awaits closeDone), or throw.
+        if let some actions := finalActions then
+          try deliverNotices conn actions catch _ => pure ()
+        -- The writer can now flush a local alert or close_notify.
         if let some writer := (← conn.background.get).writer then
           try
             discard <| Async.race (Async.ofAsyncTask writer)
               (Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat 1000))
           catch _ => pure ()
-        try conn.socket.shutdown catch _ => pure ()
+        shutdownSocket conn.socket
       | .continued none => readerLoop conn nextReceiveSizing
       | .continued (some actions) =>
         applyRouteActions conn actions
+        deliverNotices conn actions
         readerLoop conn nextReceiveSizing
   catch e =>
     failConnection conn (.transport (toString e))
-    try conn.socket.shutdown catch _ => pure ()
+    shutdownSocket conn.socket
 
 private def startBackgroundTasks (conn : Connection) : IO Unit := do
   let writer ← Async.toIO (writerLoop conn)
@@ -1403,44 +1481,47 @@ private def recvSslResponse (socket : TCP.Socket.Client) (deadline : Option Nat)
 private def startTls (socket : TCP.Socket.Client) (cfg : ConnectConfig)
     (deadline : Option Nat) :
     Async (IO.Ref Tls.Client.State) := do
-  let mut initial? : Option Tls.Client.Output := none
-  while initial?.isNone do
-    let entropy ← IO.getRandomBytes 128
-    let clientCfg : Tls.Client.Config := {
-      serverName := if cfg.host.isEmpty then none else some cfg.host
-      clientRandom := entropy.extract 0 32
-      legacySessionId := entropy.extract 32 64
-      x25519Private := entropy.extract 64 96
-      p256Private := some (entropy.extract 96 128) }
-    match Tls.Client.start clientCfg with
-    | .ok output => initial? := some output
-    | .error (.invalidPrivateKey .secp256r1) =>
-      -- Uniform 256-bit samples very rarely fall outside the P-256 scalar
-      -- range. Rejection sampling preserves uniformity without a bignum shim.
-      pure ()
+  let clientCfg : Tls.Client.Config := {
+    serverName := tlsServerName? cfg.host
+    clientRandom := ← HaclStar.Random.bytes 32
+    legacySessionId := ← HaclStar.Random.bytes 32
+    x25519Private := ← HaclStar.Random.sampleX25519Private
+    p256Private := some (← HaclStar.Random.sampleScalar .p256)
+    p384Private := some (← HaclStar.Random.sampleScalar .p384)
+    p521Private := some (← HaclStar.Random.sampleScalar .p521)
+    mlkemSeed := some (← HaclStar.Random.sampleMLKEMSeed)
+    cipherSuites := Tls.CipherSuite.all.toArray
+    -- P-384 and P-521 remain available via HelloRetryRequest.
+    initialKeyShareGroups := some #[.x25519mlkem768, .x25519, .secp256r1] }
+  let initial ← match Tls.Client.start clientCfg with
+    | .ok output => pure output
     | .error e => throw (tlsFailure "handshake setup failed" e)
-  let initial := initial?.get!
   sendWire socket initial.wireBytes
-  let mut state := initial.state
-  while !state.connected do
+  let ref ← IO.mkRef initial.state
+  while !(← ref.get).connected do
     let some chunk? ← timedIOUntil deadline (recvWire socket)
       | throw (IO.userError s!"TLS handshake with {cfg.host} timed out")
     let some chunk := chunk?
       | throw (IO.userError "server closed the connection during TLS handshake")
-    let output ← match Tls.Client.feedWithFailure state chunk with
-      | .ok output => pure output
-      | .error failure =>
-        sendTlsFatalAlert socket failure.state failure.error
-        throw (tlsFailure "handshake failed" failure.error)
-    state := output.state
-    -- Application bytes before the server Finished are forbidden by the TLS
-    -- engine. Once it reports connected, PostgreSQL still cannot have replied:
-    -- its StartupMessage has not been sent yet.
-    unless output.plaintext.isEmpty do
-      throw (IO.userError "TLS server sent application data before PostgreSQL startup")
-    sendWire socket output.wireBytes
-  verifyTlsPeer cfg state
-  IO.mkRef state
+    match ← openTransportBytes (some ref) chunk with
+    | .error error reply =>
+      sendTlsFailure socket reply
+      throw (tlsFailure "handshake failed" error)
+    | .ok plaintext reply _ =>
+      -- Even after Finished, PostgreSQL cannot have replied before StartupMessage.
+      if plaintext.any (fun bytes => !bytes.isEmpty) then
+        throw (IO.userError "TLS server sent application data before PostgreSQL startup")
+      sendWire socket reply
+  let state ← ref.get
+  try verifyTlsPeer cfg state catch e =>
+    ref.set state.terminate
+    if state.writeKeys?.isSome then
+      sendTlsFailure socket (tlsFailureReply { state, error := .badCertificate (toString e) })
+    throw e
+  if state.peerClosed then
+    try sendWire socket (← sealCloseNotify ref) catch _ => pure ()
+    throw (IO.userError (toString Error.disconnected))
+  pure ref
 
 /-- The transport an individual connection attempt uses. -/
 inductive ConnectPolicy where
@@ -1544,6 +1625,11 @@ private def connectAttempt (cfg : ConnectConfig) (onNotice : ErrorFields → IO 
           shutdownSocket socket
           return .error e
         | .ok (m', events, out) =>
+          -- A startup reply, even ReadyForQuery, can share a read with
+          -- close_notify. Never hand an already closed peer to the reader.
+          if let some ref := tls then
+            if (Tls.Client.receiveEOF (← ref.get)).isOk then
+              throw (IO.userError (toString Error.disconnected))
           m := m'
           sendTransport socket tls out
           for ev in events do
@@ -1893,7 +1979,7 @@ private def submitBatch (conn : Connection) (reqs : Array Machine.Request)
           -- while the coordinator is held.
           match ← enqueueApplicationLocked conn bytes with
           | .error error =>
-            let calls ← modifyGet detachFailure
+            let calls ← abortLocked conn
             pure (.failed error calls)
           | .ok () =>
             modifyGet fun current =>
@@ -1935,7 +2021,7 @@ private def submitSpanBatch (conn : Connection) (reqs : Array Machine.Request) :
           let call := PendingCall.spans owner completion
           match ← enqueueApplicationLocked conn bytes with
           | .error error =>
-            let calls ← modifyGet detachFailure
+            let calls ← abortLocked conn
             pure (.failed error calls)
           | .ok () =>
             modifyGet fun current =>
@@ -2005,7 +2091,7 @@ writer, failure, pending, and owner transaction remain identical to
           let call := PendingCall.spans owner completion
           match ← enqueueApplicationLocked conn bytes with
           | .error error =>
-            let calls ← modifyGet detachFailure
+            let calls ← abortLocked conn
             pure (.failed error calls)
           | .ok () =>
             modifyGet fun current =>
@@ -2035,7 +2121,7 @@ private def submitCopyControl (conn : Connection) (owner : Machine.OwnerId)
       | .ok (machine, bytes) =>
         match ← enqueueApplicationLocked conn bytes with
         | .error error =>
-          let calls ← modifyGet detachFailure
+          let calls ← abortLocked conn
           pure (.failed error calls)
         | .ok () =>
           modifyGet fun current => (.ok (), { current with machine })
@@ -2520,13 +2606,7 @@ def cancel (conn : Connection) : Async Unit := do
         else pure none
       sendTransport socket tls (encodeCancelRequest key.processId key.secret)
       if let some ref := tls then
-        try
-          let output ← match Tls.Client.closeNotify (← ref.get) with
-            | .ok output => pure output
-            | .error e => throw (tlsFailure "cancellation shutdown failed" e)
-          ref.set output.state
-          sendWire socket output.wireBytes
-        catch _ => pure ()
+        try sendWire socket (← sealCloseNotify ref) catch _ => pure ()
       shutdownSocket socket
     catch e =>
       shutdownSocket socket
@@ -2597,7 +2677,7 @@ def close (conn : Connection) : Async Unit := do
     return
   if drainNow then discard <| conn.drained.resolve ()
   discard <| await conn.drained
-  let closeFailure? ← conn.state.atomically do
+  let closeFailure? ← conn.state.atomically (m := IO) do
     let st ← get
     if st.life == .closed then pure none
     else
@@ -2607,21 +2687,14 @@ def close (conn : Connection) : Async Unit := do
         | .ok result => result
       match ← enqueueApplicationLocked conn terminateBytes with
       | .error error =>
-        let calls ← modifyGet detachFailure
+        let calls ← abortLocked conn
         pure (some (error, calls))
       | .ok () =>
         -- Every earlier application item is already sealed and ahead of
         -- Terminate in the writer FIFO.  Advancing TLS to close_notify here
         -- therefore cannot invalidate a deferred application seal.
-        let closeWire ← conn.tlsLock.atomically do
-          match conn.tls with
-          | none => pure ByteArray.empty
-          | some ref =>
-            match Tls.Client.closeNotify (← ref.get) with
-            | .error _ => pure ByteArray.empty
-            | .ok output => ref.set output.state; pure output.wireBytes
-        if !closeWire.isEmpty && !(← conn.outbound.trySend (.wire closeWire)) then
-          let calls ← modifyGet detachFailure
+        if !(← enqueueCloseNotifyLocked conn) then
+          let calls ← abortLocked conn
           pure (some (Error.closed, calls))
         else
           modifyGet fun current => (none, { current with machine })

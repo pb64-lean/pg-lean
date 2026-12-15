@@ -40,6 +40,7 @@ lean_library(
         ":statement_cache",
         "//Pg/Protocol:protocol",
         "//Pg/Sasl:sasl",
+        "@tls13_lean//HaclStar:haclstar",
         "@tls13_lean//Tls:tls",
         "//Pg/Tls:trust_store",
         "//Pg/Types:types",

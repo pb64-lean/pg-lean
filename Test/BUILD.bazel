@@ -89,6 +89,7 @@ lean_test(
 lean_test(
     name = "pg_connection_test",
     srcs = ["ConnectionTest.lean"],
+    data = ["Fixtures/TlsCertificateVerify/rsa.pem"],
     deps = [
         "//Pg:config",
         "//Pg:connection",
@@ -157,6 +158,21 @@ lean_test(
         "@tls13_lean//Tls:tls",
         "@tls13_lean//HaclStar:haclstar",
         "@tls13_lean//TLS13:tls13",
+    ],
+)
+
+lean_test(
+    name = "pg_tls_transport_test",
+    srcs = ["TlsTransportTest.lean"],
+    args = ["$(rootpath @tls13_lean//Test:Fixtures/Tls/server_cert.pem)"],
+    data = [
+        "Fixtures/TlsCertificateVerify/rsa.pem",
+        "@tls13_lean//Test:Fixtures/Tls/server_cert.pem",
+    ],
+    deps = [
+        "//Pg:connection",
+        "//Test/Support:pg_test_support",
+        "@tls13_lean//Tls:engine",
     ],
 )
 

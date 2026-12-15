@@ -1,5 +1,7 @@
+module
+
 import Std.Async.TCP
-import Pg.Connection
+import all Pg.Connection
 import Pg.Config
 import Test.Support.Hex
 import Test.Support.Backend
@@ -1102,9 +1104,50 @@ def connectionQueueChecks : IO Unit := do
       drained.next.routing.isEmpty && drained.next.activeEvents.isEmpty)
     "connection queue closing final drain"
 
-def main : IO Unit := do
+private def tlsIdentityChecks : IO Unit := do
+  expect (tlsServerName? "db.example.test" == some "db.example.test")
+    "DNS host missing from SNI"
+  expect (tlsServerName? "DB-1.example.test." == some "DB-1.example.test")
+    "SNI must drop a single trailing root dot"
+  for host in ["127.0.0.1", "127.0.0.1.", "::1", "2001:db8::1", "::ffff:127.0.0.1",
+      "127.1", "0177.0.0.1", "0x7f000001", "2130706433"] do
+    expect (tlsServerName? host).isNone s!"SNI included IP address {host}"
+  for host in ["", ".", "db..example", "db.example..", "*.example", "bad_name",
+      "-db.example", "db-.example", "db.example:5432", "éxample.test"] do
+    expect (tlsServerName? host).isNone s!"SNI included invalid DNS host {host}"
+
+  -- Trust this exact CN-only leaf. Widen its parsed time window so the
+  -- hostname check remains independent of the test runner's clock.
+  let path : System.FilePath := "Test/Fixtures/TlsCertificateVerify/rsa.pem"
+  let .ok certs := TLS13.X509.Certificate.decodePEM (← IO.FS.readFile path)
+    | throw (IO.userError "failed to parse CN-only fixture")
+  let some leaf := certs[0]? | throw (IO.userError "missing CN-only fixture")
+  let host := "m4-rsa.example.test"
+  expect (leaf.tbsCertificate.subject.commonNames == #[host] &&
+      leaf.tbsCertificate.extensions.subjectAltName.isNone)
+    "expected matching CN without SAN"
+  let leaf := { leaf with
+    tbsCertificate.validity.notBefore.unixSeconds := 0
+    tbsCertificate.validity.notAfter.unixSeconds := 253402300799 }
+  let state : Tls.Client.State := {
+    phase := .connected
+    x25519Private := .empty
+    legacySessionId := .empty
+    peerCertificates := #[leaf]
+  }
+  let cfg : ConnectConfig := { host, sslRootCert := some path, sslMode := .verifyCa }
+  runAsync (verifyTlsPeer cfg state)
+  let failure ← try
+      runAsync (verifyTlsPeer { cfg with sslMode := .verifyFull } state)
+      pure none
+    catch e => pure (some (toString e))
+  expect (failure == some (toString (Pg.Error.tlsHostnameVerification .dnsSubjectAltNameMismatch)))
+    s!"verify-full must reject a matching CN without SAN, got {failure}"
+
+public def main : IO Unit := do
   connectionQueueChecks
   spanRouteModelChecks
+  tlsIdentityChecks
   -- Stable, actionable TLS identity failures for callers and the live matrix.
   expect ((toString (Pg.Error.tlsChainVerification
     (.unknownIssuer 7))).contains "unknown issuer")

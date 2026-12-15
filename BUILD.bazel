@@ -37,7 +37,8 @@ lean_library(
 #     //:assurance.bzl.
 #   * The bounded ASCII CString scan is the sole first-party extern. Exact
 #     mode pins its symbol and native targets along with the TLS dependency's
-#     HACL* targets. pg-lean's own crypto is pure Lean.
+#     HACL*/Vale, BearSSL, Fiat-Crypto, and mlkem-native targets. pg-lean's
+#     own crypto is pure Lean.
 #   * Four cooperative socket/channel loops are intentionally partial. Exact
 #     mode pins their normalized names; no theorem mentions them — the sans-IO
 #     machine under the Async shell is what the laws are about.
@@ -126,7 +127,10 @@ lean_assurance_test(
     },
     expected_extern_declarations = PG_CSTRING_EXTERNS,
     expected_native_targets = PG_CSTRING_NATIVE_TARGETS + [
+        "@tls13-lean++_repo_rules+bearssl//:aes_gcm",
+        "@tls13-lean++_repo_rules+fiat_crypto//:fiat_nist",
         "@tls13-lean++_repo_rules+hacl//:hacl",
+        "@tls13-lean++_repo_rules+mlkem_native//:mlkem768",
         "@tls13-lean+//HaclStar:hacl_shim",
         "@tls13-lean+//HaclStar:lean_runtime_headers",
     ],

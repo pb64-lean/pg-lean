@@ -5,14 +5,18 @@
 A PostgreSQL client for Lean 4 built on the standard library's networking
 foundations (`Std.Async.TCP`). Lean implements the PostgreSQL and TLS 1.3
 state machines. PostgreSQL message decoding uses a bounded C scan for ASCII
-CStrings. TLS cryptography uses the `tls13-lean` HACL* bindings for formally
-verified, constant-time primitives.
+CStrings. The cooperative connection loop drives the sans-I/O `Tls.Client`
+state machine from `tls13-lean`, which provides native cryptographic primitives
+from HACL\*/Vale, BearSSL, Fiat-Crypto, and mlkem-native.
 
 Bazel fetches `rules_lean` and `tls13-lean` as public GitHub source archives
 pinned by full commit SHA and SHA-256 integrity in `MODULE.bazel`. Lake
 fetches `tls13-lean` from its public Git repository at the same commit.
 `lake build` produces the `Pg` static library, including the CString helper.
-Bazel also links the HACL* dependency for executables that use the full client.
+Bazel and Lake both support native executables. Lake automatically builds and
+links the dependency's `tls13_native` archive for downstream executables.
+For offline native builds, set `TLS13_LAKE_ARCHIVE_CACHE` to a directory
+containing the four pinned source archives. Lake verifies their SHA-256 hashes.
 
 ## Status
 
@@ -162,13 +166,18 @@ bazel run //Cmd:pg_lean -- -e -b postgres://postgres@localhost/postgres \
   `channel_binding=prefer` is the default and chooses PLUS whenever a TLS
   server offers it; `require` fails closed without PLUS; `disable` forces
   ordinary SCRAM.
-- **TLS 1.3** after PostgreSQL `SSLRequest`: ChaCha20-Poly1305/SHA-256 with
-  first-flight X25519 and P-256 key shares, incremental records, Finished
-  and CertificateVerify signature verification, session-ticket handling,
-  peer-initiated KeyUpdate, alerts, and close_notify. All six libpq
-  `sslmode` values are active: `verify-ca` validates the X.509 path and
-  validity window, while `verify-full` additionally verifies the DNS name or
-  IP address.
+- **TLS 1.3** follows PostgreSQL `SSLRequest`. The client offers
+  AES-128-GCM/SHA-256, AES-256-GCM/SHA-384, and ChaCha20-Poly1305/SHA-256.
+  The first ClientHello carries hybrid X25519MLKEM768, X25519, and P-256
+  key shares. Servers can also select P-384 or P-521 via HelloRetryRequest.
+  The client sends SNI only for valid DNS names, stripping one trailing dot
+  and omitting IP literals, including legacy IPv4 spellings.
+  It verifies Finished and CertificateVerify, processes session tickets and
+  peer KeyUpdate messages, and proactively rotates write keys before the
+  record limit. Only an authenticated `close_notify` marks a clean TLS EOF.
+- **All six libpq `sslmode` values** are active. `verify-ca` validates the
+  X.509 path and validity window. `verify-full` also requires a matching
+  subject alternative name (SAN). A Common Name alone never suffices.
   `allow`/`prefer` retry the alternate transport only for PostgreSQL's `N`
   response or the standard English pg_hba transport-mismatch FATAL; other TLS
   failures fail closed instead of permitting a silent downgrade.
@@ -220,12 +229,12 @@ bazel run //Cmd:pg_lean -- -e -b postgres://postgres@localhost/postgres \
 | SASLprep (RFC 4013) | Partial | ASCII exact (SASLprep is identity); non-ASCII passwords sent as raw UTF-8 (matches several production drivers; works against PG in practice) |
 | md5 auth | Full | Supported on PG 17 and 18, deprecated in PG 18 |
 | Cleartext auth | Full | Plaintext on the wire — see TLS row |
-| TLS 1.3 encryption | Partial | HACL* ChaCha20-Poly1305/SHA-256 with X25519/P-256; PostgreSQL SSLRequest path only (not PG 17+ direct negotiation) |
-| TLS server identity | Authenticated in verification modes | CertificateVerify proof-of-possession is mandatory in every TLS mode. `verify-ca` validates the X.509 chain, validity, CA constraints, KeyUsage, and critical extensions; `verify-full` additionally verifies SAN/CN hostname or byte-exact IP identity. `require` deliberately encrypts without authenticating a CA-trusted server identity. CRL/OCSP revocation is not implemented, matching libpq's default behavior |
+| TLS 1.3 encryption | PostgreSQL `SSLRequest` | Before each application record, the client checks `shouldRekey` and sends KeyUpdate if at most 1,024 records remain under the current key. The AES-GCM limit in `tls13-lean` is `2^24` records per key. |
+| TLS server identity | Authenticated in verification modes | Every TLS mode requires CertificateVerify proof of possession. `verify-ca` checks the X.509 chain, validity, CA constraints, key usage, certificate purpose, name constraints, policies, and critical extensions. `verify-full` adds SAN-only matching against a DNS name or the exact address bytes of a canonical IPv4 or IPv6 literal. `require` encrypts without authenticating a CA-trusted server identity. |
 | SCRAM-SHA-256-PLUS | Supported | `tls-server-end-point` binds SCRAM to this connection's exact leaf certificate. This detects a TLS-terminating credential-relay MITM even under `sslmode=require` without CA trust. `channel_binding=prefer` (default), `require`, and `disable` match libpq policy |
 | GSSAPI / SSPI / Kerberos | Unsupported | Enterprise SSO out of scope |
-| CSPRNG | `IO.getRandomBytes` | Per-connection SCRAM nonces, ClientHello randoms, and ephemeral ECDHE scalars |
-| Timing side channels | Mixed | HACL* primitives are constant-time; Lean protocol/control code makes no timing guarantees |
+| CSPRNG | OS randomness | TLS uses `HaclStar.Random` for the ClientHello random, legacy session ID, ephemeral scalars, and ML-KEM seed. SCRAM uses `IO.getRandomBytes` for per-connection nonces. |
+| Timing side channels | Mixed | Lean protocol and control code makes no timing guarantees. |
 
 ## Architecture
 
@@ -399,8 +408,9 @@ implementation scans up to 8192 bytes for a NUL-terminated ASCII string. On
 a miss, the decoder uses the full UTF-8 path. The protocol, types and
 whole-client audits pin the extern symbol and its native targets. The Lean
 definition specifies the expected behavior, and the message tests exercise
-the compiled implementation. pg-lean's crypto is pure Lean. The TLS HACL*
-bindings are audited in `tls13-lean`.
+the compiled implementation. The whole-client audit also pins the native TLS
+targets. The SASL audit has no native dependencies. `tls13-lean` audits its
+own native bindings.
 
 The allowed axiom set is **exactly the standard three** — `propext`,
 `Classical.choice`, `Quot.sound` — and the scan reports `declared axioms in
@@ -418,18 +428,19 @@ allowlist fails every assurance target and requires explicit policy approval.
 
 ## Testing (the yardstick)
 
-`bazel test --lockfile_mode=error //...` runs 21 hermetic test suites and four
+`bazel test --lockfile_mode=error //...` runs 22 hermetic test suites and four
 assurance targets. The suites cover
 crypto vectors (FIPS 180-4, RFC 4231, PBKDF2, RFC 1321, RFC 4648), the RFC
 7677 SCRAM exchange byte-for-byte, hand-frozen wire goldens for the whole
 message catalog + fragmentation torture + corrupt-payload rejection, machine
 unit tests (submit gating, taxonomy, abort recovery), scripted full-protocol
 flows each re-run under 1/3/7-byte chunking, codec KATs, and an in-process
-fake server over real loopback TCP. The TLS suite adds record limit/tamper
-tests and deterministic full handshakes for X25519 and P-256, hostile transport
-fragmentation, Finished/CertificateVerify failure, strict Certificate-list
-capture, application traffic, tickets, peer-initiated KeyUpdate, and
-close_notify.
+fake server over real loopback TCP. TLS tests cover deterministic handshakes
+across all three cipher suites, HelloRetryRequest, SNI filtering, SAN-only
+verification, record limits and tampering, hostile transport fragmentation,
+Finished and CertificateVerify failures, strict Certificate-list capture,
+application traffic, tickets, proactive and peer-initiated KeyUpdate, and
+`close_notify`.
 
 Live, on demand —
 `scripts/pg-live.sh [17|18] [trust|scram|password|md5] [plain|tls|tls-verify|tls-cb]`
@@ -476,7 +487,8 @@ initializing the checkout.
 
 - CRL/OCSP certificate revocation checking for X.509 verification modes.
 - PostgreSQL direct TLS negotiation (`sslnegotiation=direct`, ALPN
-  `postgresql`), AES-GCM suites, and HelloRetryRequest.
+  `postgresql`), client certificate authentication (`sslcert`/`sslkey`),
+  and system trust roots (`sslrootcert=system`).
 - Full SASLprep (NFKC tables) for non-ASCII passwords.
 - `date`/`timestamp` ±infinity (Std.Time has no representation; decoding
   returns an error), BC dates, multi-dimensional arrays, exotic types via an
