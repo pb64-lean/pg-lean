@@ -1104,6 +1104,61 @@ def connectionQueueChecks : IO Unit := do
       drained.next.routing.isEmpty && drained.next.activeEvents.isEmpty)
     "connection queue closing final drain"
 
+private def tlsConfigChecks : IO Unit := do
+  let uri := ConnectConfig.renderUri { user := "u", host := "127.0.0.1", database := some "db" }
+  let system ← IO.ofExcept (ConnectConfig.parseUri (uri ++ "?sslrootcert=system"))
+  expect (system.sslRootCert == some "system" && system.sslMode == .disable &&
+    system.parameters.isEmpty) "sslrootcert=system must preserve the default sslmode"
+  let cert := "/client files/π&=%.crt"
+  let key := "/client files/#key?.pem"
+  for (name, expected) in [("postgres", SslNegotiation.postgres), ("direct", .direct)] do
+    let query := ConnectConfig.renderQuery [
+      ("sslmode", "verify-full"), ("sslnegotiation", name), ("sslrootcert", "system"),
+      ("sslcert", cert), ("sslkey", key), ("application_name", "client & test")]
+    let cfg ← IO.ofExcept (ConnectConfig.parseUri (uri ++ "?" ++ query))
+    expect (cfg.sslNegotiation == expected && cfg.sslMode == .verifyFull &&
+      cfg.sslRootCert == some "system" && cfg.sslCert == some (System.FilePath.mk cert) &&
+      cfg.sslKey == some (System.FilePath.mk key)) "TLS query options did not roundtrip"
+    expect (cfg.parameters == #[("application_name", "client & test")])
+      "TLS options leaked into startup parameters"
+  -- A client-only option must fail URI parsing even alongside valid mTLS
+  -- settings. Its value must never reach the server or a diagnostic.
+  let mtls := uri ++ "?sslmode=verify-full&sslcert=client.crt&sslkey=client.key&"
+  let rejectOption := fun (name value expected : String) => do
+    let .error message := ConnectConfig.parseUri (mtls ++ name ++ "=" ++ value)
+      | throw (IO.userError s!"accepted unsupported client option {name}")
+    expect (message == expected) s!"unexpected rejection for {name}"
+  rejectOption "sslcertmode" "disable"
+    "sslcertmode is not supported (client certificates require sslmode=verify-full)"
+  for name in ["sslpassword", "ssl%70assword"] do
+    let .error message := ConnectConfig.parseUri (mtls ++ name ++ "=TOPSECRET")
+      | throw (IO.userError "accepted sslpassword")
+    expect (!message.contains "TOPSECRET") "sslpassword leaked into diagnostic"
+    expect (message == "sslpassword is not supported") "unexpected sslpassword rejection"
+  for name in ["sslcrl", "sslcrldir"] do
+    rejectOption name "/tmp/crl"
+      s!"{name} is not supported (CRL revocation checking is not implemented)"
+  for name in ["sslsni", "sslcompression", "sslminprotocolversion", "sslmaxprotocolversion",
+      "ssl_min_protocol_version", "ssl_max_protocol_version", "passfile", "krbsrvname",
+      "gsslib", "gssencmode", "requirepeer"] do
+    rejectOption name "value" s!"{name} is not supported"
+  let .error message := ConnectConfig.parseUri (uri ++ "?sslnegotiation=bogus")
+    | throw (IO.userError "accepted unknown sslnegotiation")
+  expect (message == "unknown sslnegotiation bogus (postgres or direct)") message
+  for mode in [SslMode.require, .verifyCa, .verifyFull] do
+    expect (mode.initialAttemptWith .direct matches .ok .directTls) "expected direct TLS"
+  -- A socket attempt at port zero would give a different error.
+  for mode in [SslMode.disable, .allow, .prefer] do
+    expectConnectFailureContaining {
+      host := "127.0.0.1", port := 0, sslMode := mode, sslNegotiation := .direct }
+      "sslnegotiation=direct requires sslmode=require, verify-ca, or verify-full"
+      s!"direct negotiation with {repr mode}"
+  for mode in [SslMode.disable, .allow, .prefer, .require, .verifyCa] do
+    expectConnectFailureContaining {
+      host := "127.0.0.1", port := 0, sslMode := mode, sslCert := some "client.crt" }
+      "TLS client certificate authentication requires sslmode=verify-full"
+      s!"explicit credentials with {repr mode}"
+
 private def tlsIdentityChecks : IO Unit := do
   expect (tlsServerName? "db.example.test" == some "db.example.test")
     "DNS host missing from SNI"
@@ -1147,6 +1202,7 @@ private def tlsIdentityChecks : IO Unit := do
 public def main : IO Unit := do
   connectionQueueChecks
   spanRouteModelChecks
+  tlsConfigChecks
   tlsIdentityChecks
   -- Stable, actionable TLS identity failures for callers and the live matrix.
   expect ((toString (Pg.Error.tlsChainVerification
@@ -1198,6 +1254,8 @@ public def main : IO Unit := do
   match ConnectConfig.parseUri "postgres://u@h" with
   | .ok cfg => do
     expect (cfg.sslMode == .disable) "sslmode default disable"
+    expect (cfg.sslNegotiation == .postgres) "sslnegotiation default postgres"
+    expect (cfg.sslCert.isNone && cfg.sslKey.isNone) "client credentials default absent"
     expect cfg.sslRootCert.isNone "sslrootcert default absent"
     expect (cfg.channelBinding == .prefer) "channel_binding default prefer"
   | .error e => throw (IO.userError s!"sslmode default: {e}")
@@ -1296,6 +1354,8 @@ public def main : IO Unit := do
   })
   expect (conn.sslMode == .disable && conn.sslRootCert == some inactiveRoot)
     "connection did not retain TLS policy for cancellation"
+  expect ((← runAsync conn.alpnProtocol?).isNone && (← runAsync conn.verifiedPeerChain?).isNone)
+    "plaintext connection reported a TLS result"
   expect ((← runAsync conn.negotiatedSaslMechanism?).isNone)
     "trust-auth connection unexpectedly retained a SASL mechanism"
 

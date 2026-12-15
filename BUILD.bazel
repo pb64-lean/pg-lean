@@ -24,6 +24,7 @@ lean_library(
         "//Pg/Protocol:protocol",
         "//Pg/Sasl:sasl",
         "@tls13_lean//Tls:tls",
+        "//Pg/Tls:client_credentials",
         "//Pg/Tls:trust_store",
         "//Pg/Types:types",
     ],
@@ -72,6 +73,9 @@ lean_assurance_test(
         "Pg.policy_chain_implies_encryption",
         "Pg.policy_no_insecure_fallback",
         "Pg.policy_fallback_iff",
+        "Pg.sslNegotiation_direct_requires_encryption",
+        "Pg.sslNegotiation_direct_no_fallback",
+        "Pg.initialAttemptWith_direct",
         "Pg.initialAttempt_of_requireEncryption",
         "Pg.fallbackAttempt_of_requireEncryption",
         "Pg.fallbackAttempt_isSome",
@@ -80,6 +84,9 @@ lean_assurance_test(
         # Trust anchors are consulted for exactly the chain-verifying modes.
         "Pg.Tls.TrustStore.verificationRequested_eq_policy",
         "Pg.Tls.TrustStore.select_none_of_not_requireChain",
+        "Pg.Tls.TrustStore.select_system_requires_verifyFull",
+        "Pg.Tls.ClientCredentials.select_requires_verifyFull",
+        "Pg.Tls.ClientCredentials.select_none_without_explicit_non_verifyFull",
         # Connection URIs: percent-encoding and the render/parse roundtrip.
         "Pg.ConnectConfig.percentDecode_percentEncode",
         "Pg.ConnectConfig.parseUri_renderUri",

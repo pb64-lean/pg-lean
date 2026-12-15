@@ -21,6 +21,12 @@ inductive SslMode where
   | verifyFull
   deriving Repr, BEq, Inhabited
 
+/-- PostgreSQL SSLRequest negotiation or the direct TLS handshake added in 17. -/
+inductive SslNegotiation where
+  | postgres
+  | direct
+  deriving Repr, BEq, DecidableEq, Inhabited
+
 /-- What a connection must achieve before any application byte flows, decided
 by `sslmode` alone.
 
@@ -64,6 +70,12 @@ guarantees. -/
   | .verifyFull =>
     { requireEncryption := true, requireChain := true,
       requireHostname := true, allowsFallback := false }
+
+/-- Direct negotiation is safe only when the connection must use TLS. -/
+@[expose] def SslNegotiation.validFor (neg : SslNegotiation) (mode : SslMode) : Bool :=
+  match neg with
+  | .postgres => true
+  | .direct => mode.policy.requireEncryption
 
 /-!
 ### TLS policy laws
@@ -113,6 +125,14 @@ theorem policy_no_insecure_fallback (m : SslMode) :
   intro h
   cases m <;> first | rfl | exact absurd h (by decide)
 
+theorem sslNegotiation_direct_requires_encryption (m : SslMode) :
+    SslNegotiation.direct.validFor m = true → m.policy.requireEncryption = true :=
+  fun h => h
+
+theorem sslNegotiation_direct_no_fallback (m : SslMode) :
+    SslNegotiation.direct.validFor m = true → m.policy.allowsFallback = false :=
+  fun h => policy_no_insecure_fallback m (sslNegotiation_direct_requires_encryption m h)
+
 /-- Only the two opportunistic modes may retry at all. -/
 theorem policy_fallback_iff (m : SslMode) :
     (m.policy).allowsFallback = true ↔ (m = .allow ∨ m = .prefer) := by
@@ -134,11 +154,17 @@ structure ConnectConfig where
   /-- TLS negotiation policy. Plaintext remains the default for backwards
   compatibility with pg-lean releases that predate TLS support. -/
   sslMode : SslMode := .disable
-  /-- Optional PEM trust bundle used by `verify-ca` and `verify-full`.
+  sslNegotiation : SslNegotiation := .postgres
+  /-- Optional PEM trust bundle for chain verification, or `system` for
+  `verify-full` with the system CA bundle.
 
   When absent, trust-store resolution consults `PGSSLROOTCERT` and then
   `~/.postgresql/root.crt`. Non-verifying TLS modes ignore this value. -/
   sslRootCert : Option System.FilePath := none
+  /-- PEM client certificate chain (leaf first). Requires `verify-full`. -/
+  sslCert : Option System.FilePath := none
+  /-- Matching unencrypted PEM private key. Requires `verify-full`. -/
+  sslKey : Option System.FilePath := none
   /-- SCRAM channel-binding policy. `prefer` uses PLUS whenever a TLS server
   advertises it, `require` fails closed without PLUS, and `disable` always
   uses ordinary SCRAM-SHA-256. -/
@@ -293,9 +319,9 @@ private def parsePort (s : String) : Except String UInt16 :=
   | some n =>
     if 0 < n && n ≤ 65535 then .ok (UInt16.ofNat n) else .error s!"invalid port {s}"
 
-/-- Interpret one `key=value` query parameter. Recognized keys set the
-corresponding field; every other key becomes a startup parameter, which
-`applyQueryParam_unknown` proves can neither fail nor disturb a recognized
+/-- Interpret one `key=value` query parameter. Reject unsupported client-only
+security options before unrecognized keys become startup parameters.
+`applyQueryParam_unknown` proves the latter cannot disturb a recognized
 setting. -/
 def applyQueryParam (cfg : ConnectConfig) (key value : String) :
     Except String ConnectConfig := do
@@ -307,6 +333,22 @@ def applyQueryParam (cfg : ConnectConfig) (key value : String) :
   | "port" => do pure { cfg with port := ← parsePort value }
   | "sslrootcert" =>
     pure { cfg with sslRootCert := some (value : System.FilePath) }
+  | "sslcert" => pure { cfg with sslCert := some (value : System.FilePath) }
+  | "sslkey" => pure { cfg with sslKey := some (value : System.FilePath) }
+  | "sslcertmode" =>
+    throw "sslcertmode is not supported (client certificates require sslmode=verify-full)"
+  | "sslpassword" => throw "sslpassword is not supported"
+  | "sslcrl" | "sslcrldir" =>
+    throw s!"{key} is not supported (CRL revocation checking is not implemented)"
+  | "sslsni" | "sslcompression" | "sslminprotocolversion" | "sslmaxprotocolversion"
+  | "ssl_min_protocol_version" | "ssl_max_protocol_version"
+  | "passfile" | "krbsrvname" | "gsslib" | "gssencmode" | "requirepeer" =>
+    throw s!"{key} is not supported"
+  | "sslnegotiation" =>
+    match value with
+    | "postgres" => pure { cfg with sslNegotiation := .postgres }
+    | "direct" => pure { cfg with sslNegotiation := .direct }
+    | _ => throw s!"unknown sslnegotiation {value} (postgres or direct)"
   | "sslmode" =>
     match value with
     | "disable" => pure { cfg with sslMode := .disable }
@@ -417,10 +459,12 @@ private def parseAfterScheme (beforeQuery : String) (query? : Option String) :
 /-- `postgres://user[:password]@host[:port][/dbname][?key=value&...]`.
 
 Subset of libpq's syntax: single host, no IPv6 bracket literals, no unix
-sockets. Recognized query keys: user, password, dbname, host, port, sslmode
-(disable/allow/prefer/require/verify-ca/verify-full), sslrootcert, and
-channel_binding (prefer/require/disable);
-everything else becomes a startup parameter.
+sockets. Supported query keys include user, password, dbname, host, port, sslmode
+(disable/allow/prefer/require/verify-ca/verify-full), sslnegotiation
+(postgres/direct), sslrootcert, sslcert, sslkey, channel_binding
+(prefer/require/disable), connect_timeout and protocol. Unsupported client
+security options recognized by `applyQueryParam` fail the parse. Unknown
+keys become startup parameters.
 
 Written as a chain of small pure `match`es over the split helpers above (not a
 `do` block with `let mut`) so `parseUri_renderUri` can evaluate it. -/
@@ -1004,6 +1048,13 @@ startup parameter. -/
 @[expose] def knownQueryKey (key : String) : Bool :=
   key == "user" || key == "password" || key == "dbname" || key == "host" ||
     key == "port" || key == "sslrootcert" || key == "sslmode" ||
+    key == "sslnegotiation" || key == "sslcert" || key == "sslkey" ||
+    key == "sslcertmode" || key == "sslpassword" || key == "sslcrl" || key == "sslcrldir" ||
+    key == "sslsni" || key == "sslcompression" ||
+    key == "sslminprotocolversion" || key == "sslmaxprotocolversion" ||
+    key == "ssl_min_protocol_version" || key == "ssl_max_protocol_version" ||
+    key == "passfile" || key == "krbsrvname" || key == "gsslib" ||
+    key == "gssencmode" || key == "requirepeer" ||
     key == "channel_binding" || key == "connect_timeout" || key == "protocol"
 
 /-- **Unknown keys are inert**: an unrecognized query parameter is accepted
@@ -1067,21 +1118,22 @@ theorem applyQueryPairs_render (cfg : ConnectConfig) (ps : List (String × Strin
       cfg'.user = cfg.user ∧ cfg'.password = cfg.password ∧
       cfg'.host = cfg.host ∧ cfg'.port = cfg.port ∧
       cfg'.database = cfg.database ∧ cfg'.sslMode = cfg.sslMode ∧
-      cfg'.sslRootCert = cfg.sslRootCert ∧
+      cfg'.sslNegotiation = cfg.sslNegotiation ∧ cfg'.sslRootCert = cfg.sslRootCert ∧
+      cfg'.sslCert = cfg.sslCert ∧ cfg'.sslKey = cfg.sslKey ∧
       cfg'.channelBinding = cfg.channelBinding ∧
       cfg'.requestedVersion = cfg.requestedVersion ∧
       cfg'.connectTimeoutMs = cfg.connectTimeoutMs ∧
       cfg'.parameters.toList = cfg.parameters.toList ++ ps := by
   induction ps generalizing cfg with
   | nil =>
-    exact ⟨cfg, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+    exact ⟨cfg, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
       (List.append_nil _).symm⟩
   | cons kv rest ih =>
     have hkv : knownQueryKey kv.1 = false := h kv (List.mem_cons_self ..)
-    obtain ⟨cfg', hrun, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11⟩ :=
+    obtain ⟨cfg', hrun, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, hparams⟩ :=
       ih (cfg := { cfg with parameters := cfg.parameters.push kv })
         (fun x hx => h x (List.mem_cons_of_mem _ hx))
-    refine ⟨cfg', ?_, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, ?_⟩
+    refine ⟨cfg', ?_, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, ?_⟩
     · show applyQueryPairs cfg (renderQueryField kv :: rest.map renderQueryField) = _
       unfold applyQueryPairs
       rw [ite_eq_right (by rw [renderQueryField_not_empty]; exact Bool.false_ne_true),
@@ -1089,7 +1141,7 @@ theorem applyQueryPairs_render (cfg : ConnectConfig) (ps : List (String × Strin
       simp only [percentDecode_percentEncode,
         applyQueryParam_unknown cfg kv.1 kv.2 hkv]
       exact hrun
-    · rw [h11]
+    · rw [hparams]
       show (cfg.parameters.push kv).toList ++ rest = _
       rw [Array.toList_push, List.append_assoc, List.singleton_append]
 
@@ -1225,9 +1277,9 @@ theorem parseUri_renderUri_query {cfg : ConnectConfig} (ps : List (String × Str
         cfg'.host = cfg1.host ∧ cfg'.port = cfg1.port ∧
         cfg'.database = cfg1.database ∧ cfg'.parameters.toList = ps := by
     intro cfg1 hu hpar
-    obtain ⟨cfg', hrun, h1, h2, h3, h4, h5, -, -, -, -, -, h11⟩ :=
+    obtain ⟨cfg', hrun, h1, h2, h3, h4, h5, -, -, -, -, -, -, -, -, hparams⟩ :=
       applyQueryPairs_render cfg1 ps hknown
-    refine ⟨cfg', ?_, h1, h2, h3, h4, h5, by rw [h11, hpar, List.nil_append]⟩
+    refine ⟨cfg', ?_, h1, h2, h3, h4, h5, by rw [hparams, hpar, List.nil_append]⟩
     unfold finishUri
     show (match applyQueryPairs cfg1 (splitAllChar '&' (renderQuery ps)) with
           | Except.error e => Except.error e

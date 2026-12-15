@@ -10,6 +10,7 @@ public import Std.Time
 public import Pg.Protocol.Machine
 public import Pg.Sasl.Scram
 public import Tls.Client
+public import Pg.Tls.ClientCredentials
 public import Pg.Tls.TrustStore
 public import Pg.Config
 public import Pg.Error
@@ -234,10 +235,13 @@ structure Connection where
   host : String
   port : UInt16
   connectTimeoutMs : Nat
-  /-- Retained so a fresh TLS cancellation connection cannot silently weaken
-  the server-identity policy of the original connection. -/
+  /-- Retain the original transport, verification policy and resolved client
+  paths for fresh cancellation connections. Private keys stay in the handshake. -/
   sslMode : SslMode := .disable
+  sslNegotiation : SslNegotiation := .postgres
   sslRootCert : Option System.FilePath := none
+  sslCert : Option System.FilePath := none
+  sslKey : Option System.FilePath := none
   /-- BackendKeyData is immutable after startup and may be read by a fresh
   cancellation connection without touching the coordinator. -/
   cancelKey : Option Machine.BackendKey
@@ -348,24 +352,25 @@ def tlsServerName? (host : String) : Option String :=
       !TLS13.X509.PeerNames.validDNSHost name then none
   else some name
 
-/-- Apply chain and SAN-only identity checks after Finished, while the socket
-is still owned by startup. The TLS engine has already strict-parsed the exact
-Certificate-list bytes and verified CertificateVerify proof of possession. -/
-private def verifyTlsPeer (cfg : ConnectConfig) (state : Tls.Client.State) :
-    Async Unit := do
-  unless (cfg.sslMode.policy).requireChain do
-    return
+private def loadTlsTrustStore (cfg : ConnectConfig) : IO Tls.TrustStore.Loaded := do
   let some loaded ←
       Tls.TrustStore.loadForVerification cfg.sslMode cfg.sslRootCert
     | throw (IO.userError
         "TLS certificate verification failed: no trust store was loaded")
+  pure loaded
+
+/-- Check the captured chain after Finished for verify-ca. For verify-full,
+startTls delegates authentication to the engine during the handshake. -/
+private def verifyTlsPeer (cfg : ConnectConfig) (state : Tls.Client.State) :
+    Async Unit := do
+  unless cfg.sslMode.policy.requireChain do return
+  let loaded ← loadTlsTrustStore cfg
+  let now := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.toInt
   let some leaf := state.peerCertificates[0]?
     | throw (IO.userError
         "TLS certificate verification failed: server certificate is missing")
   let presented :=
     state.peerCertificates.extract 1 state.peerCertificates.size
-  let now :=
-    (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.toInt
   let verified ←
     match TLS13.X509.Chain.validate now leaf presented loaded.trustStore with
     | .ok verified => pure verified
@@ -1478,11 +1483,34 @@ private def recvSslResponse (socket : TCP.Socket.Client) (deadline : Option Nat)
     throw (IO.userError "server sent an invalid response to PostgreSQL SSLRequest")
   pure (response.get! 0)
 
+private def missingDirectAlpn : IO.Error :=
+  IO.userError "direct TLS negotiation failed: server did not select ALPN protocol postgresql"
+
 private def startTls (socket : TCP.Socket.Client) (cfg : ConnectConfig)
-    (deadline : Option Nat) :
+    (deadline : Option Nat) (requireAlpn : Option String := none) :
     Async (IO.Ref Tls.Client.State) := do
+  let now := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.toInt
+  -- connect has resolved both paths. An anonymous connection stays anonymous
+  -- on cancellation even if a default certificate has since appeared.
+  let credentials ← if cfg.sslCert.isSome || cfg.sslKey.isSome then
+      Tls.ClientCredentials.loadForConnection cfg.sslMode cfg.sslCert cfg.sslKey now
+    else pure none
+  let identity := credentials.map (·.identity)
+  let clientSigningEntropy ← match identity with
+    | none => pure {}
+    | some id => Tls.ClientCredentials.signingEntropy id
+  -- The engine verifies the server before signing or disclosing the client
+  -- identity, and before generating client Finished, even without mTLS.
+  let loaded? ← if cfg.sslMode.policy.requireHostname then
+      some <$> loadTlsTrustStore cfg
+    else pure none
   let clientCfg : Tls.Client.Config := {
     serverName := tlsServerName? cfg.host
+    -- Check EncryptedExtensions before the engine can sign a client flight.
+    alpnProtocols := requireAlpn.toArray
+    requireAlpn := requireAlpn.isSome
+    peerAuth := loaded?.map fun loaded => { trustStore := loaded.trustStore, now, hostname := cfg.host }
+    identity, clientSigningEntropy
     clientRandom := ← HaclStar.Random.bytes 32
     legacySessionId := ← HaclStar.Random.bytes 32
     x25519Private := ← HaclStar.Random.sampleX25519Private
@@ -1496,28 +1524,39 @@ private def startTls (socket : TCP.Socket.Client) (cfg : ConnectConfig)
   let initial ← match Tls.Client.start clientCfg with
     | .ok output => pure output
     | .error e => throw (tlsFailure "handshake setup failed" e)
-  sendWire socket initial.wireBytes
-  let ref ← IO.mkRef initial.state
-  while !(← ref.get).connected do
+  let mut state := initial.state
+  let mut pending := initial.wireBytes
+  while !state.connected do
+    -- Initial or retry ClientHello. Hold the final flight until the check below.
+    sendWire socket pending
     let some chunk? ← timedIOUntil deadline (recvWire socket)
       | throw (IO.userError s!"TLS handshake with {cfg.host} timed out")
     let some chunk := chunk?
       | throw (IO.userError "server closed the connection during TLS handshake")
-    match ← openTransportBytes (some ref) chunk with
-    | .error error reply =>
-      sendTlsFailure socket reply
-      throw (tlsFailure "handshake failed" error)
-    | .ok plaintext reply _ =>
+    match Tls.Client.feedWithFailure state chunk with
+    | .error failure =>
+      sendTlsFailure socket (tlsFailureReply failure)
+      match failure.error with
+      | .peerChainVerification f => throw (IO.userError (toString (Error.tlsChainVerification f)))
+      | .peerHostnameVerification f => throw (IO.userError (toString (Error.tlsHostnameVerification f)))
+      | .noApplicationProtocol => throw missingDirectAlpn
+      | e => throw (tlsFailure "handshake failed" e)
+    | .ok output =>
+      state := output.state
+      pending := output.wireBytes
       -- Even after Finished, PostgreSQL cannot have replied before StartupMessage.
-      if plaintext.any (fun bytes => !bytes.isEmpty) then
+      unless output.plaintext.isEmpty do
         throw (IO.userError "TLS server sent application data before PostgreSQL startup")
-      sendWire socket reply
-  let state ← ref.get
-  try verifyTlsPeer cfg state catch e =>
-    ref.set state.terminate
-    if state.writeKeys?.isSome then
+  if requireAlpn == some "postgresql" && state.alpnSelected != some "postgresql" then
+    -- An engine invariant failed. Discard even an already sealed client identity.
+    state := state.terminate
+    throw missingDirectAlpn
+  sendWire socket pending
+  if cfg.sslMode == .verifyCa then
+    try verifyTlsPeer cfg state catch e =>
       sendTlsFailure socket (tlsFailureReply { state, error := .badCertificate (toString e) })
-    throw e
+      throw e
+  let ref ← IO.mkRef state
   if state.peerClosed then
     try sendWire socket (← sealCloseNotify ref) catch _ => pure ()
     throw (IO.userError (toString Error.disconnected))
@@ -1527,6 +1566,7 @@ private def startTls (socket : TCP.Socket.Client) (cfg : ConnectConfig)
 inductive ConnectPolicy where
   | plaintext
   | negotiateTls (required : Bool)
+  | directTls
   deriving Repr, BEq, DecidableEq, Inhabited
 
 /-- The transport a mode attempts first — read straight off `SslMode.policy`
@@ -1539,6 +1579,28 @@ def SslMode.initialAttempt : SslMode → ConnectPolicy
   | .verifyCa => .negotiateTls true
   | .verifyFull => .negotiateTls true
 
+private def directModeError : String :=
+  "sslnegotiation=direct requires sslmode=require, verify-ca, or verify-full"
+
+/-- Select the initial transport or reject an incompatible configuration
+before DNS lookup or socket creation. -/
+def SslMode.initialAttemptWith (mode : SslMode) (neg : SslNegotiation) :
+    Except String ConnectPolicy :=
+  if neg.validFor mode then
+    .ok (match neg with
+      | .postgres => mode.initialAttempt
+      | .direct => .directTls)
+  else .error directModeError
+
+theorem initialAttemptWith_direct (m : SslMode) (attempt : ConnectPolicy) :
+    m.initialAttemptWith .direct = .ok attempt → attempt = .directTls := by
+  unfold SslMode.initialAttemptWith
+  split
+  · intro h
+    exact (Except.ok.inj h).symm
+  · intro h
+    contradiction
+
 /-- The transport a mode may retry with after the server rejects its first
 attempt — `none` for every mode that requires encryption
 (`fallbackAttempt_of_requireEncryption`). -/
@@ -1550,8 +1612,11 @@ def SslMode.fallbackAttempt : SslMode → Option ConnectPolicy
 private def negotiateTransport (socket : TCP.Socket.Client) (cfg : ConnectConfig)
     (policy : ConnectPolicy) (deadline : Option Nat) :
     Async (Option (IO.Ref Tls.Client.State)) := do
+  unless cfg.sslNegotiation.validFor cfg.sslMode do
+    throw (IO.userError directModeError)
   match policy with
   | .plaintext => pure none
+  | .directTls => some <$> startTls socket cfg deadline (requireAlpn := some "postgresql")
   | .negotiateTls required =>
     sendWire socket encodeSSLRequest
     match ← recvSslResponse socket deadline with
@@ -1650,7 +1715,10 @@ private def connectAttempt (cfg : ConnectConfig) (onNotice : ErrorFields → IO 
       closeDone := ← IO.Promise.new
       connectTimeoutMs := cfg.connectTimeoutMs
       sslMode := cfg.sslMode
+      sslNegotiation := cfg.sslNegotiation
       sslRootCert := cfg.sslRootCert
+      sslCert := cfg.sslCert
+      sslKey := cfg.sslKey
       cancelKey := m.cancelKey?
       statements := ← IO.mkRef { capacity := statementCacheCapacity } }
     for notification in notifications do
@@ -1729,14 +1797,21 @@ proof of possession but deliberately does not validate certificate identity.
 `verify-full` also verifies the connection hostname. Fatal problems throw
 `IO.Error`; `onNotice` receives server notices for the connection lifetime.
 
-Both transport decisions come from the pure tables `SslMode.initialAttempt`
+Both transport decisions come from the pure tables `SslMode.initialAttemptWith`
 and `SslMode.fallbackAttempt`, which are proved to follow `SslMode.policy` —
 in particular no encryption-requiring mode has any retry
 (`fallbackAttempt_of_requireEncryption`). -/
 def connect (cfg : ConnectConfig) (onNotice : ErrorFields → IO Unit := fun _ => pure ())
     (statementCacheCapacity : Nat := StatementCache.defaultCapacity) :
     Async Connection := do
-  match ← connectAttempt cfg onNotice cfg.sslMode.initialAttempt statementCacheCapacity with
+  let policy ← IO.ofExcept (cfg.sslMode.initialAttemptWith cfg.sslNegotiation)
+  -- Resolve once so plaintext attempts reject explicit credentials too, and
+  -- retries and cancellation use the same selection without retaining secrets.
+  let credentials ← Tls.ClientCredentials.resolve cfg.sslMode cfg.sslCert cfg.sslKey
+  let cfg := { cfg with
+    sslCert := credentials.map (·.certPath)
+    sslKey := credentials.map (·.keyPath) }
+  match ← connectAttempt cfg onNotice policy statementCacheCapacity with
   | .ok conn => pure conn
   | .error e =>
     match cfg.sslMode.fallbackAttempt with
@@ -2600,9 +2675,14 @@ def cancel (conn : Connection) : Async Unit := do
         port := conn.port
         connectTimeoutMs := conn.connectTimeoutMs
         sslMode := conn.sslMode
-        sslRootCert := conn.sslRootCert }
+        sslNegotiation := conn.sslNegotiation
+        sslRootCert := conn.sslRootCert
+        sslCert := conn.sslCert
+        sslKey := conn.sslKey }
       let tls ← if conn.tls.isSome then
-          negotiateTransport socket cancelCfg (.negotiateTls true) deadline
+          let policy := if conn.sslNegotiation == .direct then ConnectPolicy.directTls
+            else .negotiateTls true
+          negotiateTransport socket cancelCfg policy deadline
         else pure none
       sendTransport socket tls (encodeCancelRequest key.processId key.secret)
       if let some ref := tls then
@@ -2653,6 +2733,19 @@ def nextSavepointName (conn : Connection) : Async String :=
     pure s!"pg_lean_sp_{st.nextSavepoint}"
 
 def usesTls (conn : Connection) : Bool := conn.tls.isSome
+
+def alpnProtocol? (conn : Connection) : Async (Option String) := do
+  conn.tlsLock.atomically do
+    match conn.tls with
+    | none => pure none
+    | some ref => pure (← ref.get).alpnSelected
+
+/-- Chain authenticated by the TLS engine before client Finished under verify-full. -/
+def verifiedPeerChain? (conn : Connection) : Async (Option TLS13.X509.Chain.VerifiedChain) := do
+  conn.tlsLock.atomically do
+    match conn.tls with
+    | none => pure none
+    | some ref => pure (← ref.get).verifiedPeerChain?
 
 def peerCertificate? (conn : Connection) : Async (Option ByteArray) := do
   conn.tlsLock.atomically do

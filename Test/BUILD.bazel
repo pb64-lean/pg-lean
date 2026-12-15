@@ -164,9 +164,17 @@ lean_test(
 lean_test(
     name = "pg_tls_transport_test",
     srcs = ["TlsTransportTest.lean"],
-    args = ["$(rootpath @tls13_lean//Test:Fixtures/Tls/server_cert.pem)"],
+    args = [
+        "$(rootpath @tls13_lean//Test:Fixtures/Tls/server_cert.pem)",
+        "$(rootpath @tls13_lean//Test:Fixtures/Identity/root.pem)",
+    ],
     data = [
         "Fixtures/TlsCertificateVerify/rsa.pem",
+        "@tls13_lean//Test:Fixtures/Identity/client-key.pem",
+        "@tls13_lean//Test:Fixtures/Identity/client.pem",
+        "@tls13_lean//Test:Fixtures/Identity/root.pem",
+        "@tls13_lean//Test:Fixtures/Identity/server-key.pem",
+        "@tls13_lean//Test:Fixtures/Identity/server.pem",
         "@tls13_lean//Test:Fixtures/Tls/server_cert.pem",
     ],
     deps = [
@@ -179,6 +187,33 @@ lean_test(
 lean_test(
     name = "pg_trust_store_test",
     srcs = ["TrustStoreTest.lean"],
-    data = ["Fixtures/TlsCertificateVerify/rsa.pem"],
+    args = ["$(rootpath @tls13_lean//Test:Fixtures/Signature/ed448-root.pem)"],
+    data = [
+        "Fixtures/TlsCertificateVerify/rsa.pem",
+        "@tls13_lean//Test:Fixtures/Signature/ed448-root.pem",
+    ],
+    env = {
+        "PGSSLROOTCERT": "system",
+        "SSL_CERT_FILE": "system-bundle.pem",
+    },
     deps = ["//:pg_lean"],
+)
+
+lean_test(
+    name = "pg_client_credentials_test",
+    srcs = ["ClientCredentialsTest.lean"],
+    args = ["$(rootpath @tls13_lean//Test:Fixtures/Identity/client.pem)"],
+    data = glob(["Fixtures/ClientCredentials/*.pem"]) + [
+        "@tls13_lean//Test:Fixtures/Identity/client.pem",
+        "@tls13_lean//Test:Fixtures/Identity/client-key.pem",
+        "@tls13_lean//Test:Fixtures/Identity/server.pem",
+        "@tls13_lean//Test:Fixtures/Identity/server-key.pem",
+        "@tls13_lean//Test:Fixtures/Certs/p256-sec1.key",
+        "@tls13_lean//Test:Fixtures/RSA/rsa2048-pkcs1.key",
+    ],
+    env = {
+        "PGSSLCERT": "Test/Fixtures/ClientCredentials/p256.pem",
+        "PGSSLKEY": "missing-env.key",
+    },
+    deps = ["//Pg/Tls:client_credentials"],
 )

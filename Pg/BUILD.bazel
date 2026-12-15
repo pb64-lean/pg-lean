@@ -42,6 +42,7 @@ lean_library(
         "//Pg/Sasl:sasl",
         "@tls13_lean//HaclStar:haclstar",
         "@tls13_lean//Tls:tls",
+        "//Pg/Tls:client_credentials",
         "//Pg/Tls:trust_store",
         "//Pg/Types:types",
     ],

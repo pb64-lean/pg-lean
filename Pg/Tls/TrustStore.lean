@@ -23,12 +23,18 @@ inductive Source where
   | default
   deriving Repr, BEq, DecidableEq
 
+inductive Target where
+  | file (path : System.FilePath)
+  | system
+  deriving Repr, BEq, DecidableEq
+
 structure Selection where
   source : Source
-  path : System.FilePath
+  target : Target
 
 structure Loaded where
   source : Source
+  /-- The actual PEM file read, including when the target was `system`. -/
   path : System.FilePath
   trustStore : TLS13.X509.Chain.TrustStore
 
@@ -44,39 +50,35 @@ theorem verificationRequested_eq_policy (mode : SslMode) :
     verificationRequested mode = (mode.policy).requireChain := by
   cases mode <;> rfl
 
-private def checkedSelection (source : Source) (path : System.FilePath) :
-    Except String Selection := do
-  if path.toString.isEmpty then
-    throw "TLS root certificate path must not be empty"
-  if path.toString == "system" then
-    throw "sslrootcert=system is not supported"
-  pure { source, path }
+private def defaultPath (home : System.FilePath) : System.FilePath :=
+  home / ".postgresql" / "root.crt"
 
-/-- Pure source selection used by deterministic tests.
-
-Precedence is an explicit connection value, `PGSSLROOTCERT`, then an existing
-`$HOME/.postgresql/root.crt`. Non-verifying modes return `none` before
-inspecting any supplied value. -/
+/-- Precedence is an explicit connection value, `PGSSLROOTCERT`, then an
+existing `$HOME/.postgresql/root.crt`. Non-verifying modes return `none`
+before inspecting any supplied value. Public roots require hostname checks. -/
 def select
     (mode : SslMode)
     (configured environment home : Option System.FilePath)
-    (defaultExists : Bool) : Except String (Option Selection) := do
-  unless verificationRequested mode do
-    return none
-  match configured with
-  | some path => some <$> checkedSelection .configured path
-  | none =>
-    match environment with
-    | some path => some <$> checkedSelection .environment path
+    (defaultExists : Bool) : Except String (Option Selection) :=
+  if verificationRequested mode then
+    match configured.map (Source.configured, ·) <|> environment.map (Source.environment, ·) with
+    | some (source, path) =>
+      if path.toString.isEmpty then
+        .error "TLS root certificate path must not be empty"
+      else if path.toString == "system" then
+        if mode.policy.requireHostname then .ok (some { source, target := .system })
+        else .error "sslrootcert=system requires sslmode=verify-full"
+      else .ok (some { source, target := .file path })
     | none =>
-      let some home := home
-        | throw "HOME is not set; specify sslrootcert for certificate verification"
-      if home.toString.isEmpty then
-        throw "HOME is empty; specify sslrootcert for certificate verification"
-      let path := home / ".postgresql" / "root.crt"
-      unless defaultExists do
-        throw s!"TLS root certificate file does not exist: {path}"
-      pure (some { source := .default, path })
+      match home with
+      | none => .error "HOME is not set; specify sslrootcert for certificate verification"
+      | some home =>
+        if home.toString.isEmpty then
+          .error "HOME is empty; specify sslrootcert for certificate verification"
+        else if defaultExists then
+          .ok (some { source := .default, target := .file (defaultPath home) })
+        else .error s!"TLS root certificate file does not exist: {defaultPath home}"
+  else .ok none
 
 /-- Trust anchors are never even looked up for a mode that does not require a
 validated chain (`select` returns `none` before inspecting any input). -/
@@ -89,59 +91,73 @@ theorem select_none_of_not_requireChain {mode : SslMode}
     by rw [verificationRequested_eq_policy]; exact h]
   rfl
 
-/-- Resolve the trust file without touching environment or filesystem state
-for non-verifying modes. Explicit configuration also avoids consulting the
-environment and home directory. -/
+/-- A certificate issued by a public CA can authenticate a server only when
+its identity is checked against the requested host. -/
+theorem select_system_requires_verifyFull
+    {mode : SslMode} {configured environment home : Option System.FilePath}
+    {defaultExists : Bool} {sel : Selection}
+    (h : select mode configured environment home defaultExists = .ok (some sel))
+    (hs : sel.target = .system) : mode = .verifyFull := by
+  unfold select at h
+  repeat' first | split at h | cases h
+  all_goals first | contradiction | cases mode <;> first | rfl | contradiction
+
+/-- Resolve only those inputs needed for the selected mode and source. -/
 def resolve
     (mode : SslMode) (configured : Option System.FilePath := none) :
     IO (Option Selection) := do
   unless verificationRequested mode do
     return none
-  match configured with
-  | some path =>
-    match checkedSelection .configured path with
-    | .ok selection => pure (some selection)
-    | .error error => throw (IO.userError error)
-  | none =>
-    match (← IO.getEnv "PGSSLROOTCERT") with
-    | some value =>
-      match checkedSelection .environment (value : System.FilePath) with
-      | .ok selection => pure (some selection)
-      | .error error => throw (IO.userError error)
-    | none =>
-      let some homeValue ← IO.getEnv "HOME"
-        | throw (IO.userError
-            "HOME is not set; specify sslrootcert for certificate verification")
-      let home : System.FilePath := homeValue
-      if home.toString.isEmpty then
-        throw (IO.userError
-          "HOME is empty; specify sslrootcert for certificate verification")
-      let path := home / ".postgresql" / "root.crt"
-      unless ← System.FilePath.pathExists path do
-        throw (IO.userError s!"TLS root certificate file does not exist: {path}")
-      pure (some { source := .default, path })
+  if configured.isSome then
+    return ← IO.ofExcept (select mode configured none none false)
+  if let some value ← IO.getEnv "PGSSLROOTCERT" then
+    return ← IO.ofExcept (select mode none (some value) none false)
+  let home := (← IO.getEnv "HOME").map System.FilePath.mk
+  let defaultExists ← match home with
+    | some dir => if dir.toString.isEmpty then pure false else (defaultPath dir).pathExists
+    | none => pure false
+  IO.ofExcept (select mode none none home defaultExists)
+
+private def systemBundlePaths : List System.FilePath := [
+  "/etc/ssl/certs/ca-certificates.crt",
+  "/etc/pki/tls/certs/ca-bundle.crt",
+  "/etc/ssl/ca-bundle.pem",
+  "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+  "/etc/ssl/cert.pem"
+]
+
+/-- A nonempty `SSL_CERT_FILE` designates the only acceptable system bundle,
+even if that file is missing. Otherwise probe Linux and macOS paths in order.
+Passing a pure predicate (`m := Id`) makes the search deterministic in tests. -/
+def systemBundlePath? {m : Type → Type} [Monad m] (certFile : Option String)
+    (pathExists : System.FilePath → m Bool) : m (Option System.FilePath) :=
+  if let some path := certFile.filter (!·.isEmpty) then pure (some path)
+  else systemBundlePaths.findM? pathExists
+
+private def resolveSystemBundle : IO System.FilePath := do
+  let some path ← systemBundlePath? (m := BaseIO) (← IO.getEnv "SSL_CERT_FILE") System.FilePath.pathExists
+    | throw (IO.userError
+        "no system TLS root certificate bundle found (set SSL_CERT_FILE or sslrootcert)")
+  pure path
 
 private def loadSelection (selection : Selection) : IO Loaded := do
+  let path ← match selection.target with
+    | .file path => pure path
+    | .system => resolveSystemBundle
   let text ←
-    try IO.FS.readFile selection.path
+    try IO.FS.readFile path
     catch error =>
-      throw (IO.userError
-        s!"failed to read TLS root certificate file {selection.path}: {error}")
-  let trustStore ←
-    match TLS13.X509.Chain.TrustStore.decodePEM text with
-    | .ok trustStore => pure trustStore
-    | .error error =>
-      throw (IO.userError
-        s!"invalid TLS root certificate file {selection.path}: {error}")
-  pure {
-    source := selection.source
-    path := selection.path
-    trustStore
-  }
+      throw (IO.userError s!"failed to read TLS root certificate file {path}: {error}")
+  let decoded := match selection.target with
+    | .file _ => TLS13.X509.Chain.TrustStore.decodePEM text
+    | .system => (TLS13.X509.Chain.TrustStore.decodePEMResilient text).map Prod.fst
+  let trustStore ← IO.ofExcept (decoded.mapError fun error =>
+    s!"invalid TLS root certificate file {path}: {error}")
+  pure { source := selection.source, path, trustStore }
 
-/-- Resolve and parse a strict PEM trust bundle. `none` is returned only for
-non-verifying modes; verification modes either load at least one anchor or
-raise a path-qualified I/O/parse error. -/
+/-- Load explicit bundles strictly. System bundles may contain unsupported
+roots and must yield at least one decodable trust anchor. Only non-verifying modes
+return `none`. -/
 def loadForVerification
     (mode : SslMode) (configured : Option System.FilePath := none) :
     IO (Option Loaded) := do

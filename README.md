@@ -22,6 +22,7 @@ containing the four pinned source archives. Lake verifies their SHA-256 hashes.
 
 The live checklist covers **PostgreSQL 17 and 18** over plaintext and TLS 1.3
 with **trust, SCRAM-SHA-256, cleartext-password, and md5** authentication.
+The TLS verification matrix also exercises PostgreSQL certificate authentication.
 PostgreSQL 18 deprecates md5 authentication. The checklist exercises wire
 protocol **3.0 and 3.2**. PostgreSQL 18 accepts 3.2 with variable-length cancel
 keys, and PostgreSQL 17 negotiates down via `NegotiateProtocolVersion`.
@@ -166,7 +167,14 @@ bazel run //Cmd:pg_lean -- -e -b postgres://postgres@localhost/postgres \
   `channel_binding=prefer` is the default and chooses PLUS whenever a TLS
   server offers it; `require` fails closed without PLUS; `disable` forces
   ordinary SCRAM.
-- **TLS 1.3** follows PostgreSQL `SSLRequest`. The client offers
+- **TLS 1.3** uses PostgreSQL `SSLRequest` by default (`sslnegotiation=postgres`).
+  With [PostgreSQL 17 or later](https://www.postgresql.org/docs/17/protocol-flow.html#PROTOCOL-FLOW-SSL),
+  `sslnegotiation=direct` skips that round trip and requires the server to
+  select ALPN `postgresql`. Use `require`, `verify-ca`, or `verify-full` for
+  direct TLS. Other modes fail before opening a socket.
+  The client checks ALPN in `EncryptedExtensions`, before generating a
+  client certificate message or signing `CertificateVerify`.
+  The client offers
   AES-128-GCM/SHA-256, AES-256-GCM/SHA-384, and ChaCha20-Poly1305/SHA-256.
   The first ClientHello carries hybrid X25519MLKEM768, X25519, and P-256
   key shares. Servers can also select P-384 or P-521 via HelloRetryRequest.
@@ -178,9 +186,35 @@ bazel run //Cmd:pg_lean -- -e -b postgres://postgres@localhost/postgres \
 - **All six libpq `sslmode` values** are active. `verify-ca` validates the
   X.509 path and validity window. `verify-full` also requires a matching
   subject alternative name (SAN). A Common Name alone never suffices.
-  `allow`/`prefer` retry the alternate transport only for PostgreSQL's `N`
-  response or the standard English pg_hba transport-mismatch FATAL; other TLS
-  failures fail closed instead of permitting a silent downgrade.
+  With SSLRequest, `prefer` accepts plaintext on PostgreSQL's `N` response.
+  Only the standard English pg_hba transport-mismatch FATAL allows `allow`
+  or `prefer` to retry on a fresh socket.
+- **Trust roots** come from `sslrootcert`, then `PGSSLROOTCERT`, then
+  `~/.postgresql/root.crt`. Explicit PEM bundles are parsed strictly.
+  For `sslmode=verify-full&sslrootcert=system`, a nonempty `SSL_CERT_FILE`
+  selects the only file to load. Otherwise the client tries standard Linux
+  and macOS PEM paths in order and reads the first existing bundle. The
+  system bundle must yield at least one decodable trust anchor. The loader
+  skips unsupported roots.
+
+  **Set `sslmode=verify-full` explicitly.** With no `sslmode`,
+  `sslrootcert=system` leaves pg-lean at its default `sslmode=disable`.
+  Starting with [libpq 16](https://www.postgresql.org/docs/16/libpq-connect.html#LIBPQ-CONNECT-SSLROOTCERT),
+  libpq promotes the default to `verify-full` for `system`.
+- **Client certificates (mTLS)** require `sslmode=verify-full`. Each path is
+  selected independently, in order of precedence.
+
+  | File | URI | Environment | Default |
+  |---|---|---|---|
+  | Leaf-first PEM chain | `sslcert` | `PGSSLCERT` | `~/.postgresql/postgresql.crt` |
+  | Unencrypted PEM private key | `sslkey` | `PGSSLKEY` | `~/.postgresql/postgresql.key` |
+
+  Supported keys include Ed25519, ECDSA P-256/P-384/P-521, and RSA
+  2048–8192 in PKCS#8, SEC1 or PKCS#1 as applicable. With no certificate
+  and no explicit key, the connection uses server authentication alone.
+  An incomplete or invalid identity fails the connection.
+  On Unix, restrict access to `sslkey` in your deployment. pg-lean does
+  not check the key's owner or file mode.
 - **Simple query** incl. multi-statement and empty-query; **extended query**
   (Parse/Bind/Describe/Execute/Close/Flush/Sync), named statements, portals
   with suspension/resume, parameter + result formats (text and binary).
@@ -200,7 +234,8 @@ bazel run //Cmd:pg_lean -- -e -b postgres://postgres@localhost/postgres \
   lifetime; **LISTEN/NOTIFY** with an independent queue that receives messages
   even while no request is pending; **cancellation** via separate-connection
   CancelRequest (3.0 4-byte and 3.2 variable-length keys), with a fresh TLS
-  handshake when the original connection used TLS.
+  handshake using the original negotiation, verification policy and resolved
+  client credential paths when the original connection used TLS.
 - **Codecs** (text + binary): bool, int2/4/8, float4/8, text/varchar/bpchar,
   bytea, uuid, json/jsonb, date/time/timestamp/timestamptz on `Std.Time`
   (PG↔Unix epoch handled), `PgNumeric` (lossless base-10000), `PgInterval`
@@ -214,12 +249,17 @@ bazel run //Cmd:pg_lean -- -e -b postgres://postgres@localhost/postgres \
   Note: servers send the *full* version code (196608) in
   NegotiateProtocolVersion despite the docs saying "newest minor" — both
   encodings are accepted.
-- Connect timeouts, `postgres://` URI subset (percent-decoding, libpq-style
-  query keywords, `connect_timeout`, `sslrootcert`, `channel_binding`, and all
-  six `sslmode` spellings). Verifying modes resolve trust in libpq order:
-  explicit `sslrootcert`, `PGSSLROOTCERT`, then `~/.postgresql/root.crt`.
-  The programmatic `sslMode` default is `disable`; request TLS `prefer` or
-  `require` explicitly.
+- **Connection URIs** support percent-decoding, `connect_timeout`,
+  `channel_binding`, and the TLS settings above. `sslMode` defaults to
+  `disable`. For a server with a publicly trusted certificate, a direct
+  connection can use
+  `postgres://alice@db.example.com/orders?sslmode=verify-full&sslnegotiation=direct&sslrootcert=system`.
+  `Connection.alpnProtocol?` exposes the selection and
+  `Connection.verifiedPeerChain?` exposes the chain verified by the engine
+  under `verify-full`.
+  The URI parser rejects unsupported client options such as `sslcertmode`,
+  `sslpassword`, `sslcrl` and `passfile` before connecting. It never sends
+  these options as PostgreSQL startup parameters.
 
 ## Security compromises (by design, documented)
 
@@ -229,11 +269,15 @@ bazel run //Cmd:pg_lean -- -e -b postgres://postgres@localhost/postgres \
 | SASLprep (RFC 4013) | Partial | ASCII exact (SASLprep is identity); non-ASCII passwords sent as raw UTF-8 (matches several production drivers; works against PG in practice) |
 | md5 auth | Full | Supported on PG 17 and 18, deprecated in PG 18 |
 | Cleartext auth | Full | Plaintext on the wire — see TLS row |
-| TLS 1.3 encryption | PostgreSQL `SSLRequest` | Before each application record, the client checks `shouldRekey` and sends KeyUpdate if at most 1,024 records remain under the current key. The AES-GCM limit in `tls13-lean` is `2^24` records per key. |
+| TLS 1.3 encryption | `SSLRequest` or direct TLS | Direct TLS has no plaintext fallback. The client sends KeyUpdate when at most 1,024 records remain under the current key. The AES-GCM limit is `2^24` records per key. |
+| Direct TLS ALPN | Requires `postgresql` | A missing selection triggers fatal alert 120 (`no_application_protocol`). An unoffered selection, including a non-UTF-8 protocol ID, triggers fatal alert 47 (`illegal_parameter`, [RFC 9846 §6.2](https://www.rfc-editor.org/rfc/rfc9846.html#section-6.2)). Both failures precede client authentication. |
 | TLS server identity | Authenticated in verification modes | Every TLS mode requires CertificateVerify proof of possession. `verify-ca` checks the X.509 chain, validity, CA constraints, key usage, certificate purpose, name constraints, policies, and critical extensions. `verify-full` adds SAN-only matching against a DNS name or the exact address bytes of a canonical IPv4 or IPv6 literal. `require` encrypts without authenticating a CA-trusted server identity. |
+| System trust | `verify-full` only | `verify-ca` rejects `system` because public CAs issue certificates for unrelated hosts. Non-verifying modes ignore all root settings. An unreadable or unusable `SSL_CERT_FILE` fails closed. |
+| mTLS | `verify-full` only | The TLS engine verifies the server chain and SAN before disclosing a client certificate, signing CertificateVerify or sending client Finished. Weaker modes reject explicit client credentials and skip default files. |
+| Private key permissions | Deployment responsibility | pg-lean does not enforce [libpq's Unix permission checks](https://www.postgresql.org/docs/17/libpq-ssl.html#LIBPQ-SSL-CLIENTCERT) on `sslkey`. Set mode `0600` on user-owned keys and restrict access with OS permissions. |
 | SCRAM-SHA-256-PLUS | Supported | `tls-server-end-point` binds SCRAM to this connection's exact leaf certificate. This detects a TLS-terminating credential-relay MITM even under `sslmode=require` without CA trust. `channel_binding=prefer` (default), `require`, and `disable` match libpq policy |
 | GSSAPI / SSPI / Kerberos | Unsupported | Enterprise SSO out of scope |
-| CSPRNG | OS randomness | TLS uses `HaclStar.Random` for the ClientHello random, legacy session ID, ephemeral scalars, and ML-KEM seed. SCRAM uses `IO.getRandomBytes` for per-connection nonces. |
+| CSPRNG | OS randomness | TLS uses `HaclStar.Random` for the ClientHello random, legacy session ID, ephemeral scalars, ML-KEM seed, RSA-PSS salt and RSA blinding. SCRAM uses `IO.getRandomBytes` for per-connection nonces. |
 | Timing side channels | Mixed | Lean protocol and control code makes no timing guarantees. |
 
 ## Architecture
@@ -252,9 +296,10 @@ Sans-IO core + thin async shell (the grpc-lean/PostgresNIO pattern):
   recoverable server errors = events + internal drain/abort transitions,
   user mistakes = rejections that leave state untouched. Zero `partial`.
 - `Pg/Crypto/*`, `Pg/Sasl/Scram.lean` — pure crypto + the SCRAM sub-machine.
-- `Pg/Tls/TrustStore.lean` — libpq-style trust-store resolution over
-  `tls13-lean`'s X.509 primitives. The TLS codecs, record layer, key schedule,
-  and client state machine come from `tls13-lean`.
+- `Pg/Tls/TrustStore.lean` and `Pg/Tls/ClientCredentials.lean` separate pure
+  source selection from environment lookups, PEM loading and identity checks.
+  The X.509 primitives, TLS codecs, record layer, key schedule and client
+  state machine come from `tls13-lean`.
 - `Pg/Types/*` — OIDs, `PgDecode`/`PgEncode`, `PgNumeric`, `PgInterval`. Every
   codec is explicit recursion, not a `for` loop over mutable state: a `forIn`
   body is opaque to the kernel, so the roundtrip laws would not be statable.
@@ -311,17 +356,29 @@ section docstring states its scope.
 - **SCRAM** (`Pg/Sasl/Scram.lean`) — construction laws,
   `parseServerFirst_render` (render→parse roundtrip), and `verifyServerFinal`'s
   byte-exact mutual-authentication spec.
-- **TLS policy** (`Pg/Config.lean`) — `sslmode` is a single decision table that
-  `connect`, peer verification, and trust-store loading all read;
-  `policy_no_insecure_fallback` proves no encryption-requiring mode may retry
-  in a weaker transport.
+- **TLS policy** uses one `sslmode` table for connection attempts, peer
+  verification and credential selection. `policy_no_insecure_fallback`
+  excludes retries for modes that require encryption. The whole-client
+  audit pins these additional statements in `assurance_types.bzl`.
+  - `Pg.sslNegotiation_direct_requires_encryption` and
+    `Pg.sslNegotiation_direct_no_fallback` prove that valid direct
+    configurations require encryption and forbid fallback.
+    `Pg.initialAttemptWith_direct` proves that any successful direct
+    transport selection yields `ConnectPolicy.directTls`.
+  - `Pg.Tls.TrustStore.select_system_requires_verifyFull` and
+    `Pg.Tls.ClientCredentials.select_requires_verifyFull` restrict system
+    roots and client identities to `verify-full`.
+  - `Pg.Tls.ClientCredentials.select_none_without_explicit_non_verifyFull`
+    rules out implicit client identities in every weaker mode.
 - **Connection strings** (`Pg/Config.lean`) — `percentDecode_percentEncode`
   (percent-encoding roundtrips every byte, so non-ASCII passwords such as the
   live suite's `pg-lean-läuft` survive), `parseUri_renderUri` (parsing a
   rendered URI recovers user, password, host, port, and database),
   `applyQueryParam_unknown` and `applyQueryPairs_render` (unknown query
   parameters can neither fail the parse nor disturb a recognized setting, and
-  land in `parameters` in order). The two halves join in
+  land in `parameters` in order). The pinned
+  `Pg.ConnectConfig.applyQueryPairs_render` includes preservation of
+  `sslNegotiation`, `sslCert` and `sslKey`. The two halves join in
   `parseUri_renderUri_query`: **rendering a config together with its startup
   parameters produces a URI that parses back to both** — the authority, path
   *and* every query field, in order. The supporting
@@ -389,7 +446,7 @@ time, so a regression is a red build rather than a stale claim:
 | `//Pg/Protocol:protocol_assurance` | framing, `State.WellFormed`, FIFO attribution, byte accounting, progress/recovery, startup order, the ten `completes_*` |
 | `//Pg/Types:types_assurance` | codec roundtrips (integers, `numeric`, `interval`, temporal text) |
 | `//Pg/Sasl:sasl_assurance` | SCRAM construction and mutual authentication |
-| `//:pg_lean_assurance` | the whole client: `sslmode` policy, trust-store gate, connection-string roundtrips |
+| `//:pg_lean_assurance` | Whole client, including transport negotiation, trust and client credential selection, and connection-string roundtrips |
 
 Each target checks that its named theorems match their pinned statements
 definitionally and close over an allowed axiom set. The whole-client target
@@ -428,7 +485,7 @@ allowlist fails every assurance target and requires explicit policy approval.
 
 ## Testing (the yardstick)
 
-`bazel test --lockfile_mode=error //...` runs 22 hermetic test suites and four
+`bazel test --lockfile_mode=error //...` runs 23 hermetic test suites and four
 assurance targets. The suites cover
 crypto vectors (FIPS 180-4, RFC 4231, PBKDF2, RFC 1321, RFC 4648), the RFC
 7677 SCRAM exchange byte-for-byte, hand-frozen wire goldens for the whole
@@ -440,7 +497,13 @@ across all three cipher suites, HelloRetryRequest, SNI filtering, SAN-only
 verification, record limits and tampering, hostile transport fragmentation,
 Finished and CertificateVerify failures, strict Certificate-list capture,
 application traffic, tickets, proactive and peer-initiated KeyUpdate, and
-`close_notify`.
+`close_notify`. Tests load mixed system bundles and Ed25519, P-256 and
+RSA-2048 client identities. A loopback TLS server verifies authenticated
+cancellation and checks that missing ALPN (alert 120) and unoffered ALPN
+(alert 47) abort direct TLS before any client identity is sent. Tests check
+alert 42 and the exact chain or SAN diagnostic with both coalesced and split
+handshake records. Direct TLS also rejects plaintext PostgreSQL errors,
+malformed records and early EOF.
 
 Live, on demand —
 `scripts/pg-live.sh [17|18] [trust|scram|password|md5] [plain|tls|tls-verify|tls-cb]`
@@ -449,9 +512,14 @@ runs against disposable Docker containers.
 four-backend pool overlap, forced-backend replacement, and prepared statement
 cache reuse, recovery after `DEALLOCATE ALL` or a column type change, and
 stale-statement handling inside a transaction. `tls-verify` generates
-throwaway roots and server certificates and checks trusted `verify-full`,
-unknown-CA rejection, hostname separation between `verify-ca` and
-`verify-full`, self-signed policy, and expiry rejection. `tls-cb` (with
+throwaway roots and server and client certificates. It covers untrusted,
+expired, self-signed, name-mismatched and CN-only server certificates,
+direct TLS, and system trust via `SSL_CERT_FILE`. PostgreSQL `cert` auth
+checks P-256 and RSA-2048 identities, missing and untrusted clients, and
+configuration, environment and home-directory discovery. The probes check
+ALPN and `pg_stat_ssl`. Run both versions with
+`scripts/pg-live.sh 17 scram tls-verify` and
+`scripts/pg-live.sh 18 scram tls-verify`. `tls-cb` (with
 `scram`) proves that `require` and TLS `prefer` negotiate
 SCRAM-SHA-256-PLUS, plaintext `require` fails closed, and plaintext `prefer`
 uses ordinary SCRAM-SHA-256.
@@ -486,9 +554,12 @@ initializing the checkout.
 ## Unsupported surface
 
 - CRL/OCSP certificate revocation checking for X.509 verification modes.
-- PostgreSQL direct TLS negotiation (`sslnegotiation=direct`, ALPN
-  `postgresql`), client certificate authentication (`sslcert`/`sslkey`),
-  and system trust roots (`sslrootcert=system`).
+- Encrypted client private keys, hardware key providers, `sslpassword` and
+  `sslcertmode`. pg-lean does not enforce libpq's Unix `0600` check for
+  user-owned `sslkey` files. Lean 4.35's `IO.FS.Metadata` exposes neither
+  Unix mode nor owner ID, so deployments must secure keys with OS permissions.
+- System trust uses PEM bundles only. Native keychains and
+  hashed CA directories (`SSL_CERT_DIR`) are unsupported.
 - Full SASLprep (NFKC tables) for non-ASCII passwords.
 - `date`/`timestamp` ±infinity (Std.Time has no representation; decoding
   returns an error), BC dates, multi-dimensional arrays, exotic types via an

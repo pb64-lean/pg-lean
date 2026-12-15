@@ -118,7 +118,7 @@ private def fatalFlight (flight : Server.Output) : IO ByteArray := do
     [.requestKeyUpdate true, .fatalAlert 42])
   return flight.wireBytes ++ tail.wireBytes
 
-/-- Inspect the same transition used by startTls before it drops the failed ref. -/
+/-- A peer fatal alert suppresses all pending output in a coalesced handshake. -/
 private def testHandshakeFatal (cert : ByteArray) : IO Unit := do
   let client ← IO.ofExcept (Client.start {
     clientRandom := ⟨Array.replicate 32 0x11⟩, x25519Private := ⟨Array.replicate 32 0x22⟩ })
@@ -204,7 +204,7 @@ private def serverFlight (socket : TCP.Socket.Client) (cert : ByteArray) : IO Se
   let wire ← readRecord socket
   let msg ← IO.ofExcept (Handshake.decode (wire.extract Record.headerLength wire.size))
   let hello ← IO.ofExcept (Handshake.parseClientHello msg)
-  expect (hello.serverName.isNone && hello.legacySessionId.size == 32 &&
+  expect (hello.serverName.isNone && hello.alpnProtocolBytes.isEmpty && hello.legacySessionId.size == 32 &&
     hello.cipherSuites == CipherSuite.all.toArray.map CipherSuite.code &&
     hello.supportedGroups == #[.x25519mlkem768, .x25519, .secp256r1, .secp384r1, .secp521r1] &&
     hello.keyShares.map (·.group) == #[.x25519mlkem768, .x25519, .secp256r1])
@@ -274,7 +274,7 @@ private def testSocket (cert : ByteArray) (scenario : Scenario) : IO Unit := do
   let server ← IO.asTask (serve listener cert scenario)
   let cfg : Pg.ConnectConfig := {
     host := "127.0.0.1", port := addr.port, user := "u", connectTimeoutMs := 5000
-    sslMode := if scenario == .untrusted then .verifyFull else .require
+    sslMode := if scenario == .untrusted then .verifyCa else .require
     sslRootCert := some "Test/Fixtures/TlsCertificateVerify/rsa.pem" }
   let target ← IO.mkRef (none : Option Pg.Connection)
   let noticeDone : IO.Promise Bool ← IO.Promise.new
@@ -302,6 +302,7 @@ private def testSocket (cert : ByteArray) (scenario : Scenario) : IO Unit := do
       | .malformed => expect (message.contains "unsupported TLS content type") message
       | _ => throw e
     | .ok conn =>
+      expect (← conn.alpnProtocol?.block).isNone "SSLRequest connection negotiated ALPN"
       if scenario == .finalResult then target.set (some conn)
       unless scenario matches .finalResult | .truncated | .serverFatal | .peerFatal do
         throw (IO.userError s!"connect unexpectedly succeeded for {repr scenario}")
@@ -330,6 +331,217 @@ private def testSocket (cert : ByteArray) (scenario : Scenario) : IO Unit := do
     -- Keep the join sequenced after connect. A pure Task.get can be hoisted.
     if let .error e ← IO.wait server then throw e
 
+private inductive Framing where
+  | coalesced
+  | split
+  deriving BEq, Repr
+
+private inductive DirectCase where
+  | encrypted
+  | missingAlpn (requestMtls : Bool)
+  | wrongAlpn (selected : ByteArray)
+  | mutual
+  | untrusted (records : Framing)
+  | wrongHostname (records : Framing)
+  | postgresError
+  | garbage
+  | earlyEof
+  deriving BEq, Repr
+
+/-- Reuse a real key exchange to send either an unoffered opaque ALPN ID
+or one handshake message per record. Only the reframed bytes go on the wire. -/
+private def reframeFlight (server : Server.State) (msg : Handshake.Message)
+    (hello : Handshake.ClientHello) (unoffered : Option ByteArray) : IO (Server.State × ByteArray) := do
+  let some share := Server.clientShare? hello .x25519
+    | throw (IO.userError "missing X25519 share")
+  let some shared := HaclStar.X25519.ecdh server.x25519Private share
+    | throw (IO.userError "bad X25519 share")
+  let (state, wire) ← IO.ofExcept (Server.completeClientHello
+    { server with suite := .aes256GcmSha384, alpnProtocols := ["postgresql"] }
+    hello .x25519 msg.encoded)
+  let some (sh, offset) ← IO.ofExcept (Record.decodeStepAt wire 0)
+    | throw (IO.userError "missing ServerHello")
+  let some (ccs, start) ← IO.ofExcept (Record.decodeStepAt wire offset)
+    | throw (IO.userError "missing compatibility record")
+  expect (ccs.contentType == .changeCipherSpec) "expected compatibility record"
+  let hash := state.suite.hash
+  let secret := TLS13.KeySchedule.handshakeSecretFor hash (TLS13.KeySchedule.earlySecretFor hash)
+    shared (hash.digest .empty)
+  let hellos := msg.encoded ++ sh.fragment
+  let keys ← IO.ofExcept (Record.deriveTrafficKeys
+    (TLS13.KeySchedule.deriveSecretFor hash secret "s hs traffic" (hash.digest hellos)) state.suite)
+  let mut bytes := wire.extract 0 start
+  if let some selected := unoffered then
+    let protocol ← IO.ofExcept (Handshake.encodeVector8 selected)
+    let alpn := Handshake.Extension.mk Handshake.alpnExtension
+      (← IO.ofExcept (Handshake.encodeVector16 protocol))
+    let body ← IO.ofExcept (Handshake.encodeVector16 (Handshake.extensionBytes alpn))
+    let ee ← IO.ofExcept (Handshake.frame Handshake.encryptedExtensionsType body)
+    let (_, record) ← IO.ofExcept (Record.«seal» keys .handshake ee.encoded)
+    return (state, bytes ++ record)
+  let mut remaining := state.transcript.extract hellos.size state.transcript.size
+  expect (!remaining.isEmpty) "expected a retained mTLS transcript"
+  let mut keys := keys
+  while !remaining.isEmpty do
+    let (message, rest) ← IO.ofExcept (Handshake.decodeOne remaining)
+    let (next, record) ← IO.ofExcept (Record.«seal» keys .handshake message.encoded)
+    bytes := bytes ++ record
+    keys := next
+    remaining := rest
+  return (state, bytes)
+
+private def readDirectHello (socket : TCP.Socket.Client) :
+    IO (ByteArray × Handshake.Message × Handshake.ClientHello) := do
+  -- The very first bytes must form a TLS record, with no SSLRequest prefix.
+  let wire ← readRecord socket
+  let msg ← IO.ofExcept (Handshake.decode (wire.extract Record.headerLength wire.size))
+  let hello ← IO.ofExcept (Handshake.parseClientHello msg)
+  expect (hello.alpnProtocolBytes == #["postgresql".toUTF8]) "wrong direct TLS ALPN offer"
+  return (wire, msg, hello)
+
+private def directFlight (socket : TCP.Socket.Client) (server : Server.State)
+    (scenario : DirectCase) : IO Server.State := do
+  let (wire, msg, hello) ← readDirectHello socket
+  let (state, bytes) ← match scenario with
+    | .wrongAlpn selected => reframeFlight server msg hello (some selected)
+    | .untrusted .split | .wrongHostname .split => reframeFlight server msg hello none
+    | _ => do
+      let protocols := if scenario matches .missingAlpn _ then [] else ["postgresql"]
+      let out ← IO.ofExcept (Server.feed { server with alpnProtocols := protocols } wire)
+      if scenario matches .untrusted .coalesced | .wrongHostname .coalesced then
+        -- No earlier protected record can have committed the peer chain.
+        let (decoder, records) ← IO.ofExcept (({} : Record.Decoder).feed out.wireBytes)
+        expect (decoder.buffered.isEmpty && records.map (·.contentType) ==
+          #[.handshake, .changeCipherSpec, .applicationData]) "expected one protected server record"
+      pure (out.state, out.wireBytes)
+  (socket.send bytes).block
+  return state
+
+private def expectAlert (socket : TCP.Socket.Client) (state : Server.State) (code : UInt8) :
+    IO Unit := do
+  let .error (.peerAlert 2 alert) := Server.feed state (← readRecord socket)
+    | throw (IO.userError s!"expected fatal alert {code} before any other client record")
+  expect (alert == code) s!"expected alert {code}, got {alert}"
+  expectSilentEof socket
+
+private def finishHandshake (socket : TCP.Socket.Client) (initial : Server.State) :
+    IO Server.State := do
+  let mut state := initial
+  while !state.connected do
+    state := (← IO.ofExcept (Server.feed state (← readRecord socket))).state
+  if initial.clientAuth.isSome then
+    expect (state.clientCertificateVerified && state.verifiedPeerChain?.isSome)
+      "server did not verify client identity and CertificateVerify"
+  pure state
+
+private def serveDirect (listener : TCP.Socket.Server) (server : Server.State)
+    (scenario : DirectCase) : IO Unit := do
+  let some socket ← (Pg.timedIO 5000 listener.accept).block
+    | throw (IO.userError "no direct connection")
+  try
+    if scenario matches .postgresError | .garbage | .earlyEof then
+      discard (readDirectHello socket)
+      if scenario == .earlyEof then return
+      let bytes := if scenario == .postgresError then errorResponse "FATAL" "28000" "spoofed diagnostic"
+        else hex "ff 00 81 37 42"
+      (socket.send bytes).block
+      return ← expectAlert socket server 10
+    let flight ← directFlight socket server scenario
+    -- Read exactly one alert and then EOF. Even for a trusted server asking
+    -- for mTLS, no Certificate, CertificateVerify or Finished may precede it.
+    match scenario with
+    | .missingAlpn _ => return ← expectAlert socket flight 120
+    | .wrongAlpn _ => return ← expectAlert socket flight 47
+    | .untrusted _ | .wrongHostname _ => return ← expectAlert socket flight 42
+    | _ => pure ()
+    let state ← finishHandshake socket flight
+    let startup ← IO.ofExcept (Server.feed state (← readRecord socket))
+    expect (Pg.Protocol.getUInt32? startup.plaintext 4 == some Pg.Protocol.protocolVersion)
+      "missing direct StartupMessage"
+    let secret := hex "12 34 56 78"
+    let ready ← IO.ofExcept (Server.sealApplication startup.state
+      (authOk ++ backendKeyData 17 secret ++ readyForQuery 'I'))
+    (socket.send ready.wireBytes).block
+    if scenario == .mutual then
+      let some cancel ← (Pg.timedIO 5000 listener.accept).block
+        | throw (IO.userError "missing cancellation connection")
+      try
+        let fresh ← finishHandshake cancel (← directFlight cancel server scenario)
+        let request ← IO.ofExcept (Server.feed fresh (← readRecord cancel))
+        expect (request.plaintext == Pg.Protocol.encodeCancelRequest 17 secret)
+          "expected authenticated direct CancelRequest"
+      finally
+        cancel.shutdown.block
+    let terminate ← IO.ofExcept (Server.feed ready.state (← readRecord socket))
+    expect (terminate.plaintext[0]? == some 88) "expected encrypted Terminate"
+    let close ← IO.ofExcept (Server.feed terminate.state (← readRecord socket))
+    expect close.state.peerClosed "missing close_notify"
+  finally
+    socket.shutdown.block
+    if scenario == .earlyEof then expectSilentEof socket
+
+private def testDirect (cert : ByteArray) (serverPath clientCA : System.FilePath)
+    (scenario : DirectCase) : IO Unit := do
+  let some dir := clientCA.parent | throw (IO.userError "missing identity directory")
+  let trustedMtls := scenario matches .mutual | .missingAlpn true
+  let useMtls := trustedMtls || (scenario matches .untrusted .split | .wrongHostname .split)
+  let verify := trustedMtls || (scenario matches .untrusted _ | .wrongHostname _)
+  let mut server := testServer cert
+  if useMtls then
+    let trustStore ← IO.ofExcept (TLS13.X509.Chain.TrustStore.decodePEM (← IO.FS.readFile clientCA))
+    let now := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.toInt
+    server := { server with clientAuth := some { trustStore, now } }
+  if scenario matches .wrongHostname _ then
+    -- Signed by the configured CA but DNS:localhost does not cover an IP literal.
+    let chain ← IO.ofExcept (TLS13.X509.PEM.decodeCertificates (← IO.FS.readFile (dir / "server.pem")))
+    let key ← IO.ofExcept (TLS13.X509.PrivateKey.decodePEM (← IO.FS.readFile (dir / "server-key.pem")))
+    server := { server with certificateChain := chain, signingKey := some key.toSigningKey }
+  let listener ← TCP.Socket.Server.mk
+  listener.bind (.v4 { addr := Std.Net.IPv4Addr.ofParts 127 0 0 1, port := 0 })
+  listener.listen 2
+  let .v4 addr ← listener.getSockName | throw (IO.userError "expected IPv4")
+  let task ← IO.asTask (serveDirect listener server scenario)
+  let cfg : Pg.ConnectConfig := {
+    host := "127.0.0.1", port := addr.port, user := "u", connectTimeoutMs := 5000
+    sslMode := if verify then .verifyFull else .require
+    sslNegotiation := .direct
+    sslRootCert := some (if trustedMtls then serverPath else clientCA)
+    sslCert := if useMtls then some (dir / "client.pem") else none
+    sslKey := if useMtls then some (dir / "client-key.pem") else none }
+  try
+    match ← (Pg.connect cfg).block.toBaseIO with
+    | .ok conn =>
+      try
+        expect (scenario == .encrypted || scenario == .mutual) s!"accepted {repr scenario}"
+        expect ((← conn.alpnProtocol?.block) == some "postgresql") "missing ALPN"
+        expect ((← conn.verifiedPeerChain?.block).isSome == verify) "unexpected verified chain"
+        if useMtls then conn.cancel.block
+      finally
+        conn.close.block
+    | .error error =>
+      let reason := toString error
+      match scenario with
+      | .missingAlpn _ =>
+        expect (reason == "direct TLS negotiation failed: server did not select ALPN protocol postgresql")
+          reason
+      | .wrongAlpn _ =>
+        expect (reason == toString (Pg.tlsFailure "handshake failed"
+          (.illegalParameter "server selected an ALPN protocol that the client did not offer"))) reason
+      | .untrusted _ =>
+        let leaf ← IO.ofExcept (TLS13.X509.Certificate.decode cert)
+        expect (reason == toString (Pg.Error.tlsChainVerification
+          (.unknownIssuer leaf.tbsCertificate.serialNumber))) reason
+      | .wrongHostname _ =>
+        expect (reason == toString (Pg.Error.tlsHostnameVerification .ipAddressMismatch)) reason
+      | .postgresError | .garbage =>
+        let tag := if scenario == .postgresError then 69 else 0xff
+        expect (reason == toString (Pg.tlsFailure "handshake failed"
+          (.recordLayer (.unsupportedContentType tag)))) reason
+      | .earlyEof => expect (reason == "server closed the connection during TLS handshake") reason
+      | _ => throw error
+  finally
+    if let .error e ← IO.wait task then throw e
+
 public def main (args : List String) : IO Unit := do
   testRekey .aes128GcmSha256
   testRekey .aes256GcmSha384
@@ -338,9 +550,14 @@ public def main (args : List String) : IO Unit := do
   testRead read write
   testWriterFailure read write
   testPeerFatal read write
-  let [path] := args | throw (IO.userError "missing server certificate path")
+  let [path, clientCA] := args | throw (IO.userError "missing certificate paths")
   let certs ← IO.ofExcept (TLS13.X509.PEM.decodeCertificates (← IO.FS.readFile path))
   testHandshakeFatal certs[0]!
   for scenario in [Scenario.malformed, .untrusted, .peerFatalHandshake, .peerFatal, .startupClose,
       .finalResult, .truncated, .serverFatal] do
     testSocket certs[0]! scenario
+  for scenario in [DirectCase.encrypted, .missingAlpn false, .missingAlpn true,
+      .wrongAlpn "h2".toUTF8, .wrongAlpn ⟨#[0xff]⟩, .mutual, .untrusted .coalesced,
+      .wrongHostname .coalesced, .untrusted .split, .wrongHostname .split,
+      .postgresError, .garbage, .earlyEof] do
+    testDirect certs[0]! path clientCA scenario

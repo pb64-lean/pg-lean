@@ -10,8 +10,9 @@ Live conformance checklist, run on demand against a real server (never part
 of `bazel test`): `PG_URL=postgres://... bazel run //Integration:pg_live_test`, or via
 `scripts/pg-live.sh [17|18] [trust|scram|password|md5]
 [plain|tls|tls-verify|tls-cb]`. The lightweight
-`--connect URL` mode performs one connection and `SELECT 1`; the live TLS
-identity matrix uses it for expected-success and expected-failure probes.
+`--connect URL` mode performs one connection and checks PostgreSQL's TLS
+status and the negotiated ALPN protocol. `--connect-expect-client-cert URL`
+also requires PostgreSQL to report a client certificate for this session.
 `--connect-expect-mechanism URL MECHANISM` additionally checks the exact
 SASL mechanism selected by the client.
 One PASS/FAIL line per checklist item; nonzero exit on any failure. Full pass
@@ -450,25 +451,37 @@ def simpleShapes (ctx : Ctx) : Async (Option String) := do
       okEq (multi[1]!.get (α := Int) 0 1) 3)
     s!"empty {repr (empty.map (·.tag))} multi {multi.size}"
 
-def transportSecurity (ctx : Ctx) : Async (Option String) := do
-  let cfg ← match ConnectConfig.parseUri ctx.url with
+def transportSecurity (url : String) (expectClientCert : Bool := false) : Async (Option String) := do
+  let cfg ← match ConnectConfig.parseUri url with
     | .ok cfg => pure cfg
     | .error e => return some s!"url: {e}"
   let conn ← connect cfg
   let localTls := conn.usesTls
   let certificate := ← conn.peerCertificate?
-  let rows ← ok! (← conn.query
-    "SELECT ssl::text FROM pg_stat_ssl WHERE pid = pg_backend_pid()")
-  let serverTls := (rows[0]!.get (α := String) 0 0).toOption == some "true"
+  let verified := (← conn.verifiedPeerChain?).isSome
+  let alpn ← conn.alpnProtocol?
+  let expectedAlpn := if cfg.sslNegotiation == .direct then some "postgresql" else none
+  let result ← conn.query
+    "SELECT ssl, client_dn IS NOT NULL FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
   conn.close
+  let rows ← ok! result
+  let some serverTls := rows[0]?.bind fun row => (row.get (α := Bool) 0 0).toOption
+    | return some "missing pg_stat_ssl entry"
+  let clientCert := rows[0]?.bind fun row => (row.get (α := Bool) 0 1).toOption
   if localTls != serverTls then
     pure (some s!"client TLS={localTls}, pg_stat_ssl={serverTls}")
   else if localTls && certificate.isNone then
     pure (some "TLS connection did not expose the server leaf certificate")
-  else if cfg.sslMode == .require && !localTls then
-    pure (some "sslmode=require connected without TLS")
+  else if cfg.sslMode.policy.requireEncryption && !localTls then
+    pure (some s!"sslmode={repr cfg.sslMode} connected without TLS")
   else if cfg.sslMode == .disable && localTls then
     pure (some "sslmode=disable unexpectedly used TLS")
+  else if cfg.sslMode == .verifyFull && !verified then
+    pure (some "verify-full did not authenticate the server during the handshake")
+  else if alpn != expectedAlpn then
+    pure (some s!"expected ALPN {repr expectedAlpn}, got {repr alpn}")
+  else if expectClientCert && clientCert != some true then
+    pure (some "pg_stat_ssl did not report a client certificate")
   else
     pure none
 
@@ -823,7 +836,7 @@ def runChecklist : Async UInt32 := do
   let probe ← connectUri url
   IO.println s!"live checklist against {url} (server {(← probe.parameter? "server_version").getD "?"})"
   probe.close
-  item ctx "transport.sslmode" (transportSecurity ctx)
+  item ctx "transport.sslmode" (transportSecurity ctx.url)
   item ctx "simple.shapes" (simpleShapes ctx)
   item ctx "extended.prepare_describe" (extendedPrepare ctx)
   item ctx "extended.portal_suspend" (portalSuspend ctx)
@@ -857,18 +870,13 @@ def runChecklist : Async UInt32 := do
     IO.println s!"{failures} FAILURE(S)"
     return 1
 
-def connectOnly (url : String) : Async UInt32 := do
+def connectOnly (url : String) (expectClientCert : Bool := false) : Async UInt32 := do
   try
-    let conn ← connectUri url
-    match ← conn.query "SELECT 1" with
-    | .ok _ =>
-      conn.close
-      IO.println "CONNECT PASS"
-      return (0 : UInt32)
-    | .error e =>
-      conn.close
-      IO.eprintln s!"CONNECT FAIL: {e}"
+    if let some reason ← transportSecurity url expectClientCert then
+      IO.eprintln s!"CONNECT FAIL: {reason}"
       return (1 : UInt32)
+    IO.println "CONNECT PASS"
+    return (0 : UInt32)
   catch e =>
     IO.eprintln s!"CONNECT FAIL: {e}"
     return (1 : UInt32)
@@ -898,11 +906,13 @@ private def asyncMain (args : List String) : Async UInt32 := do
   match args with
   | [] => runChecklist
   | ["--connect", url] => connectOnly url
+  | ["--connect-expect-client-cert", url] => connectOnly url true
   | ["--connect-expect-mechanism", url, mechanism] =>
     connectExpectMechanism url mechanism
   | _ =>
     IO.eprintln
-      "usage: pg_live_test [--connect URL | --connect-expect-mechanism URL MECHANISM]"
+      "usage: pg_live_test [--connect URL | --connect-expect-client-cert URL | \
+        --connect-expect-mechanism URL MECHANISM]"
     return (2 : UInt32)
 
 def main (args : List String) : IO UInt32 :=

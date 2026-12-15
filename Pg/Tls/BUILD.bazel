@@ -12,3 +12,13 @@ lean_library(
         "@tls13_lean//TLS13:tls13",
     ],
 )
+
+lean_library(
+    name = "client_credentials",
+    srcs = ["ClientCredentials.lean"],
+    deps = [
+        "//Pg:config",
+        "@tls13_lean//HaclStar:haclstar",
+        "@tls13_lean//Tls:engine",
+    ],
+)

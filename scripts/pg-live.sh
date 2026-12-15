@@ -4,11 +4,14 @@
 #   scripts/pg-live.sh [17|18] [trust|scram|password|md5] [plain|tls|tls-verify|tls-cb]
 #
 # `plain` and `tls` run the full `pg_live_test` checklist against a disposable
-# container. `tls-verify` runs the server-identity matrix with throwaway keys,
+# container. `tls-verify` tests server identity, direct TLS and mTLS with throwaway keys,
 # certificates, and containers. `tls-cb` runs the SCRAM channel-binding matrix
 # and requires the `scram` auth mode. PostgreSQL 18 supports md5 and warns
 # that it is deprecated.
 set -euo pipefail
+
+# Each probe supplies its own TLS settings, independent of the caller's environment.
+unset PGSSLCERT PGSSLKEY PGSSLROOTCERT SSL_CERT_FILE
 
 VERSION="${1:-17}"
 AUTH="${2:-trust}"
@@ -28,7 +31,8 @@ case "$AUTH" in
     URL="postgres://postgres:pg-lean-l%C3%A4uft@localhost:${PORT}/postgres"
     ;;
   password)
-    ARGS=(-e POSTGRES_PASSWORD="$PASS" -e POSTGRES_INITDB_ARGS="--auth-host=password")
+    ARGS=(-e POSTGRES_PASSWORD="$PASS" -e POSTGRES_HOST_AUTH_METHOD=password
+      -e POSTGRES_INITDB_ARGS="--auth-host=password")
     URL="postgres://postgres:pg-lean-l%C3%A4uft@localhost:${PORT}/postgres"
     ;;
   md5)
@@ -92,45 +96,53 @@ wait_for_postgres() {
 start_tls_server() {
   local cert="$1"
   local key="$2"
+  local auth="${3:-}"
   docker rm -fv "$NAME" >/dev/null 2>&1 || true
-  docker run --rm -d --name "$NAME" -p "${PORT}:5432" "${ARGS[@]}" \
+  docker run --rm -d --name "$NAME" -p "127.0.0.1:${PORT}:5432" "${ARGS[@]}" \
     -v "${WORK}:/certs:ro" --entrypoint bash "postgres:${VERSION}" -ceu '
       install -o postgres -g postgres -m 0644 "$1" /tmp/server.crt
       install -o postgres -g postgres -m 0600 "$2" /tmp/server.key
+      extra=()
+      if [[ "$3" == cert ]]; then
+        install -o postgres -g postgres -m 0644 /certs/client-ca.crt /tmp/client-ca.crt
+        # The image initializes the database over a local socket. Require a
+        # verified client certificate with matching CN on every TCP session.
+        printf "%s\n" "local all all trust" "hostssl all all all cert" >/tmp/live-hba.conf
+        extra=(-c ssl_ca_file=/tmp/client-ca.crt -c hba_file=/tmp/live-hba.conf)
+      fi
       exec docker-entrypoint.sh postgres -c ssl=on \
-        -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key
-    ' bash "/certs/${cert}" "/certs/${key}" >/dev/null
+        -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key "${extra[@]}"
+    ' bash "/certs/${cert}" "/certs/${key}" "$auth" >/dev/null
   wait_for_postgres
 }
 
 if [[ "$TRANSPORT" == "tls-verify" ]]; then
   WORK="$(mktemp -d /tmp/pg-lean-tls-verify.XXXXXX)"
 
-  cat >"$WORK/good.ext" <<'EOF'
+  cat >"$WORK/cn-only.ext" <<'EOF'
 [server_ext]
 basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature,keyEncipherment
 extendedKeyUsage = serverAuth
-subjectAltName = DNS:localhost,IP:127.0.0.1
 EOF
-  cat >"$WORK/mismatch.ext" <<'EOF'
-[server_ext]
+  cp "$WORK/cn-only.ext" "$WORK/good.ext"
+  cp "$WORK/cn-only.ext" "$WORK/mismatch.ext"
+  echo "subjectAltName = DNS:localhost,IP:127.0.0.1" >>"$WORK/good.ext"
+  echo "subjectAltName = DNS:not-localhost.example.test" >>"$WORK/mismatch.ext"
+  cat >"$WORK/client.ext" <<'EOF'
+[client_ext]
 basicConstraints = critical,CA:FALSE
-keyUsage = critical,digitalSignature,keyEncipherment
-extendedKeyUsage = serverAuth
-subjectAltName = DNS:not-localhost.example.test
+keyUsage = critical,digitalSignature
+extendedKeyUsage = clientAuth
 EOF
 
-  openssl req -x509 -newkey rsa:2048 -nodes -sha256 \
-    -subj /CN=pg-lean-live-root -days 2 \
-    -addext basicConstraints=critical,CA:TRUE,pathlen:0 \
-    -addext keyUsage=critical,keyCertSign,cRLSign \
-    -keyout "$WORK/root.key" -out "$WORK/root.crt" >/dev/null 2>&1
-  openssl req -x509 -newkey rsa:2048 -nodes -sha256 \
-    -subj /CN=pg-lean-live-unrelated-root -days 2 \
-    -addext basicConstraints=critical,CA:TRUE,pathlen:0 \
-    -addext keyUsage=critical,keyCertSign,cRLSign \
-    -keyout "$WORK/unrelated.key" -out "$WORK/unrelated.crt" >/dev/null 2>&1
+  for ca in root unrelated client-ca; do
+    openssl req -x509 -newkey rsa:2048 -nodes -sha256 \
+      -subj "/CN=pg-lean-live-$ca" -days 2 \
+      -addext basicConstraints=critical,CA:TRUE,pathlen:0 \
+      -addext keyUsage=critical,keyCertSign,cRLSign \
+      -keyout "$WORK/$ca.key" -out "$WORK/$ca.crt" >/dev/null 2>&1
+  done
 
   make_leaf() {
     local name="$1"
@@ -145,6 +157,7 @@ EOF
   }
   make_leaf good good 2
   make_leaf mismatch mismatch 2
+  make_leaf cn-only cn-only 2
   # `-days 0` makes notAfter equal notBefore. Fixture generation and server
   # startup take the clock past that instant before the verification probe.
   make_leaf expired good 0
@@ -155,23 +168,39 @@ EOF
     -addext subjectAltName=DNS:localhost,IP:127.0.0.1 \
     -keyout "$WORK/self.key" -out "$WORK/self.crt" >/dev/null 2>&1
 
-  # Build once. Subsequent `bazel run` calls are no-op analyses and keep this
-  # script independent of Bazel's platform-specific binary output layout.
+  make_client() {
+    local name="$1"
+    local issuer="$2"
+    shift 2
+    openssl req -new -newkey "$@" -nodes -sha256 -subj /CN=postgres \
+      -keyout "$WORK/$name.key" -out "$WORK/$name.csr" >/dev/null 2>&1
+    openssl x509 -req -sha256 -in "$WORK/$name.csr" \
+      -CA "$WORK/$issuer.crt" -CAkey "$WORK/$issuer.key" -CAcreateserial \
+      -days 2 -extfile "$WORK/client.ext" -extensions client_ext \
+      -out "$WORK/$name.crt" >/dev/null 2>&1
+  }
+  make_client p256 client-ca ec -pkeyopt ec_paramgen_curve:prime256v1
+  make_client rsa client-ca rsa:2048
+  make_client untrusted unrelated ec -pkeyopt ec_paramgen_curve:prime256v1
+
+  # Build once and isolate probes from credentials in the caller's home directory.
   bazel build //Integration:pg_live_test
+  LIVE_TEST="$(bazel info bazel-bin)/Integration/pg_live_test"
 
   LAST_OUTPUT=""
   LAST_STATUS=0
   run_probe() {
     local url="$1"
+    local command="${2:---connect}"
     set +e
-    LAST_OUTPUT="$(bazel run --noshow_progress //Integration:pg_live_test -- --connect "$url" 2>&1)"
+    LAST_OUTPUT="$(HOME="$WORK" "$LIVE_TEST" "$command" "$url" 2>&1)"
     LAST_STATUS=$?
     set -e
   }
   expect_pass() {
     local label="$1"
-    local url="$2"
-    run_probe "$url"
+    shift
+    run_probe "$@"
     if [[ "$LAST_STATUS" -ne 0 ]]; then
       echo "FAIL ${label}: expected connection success" >&2
       echo "$LAST_OUTPUT" >&2
@@ -202,19 +231,33 @@ EOF
     printf '%s?sslmode=%s&sslrootcert=%s' "$URL" "$mode" "$root"
   }
 
-  echo "TLS identity matrix against postgres:${VERSION} (${AUTH}) on :${PORT}"
+  echo "TLS verification matrix against postgres:${VERSION} (${AUTH}) on :${PORT}"
 
   start_tls_server good.crt good.key
   expect_pass "tls.verify_full.trusted_root" \
     "$(uri verify-full "$WORK/root.crt")"
   expect_fail "tls.verify_full.rejects_unrelated_root" \
     "$(uri verify-full "$WORK/unrelated.crt")" "unknown issuer"
+  expect_pass "tls.direct.require" "${URL}?sslmode=require&sslnegotiation=direct"
+  expect_pass "tls.direct.verify_full" \
+    "$(uri verify-full "$WORK/root.crt")&sslnegotiation=direct"
+  expect_fail "tls.direct.rejects_prefer" "${URL}?sslmode=prefer&sslnegotiation=direct" \
+    "sslnegotiation=direct requires sslmode=require, verify-ca, or verify-full"
+  SSL_CERT_FILE="$WORK/root.crt" expect_pass "tls.system.verify_full" \
+    "$(uri verify-full system)"
+  SSL_CERT_FILE="$WORK/root.crt" expect_fail "tls.system.rejects_verify_ca" \
+    "$(uri verify-ca system)" "sslrootcert=system requires sslmode=verify-full"
 
   start_tls_server mismatch.crt mismatch.key
   expect_fail "tls.verify_full.rejects_hostname_mismatch" \
     "$(uri verify-full "$WORK/root.crt")" "hostname"
   expect_pass "tls.verify_ca.hostname_independent" \
     "$(uri verify-ca "$WORK/root.crt")"
+
+  start_tls_server cn-only.crt cn-only.key
+  expect_fail "tls.verify_full.rejects_cn_only" \
+    "$(uri verify-full "$WORK/root.crt")" "TLS hostname verification failed"
+  expect_pass "tls.verify_ca.accepts_cn_only" "$(uri verify-ca "$WORK/root.crt")"
 
   start_tls_server self.crt self.key
   expect_pass "tls.require.self_signed" "${URL}?sslmode=require"
@@ -229,6 +272,26 @@ EOF
   start_tls_server expired.crt expired.key
   expect_fail "tls.verify_full.rejects_expired" \
     "$(uri verify-full "$WORK/root.crt")" "expired"
+
+  start_tls_server good.crt good.key cert
+  verified="$(uri verify-full "$WORK/root.crt")"
+  p256="sslcert=$WORK/p256.crt&sslkey=$WORK/p256.key"
+  expect_pass "tls.mtls.p256" "$verified&$p256" --connect-expect-client-cert
+  expect_pass "tls.mtls.rsa2048.direct" \
+    "$verified&sslnegotiation=direct&sslcert=$WORK/rsa.crt&sslkey=$WORK/rsa.key" \
+    --connect-expect-client-cert
+  expect_fail "tls.mtls.rejects_missing" "$verified" "requires a valid client certificate"
+  expect_fail "tls.mtls.rejects_untrusted" \
+    "$verified&sslcert=$WORK/untrusted.crt&sslkey=$WORK/untrusted.key" \
+    "TLS peer sent alert level 2, description 48"
+  expect_fail "tls.mtls.rejects_require" "${URL}?sslmode=require&$p256" \
+    "TLS client certificate authentication requires sslmode=verify-full"
+  PGSSLCERT="$WORK/p256.crt" PGSSLKEY="$WORK/p256.key" \
+    expect_pass "tls.mtls.environment" "$verified" --connect-expect-client-cert
+  mkdir "$WORK/.postgresql"
+  cp "$WORK/p256.crt" "$WORK/.postgresql/postgresql.crt"
+  cp "$WORK/p256.key" "$WORK/.postgresql/postgresql.key"
+  expect_pass "tls.mtls.home" "$verified" --connect-expect-client-cert
 
   echo "TLS VERIFY MATRIX PASS"
   exit 0

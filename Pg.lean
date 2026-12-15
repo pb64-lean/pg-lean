@@ -12,6 +12,7 @@ public import Pg.Crypto.Hmac
 public import Pg.Crypto.Pbkdf2
 public import Pg.Crypto.Base64
 public import Pg.Sasl.Scram
+public import Pg.Tls.ClientCredentials
 public import Pg.Tls.TrustStore
 public import Pg.Error
 public import Pg.Config
