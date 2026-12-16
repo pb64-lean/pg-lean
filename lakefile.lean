@@ -12,7 +12,7 @@ package «pg-lean» where
 
 require «tls13-lean» from git
   "https://github.com/pb64-lean/tls13-lean.git" @
-    "a7077f0071de8abedc724d968f60d0c770a4b227"
+    "025ec49c68e3a6ef5f1745d3e3e52258b44a54c7"
 
 target cstringAscii pkg : System.FilePath := do
   let src ← inputTextFile (pkg.dir / "Pg" / "Protocol" / "cstring_ascii.c")
