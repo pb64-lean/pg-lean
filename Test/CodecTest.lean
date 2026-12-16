@@ -167,6 +167,10 @@ def main : IO Unit := do
   -- ── integers ────────────────────────────────────────────────────────────
   expectOk (dText Int 0 "-42") (-42) "int text"
   expectErr (dText Int 0 "4x2") "int text junk"
+  expectErr (dText Int 0 "-4_2") "int digit separator"
+  expectErr (dText Int16 Oid.int2 "4_2") "int2 digit separator"
+  expectErr (dText Int32 Oid.int4 "-4_2") "int4 digit separator"
+  expectErr (dText Int64 Oid.int8 "4_2") "int8 digit separator"
   expectOk (dBin Int 0 (hex "00 2a")) 42 "int2 binary widen"
   expectOk (dBin Int 0 (hex "ff ff ff ff ff ff ff f6")) (-10) "int8 binary negative"
   expectOk (dBin Int64 0 (hex "00 2a")) 42 "int2 binary widen to int64"
@@ -176,6 +180,17 @@ def main : IO Unit := do
   expectErr (dText Int32 0 "2147483648") "int4 range"
   expectErr (dText Int16 0 "40000") "int2 range"
   expectErr (dBin Int 0 (hex "01 02 03")) "int bad width"
+  let maxOid := hex "ff ff ff ff"
+  expectOk (dBin Int Oid.oid maxOid) 4294967295 "unsigned oid"
+  expectOk (dBin Int64 Oid.oid maxOid) 4294967295 "unsigned oid widened"
+  expectOk ((dBin Int Oid.oid maxOid).map (encText Int)) "4294967295" "render max oid"
+  expectErr (dBin Int32 Oid.oid maxOid) "unsigned oid overflows int4"
+  expectErr (dBin Int Oid.oid (hex "ff ff")) "truncated oid"
+  expectOk (dBin Int Oid.int4 maxOid) (-1) "same bytes as signed int4"
+  let oidRow := Protocol.DataRowSpans.ofCells #[some (ascii "guard"), some maxOid]
+  expectOk (decodeRetainedBinaryAt Int Oid.oid oidRow 1) 4294967295 "unsigned oid span"
+  expectOk (decodeRetainedBinaryAt Int64 Oid.oid oidRow 1) 4294967295 "widened oid span"
+  expectErr (decodeRetainedBinaryAt Int32 Oid.oid oidRow 1) "oid span overflows int4"
   let integerBinaryCorpus := #[
     hex "", hex "80", hex "00 00", hex "80 00", hex "ff ff", hex "7f ff",
     hex "01 02 03", hex "00 00 00 00", hex "80 00 00 00", hex "ff ff ff ff",
@@ -216,6 +231,24 @@ def main : IO Unit := do
   expectOk (dBin Float 0 (hex "c0 20 00 00")) (-2.5) "float4 binary"
   expectOk (dText Float 0 "1.5") 1.5 "float text"
   expectOk (dText Float 0 "-1.5e2") (-150.0) "float text exponent"
+  expectOk (dText Float Oid.float8 "1e+20") 1e20 "positive float exponent"
+  expectOk (dText Float Oid.float8 "1E-7") 1e-7 "uppercase float exponent"
+  expectOk (dText Float Oid.float8 "+1.25E+2") 125.0 "signed mantissa and exponent"
+  expectOk (dText Float Oid.float8 ".5") 0.5 "float without integer digits"
+  expectOk (dText Float Oid.float8 "1.") 1.0 "float without fractional digits"
+  for bad in ["1E2e3", "1e+", "1e+-2", "e10", ".", "1.2_3", "1_0.0", "1e1_0",
+              "1e+1_0", "1E-1_0", "1_.2", "1._2", "1.２"] do
+    expectErr (dText Float Oid.float8 bad) s!"bad float {bad}"
+  -- Check the bits, including signed zero, subnormals, the smallest normal,
+  -- adjacent values and the largest finite number in both directions.
+  for x in [1e-7, 1e20, 0.1, 0.0, 1.0, 1.0000000000000002, 3.141592653589793,
+            Float.ofBits 1, Float.ofBits 0x000fffffffffffff,
+            Float.ofBits 0x0010000000000000, Float.ofBits 0x7fefffffffffffff, floatInf] do
+    for v in [x, -x] do
+      let wire := encText Float v
+      expectOk ((dText Float Oid.float8 wire).map Float.toBits) v.toBits
+        s!"float bit roundtrip {wire}"
+  expect (encText Float floatNan == "NaN") "float NaN encoding"
   expectOk (dText Float 0 "0.25") 0.25 "float text fraction"
   match dText Float 0 "NaN" with
   | .ok v => expect v.isNaN "float NaN"
@@ -357,6 +390,17 @@ def main : IO Unit := do
     (PlainTime.ofNanoseconds (uv 47045500000000)) "time binary"
   expect (encText PlainTime (PlainTime.ofNanoseconds (uv 47045500000000))
     == "13:04:05.500000") "time render"
+  let endOfDay := putInt64BE 86400000000
+  expectOk (dBin PgTime Oid.time endOfDay) .endOfDay "binary end of day"
+  expectOk (dText PgTime Oid.time "24:00:00.000000") .endOfDay "text end of day"
+  expect (encText PgTime .endOfDay == "24:00:00") "render end of day"
+  expectOk (dBin PgTime Oid.time (putInt64BE 0)) (.time PlainTime.midnight) "midnight"
+  expectErr (dBin PlainTime Oid.time endOfDay) "PlainTime cannot wrap end of day"
+  expectErr (dText PlainTime Oid.time "24:00:00") "PlainTime text cannot wrap end of day"
+  expectErr (dBin PgTime Oid.time (putInt64BE (-1))) "negative time"
+  expectErr (dBin PgTime Oid.time (putInt64BE 86400000001)) "overlong day"
+  expectErr (dText PgTime Oid.time "24:00:00.000001") "nonzero fraction at hour 24"
+  expectErr (dText PgTime Oid.time "00:00:00.123456789_0") "bad fraction past nanoseconds"
 
   -- timestamp: binary 1,000,000 µs past the PG epoch = 2000-01-01 00:00:01
   expect (encText PlainDateTime (dateTimeOfPgMicros 1000000)
@@ -365,9 +409,18 @@ def main : IO Unit := do
     (dateTimeOfPgMicros 1000000) "timestamp binary"
   expectOk (dText PlainDateTime 0 "2000-01-01 00:00:01")
     (dateTimeOfPgMicros 1000000) "timestamp text"
+  expectOk (dText PlainDateTime Oid.timestamp "1999-12-31 24:00:00")
+    (dateTimeOfPgMicros 0) "timestamp end of day carries date"
   expectErr (dBin PlainDateTime 0 (hex "7f ff ff ff ff ff ff ff")) "timestamp infinity"
 
   -- timestamptz: +02 offset shifts to UTC
+  expectOk (splitZoneSuffix "1900-01-01 00:00:00+00:09:21")
+    ("1900-01-01 00:00:00", 561) "zone offset seconds"
+  expectOk (splitZoneSuffix "1900-01-01 00:00:00-00:09:21")
+    ("1900-01-01 00:00:00", -561) "negative zone offset seconds"
+  expectErr (splitZoneSuffix "1900-01-01 00:00:00+00:09:60") "invalid zone seconds"
+  expectOk (dText Timestamp Oid.timestamptz "1970-01-01 00:09:21+00:09:21")
+    (Timestamp.ofNanosecondsSinceUnixEpoch (uv 0)) "sub-minute offset to UTC"
   match dText Timestamp 0 "2024-01-15 10:00:00+02" with
   | .error e => throw (IO.userError s!"tstz text: {e}")
   | .ok ts =>
@@ -399,6 +452,22 @@ def main : IO Unit := do
     expectOk (dBin PgNumeric 0 n.toBinary) n "numeric -inf binary"
   | .error e => throw (IO.userError s!"numeric -inf: {e}")
   expectErr (PgNumeric.fromString "1e10") "numeric rejects e-notation"
+  expectErr (PgNumeric.fromString "1.2_3") "numeric digit separator"
+  for invalid in ["-.", ".", "+.", "", "-", "+", "  .  "] do
+    expectErr (PgNumeric.fromString invalid) s!"numeric needs a digit [{invalid}]"
+  expectOk ((PgNumeric.fromString "-.5").map PgNumeric.toString) "-0.5" "numeric fraction"
+  for count in [32768, 65535] do
+    let n : PgNumeric := { digits := Array.replicate count 9999, weight := 32767 }
+    let wire := n.toBinary
+    expect (wire.size == 8 + 2 * count) s!"numeric length {count}"
+    expect (Protocol.getUInt16? wire 0 == some count.toUInt16) s!"numeric ndigits {count}"
+    expectOk (dBin PgNumeric Oid.numeric wire) n s!"numeric unsigned count {count}"
+    expectErr (dBin PgNumeric Oid.numeric (wire.extract 0 (wire.size - 1)))
+      s!"numeric truncated digit {count}"
+  expectErr (dBin PgNumeric Oid.numeric (hex "80 00 7f ff 00 00 00 00"))
+    "numeric header with missing digits"
+  expectErr (dBin PgNumeric Oid.numeric (hex "00 00 00 00 00 00 00 00 00 01"))
+    "numeric trailing digit"
   -- the value-level direction `PgNumeric.fromString_toString` proves (the
   -- kernel cannot evaluate `natDigits`, so this half is checked at runtime)
   for n in [(⟨false, #[1, 2345, 6780], 1, 3, none⟩ : PgNumeric),
@@ -410,6 +479,12 @@ def main : IO Unit := do
   expectOk (dText PgInterval 0 "1 year 2 mons 3 days 04:05:06.789")
     ⟨14, 3, 14706789000⟩ "interval text"
   expectOk (dText PgInterval 0 "-00:00:01.5") ⟨0, 0, -1500000⟩ "interval negative time"
+  expectOk (dText PgInterval Oid.interval "-1 mons +2 days") ⟨-1, 2, 0⟩ "mixed signs"
+  expectOk (dText PgInterval Oid.interval "-1 year +2 mons -3 days +00:00:01.25")
+    ⟨-10, -3, 1250000⟩ "mixed signs with positive time"
+  expectErr (dText PgInterval Oid.interval "-1 mons + days") "interval requires digits"
+  expectErr (dText PgInterval Oid.interval "+1_0 days") "interval digit separator"
+  expectErr (dText PgInterval Oid.interval "00:00:00.123456_7") "bad fraction past microseconds"
   expectOk (dText PgInterval 0 "00:00:00") ⟨0, 0, 0⟩ "interval zero"
   expectOk (dBin PgInterval 0 (hex "00 00 00 00 00 0f 42 40 00 00 00 00 00 00 00 00"))
     ⟨0, 0, 1000000⟩ "interval binary KAT"
@@ -437,6 +512,21 @@ def main : IO Unit := do
     #[some 1, none] "array binary KAT"
   expectOk (dBin (Array Int) Oid.int4Array (hex "00 00 00 00 00 00 00 00 00 00 00 17"))
     #[] "array binary empty"
+  let oneDim := hex "00 00 00 01 00 00 00 00 00 00 00 17"
+  expectErr (dBin (Array Int) Oid.int4Array (oneDim ++ hex "ff ff ff ff"))
+    "negative dimension with missing lower bound"
+  expectErr (dBin (Array Int) Oid.int4Array (oneDim ++ hex "ff ff ff ff 00 00 00 01"))
+    "negative dimension with complete header"
+  expectErr (dBin (Array Int) Oid.int4Array (oneDim ++ hex "00 00 00 00 00 00 00"))
+    "empty dimension missing final lower bound byte"
+  expectOk (dBin (Array Int) Oid.int4Array (oneDim ++ hex "00 00 00 00 ff ff ff ff"))
+    #[] "valid empty dimension with negative lower bound"
+  expectErr (dBin (Array ByteArray) Oid.byteaArray
+    (hex "00 00 00 01 00 00 00 00 00 00 00 11 00 00 00 01 00 00 00 01 ff ff ff fe"))
+    "array element length below NULL sentinel"
+  expectOk (dBin (Array Int) Oid.oidArray
+    (hex "00 00 00 01 00 00 00 00 00 00 00 1a 00 00 00 01 00 00 00 01 00 00 00 04 ff ff ff ff"))
+    #[4294967295] "unsigned oid array"
   expectErr (dText (Array Int) 0 "1,2") "not an array literal"
   -- the array renderer: every non-NULL element is quoted, so "NULL"-as-text
   -- survives, and quotes/backslashes are escaped

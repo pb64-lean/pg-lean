@@ -8,7 +8,7 @@ prepared execution.  The five Acme fixtures preserve the generated request shape
 wire sizes (91/105/166/178/93 bytes); deterministic payload stand-ins realize
 those complete wire sizes.  Controls cover NULL/value mixtures, mixed
 format arrays, Unicode and embedded NUL CStrings, the fully empty message,
-UInt16 count truncation, and a 65536-byte value.
+the largest legal UInt16 counts, and a 65536-byte value.
 
 Fixture construction and full-wire validation happen before warmup.  Each
 measured iteration performs one no-inline Bind call and consumes a constant
@@ -42,7 +42,7 @@ open Pg.Protocol
 @[noinline] private def bindCandidate (portal statement : String)
     (paramFormats : Array UInt16) (params : Array (Option ByteArray))
     (resultFormats : Array UInt16) : ByteArray :=
-  Frontend.bind portal statement paramFormats params resultFormats
+  (Frontend.bind portal statement paramFormats params resultFormats).toOption.get!
 
 private def bytesOfSize (size seed : Nat) : ByteArray := Id.run do
   let mut out := ByteArray.emptyWithCapacity size
@@ -128,9 +128,9 @@ private def fixture? : String → Option Fixture
     }
   | "count-edge" => some {
       label := "count-edge", portal := "", statement := "s"
-      paramFormats := Array.replicate 65536 1
-      params := Array.replicate 65536 none
-      resultFormats := Array.replicate 65536 0
+      paramFormats := Array.replicate 65535 1
+      params := Array.replicate 65535 none
+      resultFormats := Array.replicate 65535 0
     }
   | "length-edge" => some {
       label := "length-edge", portal := "", statement := statementName
@@ -161,8 +161,8 @@ private def encodeCandidate (fixture : @& Fixture) : ByteArray :=
 
 @[noinline] private def encodeCached (fixture : @& Fixture)
     (encoded : @& Frontend.EncodedUtf8 fixture.statement) : ByteArray :=
-  Frontend.bindUnnamedUtf8 encoded fixture.paramFormats fixture.params
-    fixture.resultFormats
+  (Frontend.bindUnnamedUtf8 encoded fixture.paramFormats fixture.params
+    fixture.resultFormats).toOption.get!
 
 private def validateCorpus : IO Nat := do
   let mut cases := 0

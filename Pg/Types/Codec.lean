@@ -9,7 +9,6 @@ public import Pg.Types.Numeric
 public import Pg.Types.Interval
 import all Std.Time.Date.PlainDate
 import Std.Data.String.ToNat
-import Std.Data.String.ToInt
 
 public section
 
@@ -314,67 +313,85 @@ def intInRange (v : Int) (lo hi : Int) (what : String) : Except String Int := do
   unless lo ≤ v && v ≤ hi do throw s!"{what}: {v} out of range"
   pure v
 
+/-- Lean accepts underscores in decimal strings. PostgreSQL wire values use
+only ASCII digits, and the length of a float's fraction determines its scale. -/
+private def decimalDigits? (s : String.Slice) : Option Nat :=
+  if s.all Char.isDigit then s.toNat? else none
+
+def parseDecimalInt? (s : String) : Option Int :=
+  if s.startsWith '-' then (decimalDigits? (s.drop 1)).map (fun n => -Int.ofNat n)
+  else (decimalDigits? s.toSlice).map Int.ofNat
+
+/-- An OID occupies four bytes like int4, but the high bit is part of
+the value. Require the declared width even when widening to a larger type. -/
+def rdOid (b : ByteArray) (off len : Nat) : Except String Int := do
+  unless len == 4 do throw "oid must be 4 bytes"
+  let some v := Protocol.getUInt32? b off | throw "truncated oid"
+  pure (Int.ofNat v.toNat)
+
 instance : PgDecode Int where
   decodeText _ s :=
-    match s.toInt? with
+    match parseDecimalInt? s with
     | some v => pure v
     | none => throw s!"not an integer: {s}"
-  decodeBinary _ b := rdIntAny b
+  decodeBinary oid b :=
+    if oid == Oid.oid then rdOid b 0 b.size else rdIntAny b
 
 instance : PgDecodeSpan Int where
-  decodeBinarySpan _ b off len := rdIntAnySpan b off len
+  decodeBinarySpan oid b off len :=
+    if oid == Oid.oid then rdOid b off len else rdIntAnySpan b off len
 
 instance : PgDecode Int64 where
   decodeText _ s := do
-    let some v := s.toInt? | throw s!"not an integer: {s}"
+    let some v := parseDecimalInt? s | throw s!"not an integer: {s}"
     pure (Int64.ofInt (← intInRange v (-9223372036854775808) 9223372036854775807 "int8"))
-  decodeBinary _ b :=
+  decodeBinary oid b :=
     -- Generated exact `int8` results overwhelmingly take this branch.  Keep
     -- the width-polymorphic fallback for callers that deliberately widen a
     -- PostgreSQL `int2`/`int4`, but avoid converting every normal `int8`
     -- through arbitrary-precision `Int` and back.
-    match b.size with
-    | 8 => rdInt64 b
-    | _ => do pure (Int64.ofInt (← rdIntAny b))
+    if b.size == 8 && oid != Oid.oid then rdInt64 b
+    else do
+      let v ← PgDecode.decodeBinary (α := Int) oid b
+      pure (Int64.ofInt v)
 instance : PgDecodeSpan Int64 where
-  decodeBinarySpan _ b off len :=
-    match len with
-    | 8 => rdInt64Span b off
-    | _ => do pure (Int64.ofInt (← rdIntAnySpan b off len))
+  decodeBinarySpan oid b off len :=
+    if len == 8 && oid != Oid.oid then rdInt64Span b off
+    else do
+      let v ← PgDecodeSpan.decodeBinarySpan (α := Int) oid b off len
+      pure (Int64.ofInt v)
 
 instance : PgDecode Int32 where
   decodeText _ s := do
-    let some v := s.toInt? | throw s!"not an integer: {s}"
+    let some v := parseDecimalInt? s | throw s!"not an integer: {s}"
     pure (Int32.ofInt (← intInRange v (-2147483648) 2147483647 "int4"))
-  decodeBinary _ b :=
-    match b.size with
-    | 4 => rdInt32 b
-    | _ => do
-        pure (Int32.ofInt (← intInRange (← rdIntAny b) (-2147483648) 2147483647 "int4"))
+  decodeBinary oid b :=
+    if b.size == 4 && oid != Oid.oid then rdInt32 b
+    else do
+      let v ← PgDecode.decodeBinary (α := Int) oid b
+      pure (Int32.ofInt (← intInRange v (-2147483648) 2147483647 "int4"))
 instance : PgDecodeSpan Int32 where
-  decodeBinarySpan _ b off len :=
-    match len with
-    | 4 => rdInt32 b off
-    | _ => do
-        pure (Int32.ofInt (← intInRange (← rdIntAnySpan b off len)
-          (-2147483648) 2147483647 "int4"))
+  decodeBinarySpan oid b off len :=
+    if len == 4 && oid != Oid.oid then rdInt32 b off
+    else do
+      let v ← PgDecodeSpan.decodeBinarySpan (α := Int) oid b off len
+      pure (Int32.ofInt (← intInRange v (-2147483648) 2147483647 "int4"))
 
 instance : PgDecode Int16 where
   decodeText _ s := do
-    let some v := s.toInt? | throw s!"not an integer: {s}"
+    let some v := parseDecimalInt? s | throw s!"not an integer: {s}"
     pure (Int16.ofInt (← intInRange v (-32768) 32767 "int2"))
-  decodeBinary _ b :=
-    match b.size with
-    | 2 => rdInt16 b
-    | _ => do
-        pure (Int16.ofInt (← intInRange (← rdIntAny b) (-32768) 32767 "int2"))
+  decodeBinary oid b :=
+    if b.size == 2 && oid != Oid.oid then rdInt16 b
+    else do
+      let v ← PgDecode.decodeBinary (α := Int) oid b
+      pure (Int16.ofInt (← intInRange v (-32768) 32767 "int2"))
 instance : PgDecodeSpan Int16 where
-  decodeBinarySpan _ b off len :=
-    match len with
-    | 2 => rdInt16 b off
-    | _ => do
-        pure (Int16.ofInt (← intInRange (← rdIntAnySpan b off len)
-          (-32768) 32767 "int2"))
+  decodeBinarySpan oid b off len :=
+    if len == 2 && oid != Oid.oid then rdInt16 b off
+    else do
+      let v ← PgDecodeSpan.decodeBinarySpan (α := Int) oid b off len
+      pure (Int16.ofInt (← intInRange v (-32768) 32767 "int2"))
 
 instance : PgEncode Int where
   encode v := some (toString v).toUTF8
@@ -400,17 +417,10 @@ def parseFloat (s : String) : Except String Float := do
   | "Infinity" | "inf" => return floatInf
   | "-Infinity" | "-inf" => return (-floatInf)
   | _ => pure ()
-  let (neg, body) :=
-    if s.startsWith "-" then (true, (s.toUTF8.extract 1 s.utf8ByteSize))
-    else if s.startsWith "+" then (false, (s.toUTF8.extract 1 s.utf8ByteSize))
-    else (false, s.toUTF8)
-  let some body := String.fromUTF8? body | throw s!"not a float: {s}"
-  let (mantissaPart, expPart) := match body.splitOn "e" with
+  let neg := s.startsWith "-"
+  let body := if neg || s.startsWith "+" then (s.drop 1).copy else s
+  let (mantissaPart, expPart) := match body.toLower.splitOn "e" with
     | [m] => (m, "0")
-    | [m, e] => (m, e)
-    | _ => ("", "")
-  let (mantissaPart, expPart) := match mantissaPart.splitOn "E" with
-    | [m] => (m, expPart)
     | [m, e] => (m, e)
     | _ => ("", "")
   let (intPart, fracPart) := match mantissaPart.splitOn "." with
@@ -418,15 +428,13 @@ def parseFloat (s : String) : Except String Float := do
     | [i, f] => (i, f)
     | _ => ("", "")
   let digits := intPart ++ fracPart
-  unless !digits.isEmpty && digits.toList.all (fun c => '0' ≤ c && c ≤ '9') do
-    throw s!"not a float: {s}"
-  let some mantissa := digits.toNat? | throw s!"not a float: {s}"
-  let some exp10 := expPart.toInt? | throw s!"not a float: {s}"
+  let some mantissa := decimalDigits? digits.toSlice | throw s!"not a float: {s}"
+  let exp? := if expPart.startsWith "+" then
+      (decimalDigits? (expPart.drop 1)).map Int.ofNat
+    else parseDecimalInt? expPart
+  let some exp10 := exp? | throw s!"not a float: {s}"
   let e := exp10 - Int.ofNat fracPart.length
-  let f := if e < 0 then
-    Float.ofScientific mantissa true e.natAbs
-  else
-    Float.ofScientific mantissa false e.toNat
+  let f := Float.ofScientific mantissa (e < 0) e.natAbs
   pure (if neg then -f else f)
 
 instance : PgDecode Float where
@@ -440,16 +448,42 @@ instance : PgDecode Float where
       | none => throw "truncated float4"
     | n => throw s!"unexpected float width {n}"
 
-/-- No `parseFloat (toString v) = v` law is stated, and that is deliberate:
-IEEE-754 text roundtripping is not unconditionally true (`toString` prints a
-shortest decimal and `parseFloat` re-rounds it, so the claim needs
-`Float.ofScientific`'s rounding to be proved a left inverse of shortest-form
-printing). That is a real-arithmetic development this repository does not have
-— core + Std only, no Mathlib. The live matrix covers `float4`/`float8` by
-example instead. -/
+/-- A binary64 value needs at most 17 significant decimal digits to round
+back to the same bits. Convert the exact `m * 2^e` into a decimal integer
+and scale using `2^-k = 5^k / 10^k`, round once (nearest, ties to even),
+then place the decimal point. Lean's default float printer rounds to six
+fractional places and loses small values. -/
+def renderFloat (v : Float) : String :=
+  match v.toModel.unpack with
+  | .notANumber => "NaN"
+  | .infinity s => if s == .negative then "-Infinity" else "Infinity"
+  | .zero s => if s == .negative then "-0" else "0"
+  | .finite s m e _ =>
+    let scale := (-e).toNat
+    let exact := (m <<< e.toNat) * 5 ^ scale
+    let trim := (toString exact).length - 17
+    let unit := 10 ^ trim
+    let q := exact / unit
+    let r := exact % unit * 2
+    let rounded := if r > unit || (r == unit && q % 2 == 1) then q + 1 else q
+    let digits := toString rounded
+    let point := Int.ofNat (digits.length + trim) - scale
+    let sig := (digits.dropEndWhile '0').copy
+    let sign := if s == .negative then "-" else ""
+    let zeros := fun n => String.ofList (List.replicate n '0')
+    if point ≤ -4 || point > 17 then
+      let frac := if sig.length == 1 then "" else s!".{sig.drop 1}"
+      s!"{sign}{sig.take 1}{frac}e{point - 1}"
+    else if point ≤ 0 then
+      s!"{sign}0.{zeros point.natAbs}{sig}"
+    else if point.toNat ≥ sig.length then
+      sign ++ sig ++ zeros (point.toNat - sig.length)
+    else
+      s!"{sign}{sig.take point.toNat}.{sig.drop point.toNat}"
+
 instance : PgEncode Float where
   typeOid := Oid.float8
-  encode v := some (toString v).toUTF8
+  encode v := some (renderFloat v).toUTF8
 
 instance : PgDecode Bool where
   decodeText _ s :=
@@ -549,6 +583,7 @@ def parseDate (s : String) : Except String PlainDate :=
 /-- Fractional seconds text → nanoseconds: right-pad to 9 digits and read. -/
 def fracNanos (frac : String) : Except String Nat :=
   if frac.isEmpty then .ok 0
+  else if !frac.all isAsciiDigit then .error s!"bad fraction: {frac}"
   else parseNatField
     (String.ofList (List.take 9 (frac.toList ++ List.replicate 9 '0'))) "fraction"
 
@@ -559,7 +594,8 @@ def hmsNanos (hms frac : String) : Except String Int :=
     match parseNatField hs "hours", parseNatField ms "minutes",
         parseNatField ss "seconds", fracNanos frac with
     | .ok h, .ok m, .ok sec, .ok nanos =>
-      if h < 24 && m < 60 && sec < 61 then
+      if (h < 24 && m < 60 && sec < 61) ||
+          (h == 24 && m == 0 && sec == 0 && frac.toList.all (· == '0')) then
         .ok (Int.ofNat (((h * 3600 + m * 60 + sec) * 1000000000) + nanos))
       else .error s!"time out of range: {hms}"
     | .error e, _, _, _ => .error e
@@ -610,15 +646,41 @@ instance : PgEncode PlainDate where
   typeOid := Oid.date
   encode d := some (renderDate d).toUTF8
 
-instance : PgDecode PlainTime where
-  decodeText _ s := do pure (PlainTime.ofNanoseconds (uv (← parseTimeNanos s)))
+/-- PostgreSQL `time` has a distinct upper endpoint. `PlainTime` has no
+hour 24 and its ordinary nanosecond constructor wraps at midnight. -/
+inductive PgTime where
+  | time (value : PlainTime)
+  | endOfDay
+  deriving Repr, BEq, Inhabited
+
+def PgTime.ofNanos (n : Int) : Except String PgTime :=
+  if n == 86400000000000 then .ok .endOfDay
+  else if n < 0 || n > 86400000000000 then .error "time out of range"
+  else .ok (.time (PlainTime.ofNanoseconds (uv n)))
+
+instance : PgDecode PgTime where
+  decodeText _ s := do PgTime.ofNanos (← parseTimeNanos s)
   decodeBinary _ b := do
-    let micros := (← rdInt64 b).toInt
-    pure (PlainTime.ofNanoseconds (uv (micros * 1000)))
+    unless b.size == 8 do throw "time must be 8 bytes"
+    PgTime.ofNanos ((← rdInt64 b).toInt * 1000)
+
+def PgTime.toPlainTime : PgTime → Except String PlainTime
+  | .time t => .ok t
+  | .endOfDay => .error "24:00:00 is not representable as PlainTime (use PgTime)"
+
+instance : PgDecode PlainTime where
+  decodeText oid s := do (← PgDecode.decodeText (α := PgTime) oid s).toPlainTime
+  decodeBinary oid b := do (← PgDecode.decodeBinary (α := PgTime) oid b).toPlainTime
 
 instance : PgEncode PlainTime where
   typeOid := Oid.time
   encode t := some (renderTimeNanos t.toNanoseconds.toInt.toNat).toUTF8
+
+instance : PgEncode PgTime where
+  typeOid := Oid.time
+  encode
+    | .time t => PgEncode.encode t
+    | .endOfDay => some "24:00:00".toUTF8
 
 def timestampSentinel (micros : Int) : Except String Unit := do
   if micros == 9223372036854775807 || micros == -9223372036854775808 then
@@ -642,6 +704,11 @@ def timestampFields (s : String) : Except String (PlainDate × Int) :=
     | _, .error e => .error e
   | _ => .error s!"cannot parse timestamp {s}"
 
+/-- In a timestamp, 24:00:00 is midnight on the following day. -/
+def dateTimeOfParts (date : PlainDate) (nanos : Int) : PlainDateTime :=
+  { date := if nanos ≥ 86400000000000 then date.addDays (uv 1) else date
+    time := PlainTime.ofNanoseconds (uv nanos) }
+
 instance : PgDecode PlainDateTime where
   decodeText _ s :=
     match timestampFields s with
@@ -649,7 +716,7 @@ instance : PgDecode PlainDateTime where
       match rejectInfinity s with
       | .error e' => .error e'
       | .ok _ => .error e
-    | .ok (date, nanos) => .ok { date, time := PlainTime.ofNanoseconds (uv nanos) }
+    | .ok (date, nanos) => .ok (dateTimeOfParts date nanos)
   decodeBinary _ b := do
     let micros := (← rdInt64 b).toInt
     timestampSentinel micros
@@ -673,29 +740,24 @@ def zoneSuffixLen : List Char → Option Nat
     else if c == ' ' then none
     else (zoneSuffixLen rest).map (· + 1)
 
-/-- Timezone offset suffix of a timestamptz text value: `+HH`, `-HH:MM`, ... -/
-def splitZoneSuffix (s : String) : Except String (String × Int) :=
-  match zoneSuffixLen s.toList.reverse with
-  | none => throw s!"timestamptz without zone offset: {s}"
-  | some k =>
-    let pos := s.toList.length - k
-    let body := String.ofList (s.toList.take pos)
-    let zone := String.ofList (s.toList.drop pos)
-    let neg := zone.startsWith "-"
-    let zoneBody := String.ofList (zone.toList.drop 1)
-    match splitOnChar ':' zoneBody with
-    | [h] =>
-      match parseNatField h "zone hours" with
-      | .ok h => .ok (body, if neg then -(Int.ofNat (h * 3600)) else Int.ofNat (h * 3600))
-      | .error e => .error e
-    | [h, m] | [h, m, _] =>
-      match parseNatField h "zone hours", parseNatField m "zone minutes" with
-      | .ok h, .ok m =>
-        let secs := Int.ofNat (h * 3600 + m * 60)
-        .ok (body, if neg then -secs else secs)
-      | .error e, _ => .error e
-      | _, .error e => .error e
+/-- Historical UTC offsets can include seconds, e.g. `+00:09:21`. -/
+def splitZoneSuffix (s : String) : Except String (String × Int) := do
+  let some k := zoneSuffixLen s.toList.reverse
+    | throw s!"timestamptz without zone offset: {s}"
+  let pos := s.toList.length - k
+  let body := String.ofList (s.toList.take pos)
+  let zone := String.ofList (s.toList.drop pos)
+  let (h, m, sec) ← match splitOnChar ':' (zone.drop 1).copy with
+    | [h] => pure (h, "0", "0")
+    | [h, m] => pure (h, m, "0")
+    | [h, m, sec] => pure (h, m, sec)
     | _ => throw s!"bad zone offset {zone}"
+  let hours ← parseNatField h "zone hours"
+  let mins ← parseNatField m "zone minutes"
+  let secs ← parseNatField sec "zone seconds"
+  unless mins < 60 && secs < 60 do throw s!"bad zone offset {zone}"
+  let offset := Int.ofNat (hours * 3600 + mins * 60 + secs)
+  pure (body, if zone.startsWith "-" then -offset else offset)
 
 instance : PgDecode Timestamp where
   decodeText _ s := do
@@ -705,7 +767,7 @@ instance : PgDecode Timestamp where
     | [d, t] =>
       let date ← parseDate d
       let nanos ← parseTimeNanos t
-      let local' : PlainDateTime := { date, time := PlainTime.ofNanoseconds (uv nanos) }
+      let local' := dateTimeOfParts date nanos
       let localNanos := (local'.toWallTime.toTimestamp TimeZone.Offset.zero).toNanosecondsSinceUnixEpoch.toInt
       pure (Timestamp.ofNanosecondsSinceUnixEpoch (uv (localNanos - offsetSecs * 1000000000)))
     | _ => throw s!"cannot parse timestamptz {s}"
@@ -724,16 +786,13 @@ instance : PgEncode Timestamp where
 
 /-!
 Binary `numeric` is a sequence of big-endian 16-bit fields: digit count,
-weight, sign, display scale, then that many base-10000 digits. Both directions
-are written as explicit recursion over a `List UInt16` rather than the `for`
-loops they replace — a loop body is a `forIn` the kernel cannot unfold, and
-`PgNumeric.fromBinary_toBinary` needs to walk the buffer field by field.
+weight, sign, display scale, then that many base-10000 digits. Folding into
+one output buffer keeps encoding linear even for the largest digit counts.
 -/
 
 /-- A big-endian sequence of 16-bit fields — the whole `numeric` wire shape. -/
-def putUInt16s : List UInt16 → ByteArray
-  | [] => ByteArray.empty
-  | v :: rest => Protocol.putUInt16 ByteArray.empty v ++ putUInt16s rest
+def putUInt16s (fields : List UInt16) : ByteArray :=
+  fields.foldl Protocol.putUInt16 ByteArray.empty
 
 /-- The sign-field sentinel PostgreSQL uses for each non-finite value. -/
 def PgNumeric.specialSign : PgNumeric.Special → UInt16
@@ -770,18 +829,20 @@ def PgNumeric.fromBinary (b : ByteArray) : Except String PgNumeric :=
   match Protocol.getUInt16? b 0, Protocol.getUInt16? b 2,
       Protocol.getUInt16? b 4, Protocol.getUInt16? b 6 with
   | some nd, some wt, some sign, some sc =>
-    match sign.toNat with
-    | 0xC000 => .ok { special := some .nan }
-    | 0xD000 => .ok { special := some .posInf }
-    | 0xF000 => .ok { special := some .negInf }
-    | s' =>
-      if s' == 0 || s' == 0x4000 then
-        match readNumericDigits b 8 nd.toInt16.toInt.toNat #[] with
-        | .ok digits =>
-          .ok { neg := s' == 0x4000, digits, weight := wt.toInt16.toInt,
-                dscale := sc.toInt16.toInt.toNat }
-        | .error e => .error e
-      else .error s!"bad numeric sign {s'}"
+    if b.size = 8 + 2 * nd.toNat then
+      match sign.toNat with
+      | 0xC000 => .ok { special := some .nan }
+      | 0xD000 => .ok { special := some .posInf }
+      | 0xF000 => .ok { special := some .negInf }
+      | s' =>
+        if s' == 0 || s' == 0x4000 then
+          match readNumericDigits b 8 nd.toNat #[] with
+          | .ok digits =>
+            .ok { neg := s' == 0x4000, digits, weight := wt.toInt16.toInt,
+                  dscale := sc.toInt16.toInt.toNat }
+          | .error e => .error e
+        else .error s!"bad numeric sign {s'}"
+    else .error "numeric length does not match digit count"
   | _, _, _, _ => .error "truncated numeric"
 
 instance : PgDecode PgNumeric where
@@ -906,7 +967,8 @@ instance : PgEncode (Array (Option String)) where
 Explicit recursion on the count. -/
 def decodeArrayElems (α : Type) [PgDecode α] (elemOid : UInt32) (b : ByteArray) :
     Nat → Nat → Array α → Except String (Array α)
-  | _, 0, out => .ok out
+  | off, 0, out =>
+    if off = b.size then .ok out else .error "trailing array bytes"
   | off, count + 1, out =>
     match rdInt32 b off with
     | .error e => .error e
@@ -915,6 +977,7 @@ def decodeArrayElems (α : Type) [PgDecode α] (elemOid : UInt32) (b : ByteArray
         match PgDecode.decodeNull (α := α) with
         | .ok v => decodeArrayElems α elemOid b (off + 4) count (out.push v)
         | .error e => .error e
+      else if len32.toInt < 0 then .error "negative array element length"
       else
         let n := len32.toInt.toNat
         if off + 4 + n ≤ b.size then
@@ -938,10 +1001,13 @@ instance [PgDecode α] : PgDecode (Array α) where
     let elemOid := (← rdInt32 b 8).toUInt32
     let elemOid := if elemOid == 0 then Oid.arrayElem oid else elemOid
     if ndim == 0 then
+      unless b.size == 12 do throw "trailing array bytes"
       return #[]
     unless ndim == 1 do throw s!"only 1-D arrays supported (got {ndim}-D)"
-    let count := (← rdInt32 b 12).toInt.toNat
-    decodeArrayElems α elemOid b 20 count #[]
+    let count := (← rdInt32 b 12).toInt
+    if count < 0 then throw s!"negative array dimension {count}"
+    let _ ← rdInt32 b 16 -- required lower bound, even on an empty dimension
+    decodeArrayElems α elemOid b 20 count.toNat #[]
 
 -- ── roundtrip laws ─────────────────────────────────────────────────────────
 
@@ -949,8 +1015,8 @@ instance [PgDecode α] : PgDecode (Array α) where
 Codec roundtrips: decoding what we encode yields the original value
 (`decodeValue oid (format α) (encode x) = .ok x`). The reverse direction is
 false in general (many wire spellings decode to one value), so these are the
-strongest uniform laws the codecs admit. Covered: int2/int4/int8, unsized
-Int, bool, bytea, text, uuid-as-text.
+strongest uniform laws for these codecs. They cover int2/int4/int8, unsized
+Int, bool, bytea, text, and uuid-as-text.
 -/
 
 /-- UTF-8 encode then decode is the identity (Strings are UTF-8-backed). -/
@@ -967,11 +1033,25 @@ theorem decodeValue_text (α : Type) [PgDecode α] (oid : UInt32) (s : String) :
   rw [ite_eq_right (by decide)]
   rw [fromUTF8?_toUTF8]
 
+private theorem parseDecimalInt?_repr (x : Int) : parseDecimalInt? x.repr = some x := by
+  have hall (n : Nat) : (Nat.toDigits 10 n).all Char.isDigit = true :=
+    List.all_eq_true.mpr fun _ hc => Nat.isDigit_of_mem_toDigits (by decide) (by decide) hc
+  have hpos (n : Nat) : n.repr.startsWith '-' = false := by
+    rw [String.startsWith_char_eq_head?]
+    simp only [beq_eq_false_iff_ne, Nat.toList_repr]
+    intro hc
+    have := Nat.isDigit_of_mem_toDigits (by decide) (by decide) (List.mem_of_head? hc)
+    simp at this
+  have hneg (s : String) : ("-" ++ s).startsWith '-' = true := by
+    simp [String.startsWith_char_eq_head?]
+  have hdrop (s : String) : (("-" ++ s).drop 1).copy = s := by simp [← String.toList_inj]
+  rw [Int.repr_eq_ite]
+  split <;> simp [parseDecimalInt?, decimalDigits?, hpos, hneg, String.Slice.all_bool_eq, hall,
+    ← String.Slice.toNat?_copy, hdrop] <;> omega
+
 theorem decode_encode_int2 (oid : UInt32) (x : Int16) :
     decodeValue (α := Int16) oid (PgEncode.format Int16) (PgEncode.encode x) = .ok x := by
-  have htoInt : (toString x).toInt? = some x.toInt := by
-    show (Int16.toInt x).repr.toInt? = _
-    exact Int.toInt?_repr _
+  have htoInt : parseDecimalInt? (toString x) = some x.toInt := parseDecimalInt?_repr x.toInt
   have h1 := Int16.le_toInt x
   have h2 := Int16.toInt_le x
   have h3 : Int16.maxValue.toInt = 32767 := by decide
@@ -986,9 +1066,7 @@ theorem decode_encode_int2 (oid : UInt32) (x : Int16) :
 
 theorem decode_encode_int4 (oid : UInt32) (x : Int32) :
     decodeValue (α := Int32) oid (PgEncode.format Int32) (PgEncode.encode x) = .ok x := by
-  have htoInt : (toString x).toInt? = some x.toInt := by
-    show (Int32.toInt x).repr.toInt? = _
-    exact Int.toInt?_repr _
+  have htoInt : parseDecimalInt? (toString x) = some x.toInt := parseDecimalInt?_repr x.toInt
   have h1 := Int32.le_toInt x
   have h2 := Int32.toInt_le x
   have h3 : Int32.maxValue.toInt = 2147483647 := by decide
@@ -1003,9 +1081,7 @@ theorem decode_encode_int4 (oid : UInt32) (x : Int32) :
 
 theorem decode_encode_int8 (oid : UInt32) (x : Int64) :
     decodeValue (α := Int64) oid (PgEncode.format Int64) (PgEncode.encode x) = .ok x := by
-  have htoInt : (toString x).toInt? = some x.toInt := by
-    show (Int64.toInt x).repr.toInt? = _
-    exact Int.toInt?_repr _
+  have htoInt : parseDecimalInt? (toString x) = some x.toInt := parseDecimalInt?_repr x.toInt
   have h1 := Int64.le_toInt x
   have h2 := Int64.toInt_le x
   have h3 : Int64.maxValue.toInt = 9223372036854775807 := by decide
@@ -1023,7 +1099,7 @@ theorem decode_encode_int (oid : UInt32) (x : Int) :
     decodeValue (α := Int) oid (PgEncode.format Int) (PgEncode.encode x) = .ok x := by
   show decodeValue oid 0 (some (toString x).toUTF8) = .ok x
   rw [decodeValue_text]
-  simp [PgDecode.decodeText]
+  simp [PgDecode.decodeText, parseDecimalInt?_repr]
   try rfl
 
 theorem decode_encode_bool (oid : UInt32) (x : Bool) :
@@ -1162,6 +1238,15 @@ theorem rdIntAny_putInt32 (x : Int32) :
   rw [Protocol.size_putInt32, ByteArray.size_empty, Nat.zero_add, rdInt32_putInt32]
   rfl
 
+/-- Binary OIDs retain all 32 unsigned bits through the public decoder. -/
+theorem decode_binaryOid (x : UInt32) :
+    decodeValue (α := Int) Oid.oid 1 (some (Protocol.putUInt32 ByteArray.empty x)) =
+      .ok (Int.ofNat x.toNat) := by
+  rw [decodeValue, ite_eq_left (by decide)]
+  simp only [PgDecode.decodeBinary, beq_self_eq_true, ite_true, rdOid, Protocol.size_putUInt32,
+    ByteArray.size_empty, Nat.zero_add, Protocol.getUInt32?_putUInt32]
+  rfl
+
 /-- The opt-in binary `int2` parameter decodes to the scalar it wraps. -/
 theorem decode_encode_binaryInt2 (x : Int16) :
     decodeValue (α := Int16) (PgEncode.typeOid BinaryInt16)
@@ -1171,6 +1256,7 @@ theorem decode_encode_binaryInt2 (x : Int16) :
   rw [decodeValue, ite_eq_left (by decide)]
   simp only [PgDecode.decodeBinary, Protocol.size_putUInt16, ByteArray.size_empty,
     Nat.zero_add, rdInt16_putUInt16]
+  rfl
 
 /-- The opt-in binary `int4` parameter decodes to the scalar it wraps. -/
 theorem decode_encode_binaryInt4 (x : Int32) :
@@ -1181,6 +1267,7 @@ theorem decode_encode_binaryInt4 (x : Int32) :
   rw [decodeValue, ite_eq_left (by decide)]
   simp only [PgDecode.decodeBinary, Protocol.size_putInt32, ByteArray.size_empty,
     Nat.zero_add, rdInt32_putInt32]
+  rfl
 
 /-- The opt-in binary `int8` parameter decodes to the scalar it wraps. -/
 theorem decode_encode_binaryInt8 (x : Int64) :
@@ -1189,6 +1276,7 @@ theorem decode_encode_binaryInt8 (x : Int64) :
   show decodeValue Oid.int8 1 (some (putInt64BE x)) = .ok x
   rw [decodeValue, ite_eq_left (by decide)]
   simp only [PgDecode.decodeBinary, size_putInt64BE, rdInt64_putInt64BE]
+  rfl
 
 /-- Every representable `interval` (fields within int32/int64 wire range)
 roundtrips through its 16-byte binary form. -/
@@ -1253,11 +1341,7 @@ theorem PgInterval.fromBinary_toBinary (m d : Int32) (u : Int64) :
 ### Temporal text roundtrips
 
 PostgreSQL renders `date` and `time` as fixed-width decimal fields; these laws
-say pg-lean's parser recovers exactly what its renderer wrote. Floats are
-deliberately absent: `toString`/`parseFloat` is *not* an unconditional IEEE-754
-roundtrip (shortest-representation printing plus decimal-to-binary rounding),
-and stating the true law needs real-arithmetic support this repository does not
-have (core + Std only, no Mathlib).
+say pg-lean's parser recovers exactly what its renderer wrote.
 -/
 
 /-- **A rendered date parses back to its own three fields.** -/
@@ -1320,7 +1404,10 @@ theorem fracNanos_padDigits {x : Nat} (hx : x < 1000000) :
     rw [String.toList_ofList] at hto
     exact absurd (hto.trans (by rfl)) (padDigits_ne_nil 6 x)
   unfold fracNanos
-  rw [ite_eq_right (by simp [hne]), String.toList_ofList,
+  have hall : (String.ofList (padDigits 6 x)).all isAsciiDigit = true := by
+    rw [String.all_bool_eq, String.toList_ofList]
+    exact List.all_eq_true.mpr fun _ h => isAsciiDigit_of_mem_padDigits h
+  rw [ite_eq_right (by simp [hne]), ite_eq_right (by simp [hall]), String.toList_ofList,
     show List.take 9 (padDigits 6 x ++ List.replicate 9 '0')
         = padDigits 6 x ++ List.replicate 3 '0' from by
       rw [List.take_append, hlen, List.take_of_length_le (by omega), List.take_replicate]
@@ -1337,8 +1424,9 @@ theorem fracNanos_padDigits {x : Nat} (hx : x < 1000000) :
     rfl
 
 /-- `HH:MM:SS` fields render and parse back, whatever the fraction carries. -/
-theorem hmsNanos_render {h m sec : Nat} (hh : h < 24) (hm : m < 60) (hs : sec < 61)
-    {frac : String} {f : Nat} (hf : fracNanos frac = .ok f) :
+theorem hmsNanos_render {h m sec : Nat} {frac : String} {f : Nat}
+    (hh : h < 24 ∨ (h = 24 ∧ m = 0 ∧ sec = 0 ∧ frac = ""))
+    (hm : m < 60) (hs : sec < 61) (hf : fracNanos frac = .ok f) :
     hmsNanos
         (String.ofList (padDigits 2 h ++ ':' :: (padDigits 2 m ++ ':' :: padDigits 2 sec)))
         frac
@@ -1349,16 +1437,17 @@ theorem hmsNanos_render {h m sec : Nat} (hh : h < 24) (hm : m < 60) (hs : sec < 
     splitOnChar_cons (not_mem_padDigits hcolon),
     splitOnChar_singleton (by rw [String.toList_ofList]; exact not_mem_padDigits hcolon)]
   simp only [parseNatField_padDigits, hf]
-  rw [ite_eq_left (by simp only [Bool.and_eq_true, decide_eq_true_eq]; exact ⟨⟨hh, hm⟩, hs⟩)]
+  rcases hh with hh | ⟨rfl, rfl, rfl, rfl⟩
+  · rw [ite_eq_left (by simp [hh, hm, hs])]
+  · rw [ite_eq_left (by decide)]
 
 /-- **A rendered time-of-day parses back to the same nanosecond count**, at
 PostgreSQL's microsecond resolution (`time` stores microseconds, so a value
 with sub-microsecond nanoseconds cannot survive any text form). -/
-theorem parseTimeNanos_renderTimeNanos {n : Nat} (hlt : n < 86400000000000)
+theorem parseTimeNanos_renderTimeNanos {n : Nat} (hle : n ≤ 86400000000000)
     (hmicro : n % 1000 = 0) :
     parseTimeNanos (renderTimeNanos n) = .ok (Int.ofNat n) := by
   have hdot : isAsciiDigit '.' = false := by decide
-  have hh : n / 1000000000 / 3600 < 24 := by omega
   have hm : n / 1000000000 / 60 % 60 < 60 := by omega
   have hs : n / 1000000000 % 60 < 61 := by omega
   by_cases hsub : n % 1000000000 = 0
@@ -1367,7 +1456,8 @@ theorem parseTimeNanos_renderTimeNanos {n : Nat} (hlt : n < 86400000000000)
           ':' :: padDigits 2 (n / 1000000000 % 60)) := by
       unfold timeChars
       rw [ite_eq_left (by simp [hsub]), List.append_nil]
-    have hstep := hmsNanos_render hh hm hs (frac := "") (f := 0) rfl
+    have hstep := hmsNanos_render (h := n / 1000000000 / 3600) (frac := "")
+      (f := 0) (by simp only [and_true]; omega) hm hs rfl
     unfold parseTimeNanos renderTimeNanos
     rw [hchars,
       splitOnChar_singleton (by
@@ -1386,7 +1476,8 @@ theorem parseTimeNanos_renderTimeNanos {n : Nat} (hlt : n < 86400000000000)
       unfold timeChars
       rw [ite_eq_right (by simp [hsub])]
       simp [List.append_assoc]
-    have hstep := hmsNanos_render hh hm hs
+    have hstep := hmsNanos_render (h := n / 1000000000 / 3600)
+      (Or.inl (by omega)) hm hs
       (fracNanos_padDigits (x := n % 1000000000 / 1000) (by omega))
     unfold parseTimeNanos renderTimeNanos
     rw [hchars,
@@ -1425,7 +1516,7 @@ nanoseconds-since-midnight.** (Turning those nanoseconds into a `PlainTime`
 is `Std.Time`'s `ofNanoseconds`, which this repository does not reason
 about.) -/
 theorem timestampFields_renderTimestamp {d : PlainDate} {n : Nat}
-    (hyear : 0 ≤ d.year) (hlt : n < 86400000000000) (hmicro : n % 1000 = 0) :
+    (hyear : 0 ≤ d.year) (hle : n ≤ 86400000000000) (hmicro : n % 1000 = 0) :
     timestampFields (renderTimestamp d n) = .ok (d, Int.ofNat n) := by
   have hspace : isAsciiDigit ' ' = false := by decide
   unfold timestampFields renderTimestamp
@@ -1435,7 +1526,7 @@ theorem timestampFields_renderTimestamp {d : PlainDate} {n : Nat}
       exact not_mem_timeChars hspace (by decide) (by decide) n)]
   simp only [show String.ofList (dateChars d) = renderDate d from rfl,
     show String.ofList (timeChars n) = renderTimeNanos n from rfl,
-    parseDate_renderDate hyear, parseTimeNanos_renderTimeNanos hlt hmicro]
+    parseDate_renderDate hyear, parseTimeNanos_renderTimeNanos hle hmicro]
 
 /-!
 ### 1-D array literals
@@ -1615,21 +1706,31 @@ verbatim rather than converting through a float. These laws say the binary
 form is faithful: every field and every base-10000 digit comes back unchanged.
 -/
 
+private theorem foldl_putUInt16 (fields : List UInt16) (pre buf : ByteArray) :
+    fields.foldl Protocol.putUInt16 (pre ++ buf) =
+      pre ++ fields.foldl Protocol.putUInt16 buf := by
+  induction fields generalizing buf with
+  | nil => rfl
+  | cons _ _ ih => rw [List.foldl_cons, List.foldl_cons, Protocol.putUInt16_append_left, ih]
+
+theorem putUInt16s_append : ∀ a b : List UInt16,
+    putUInt16s (a ++ b) = putUInt16s a ++ putUInt16s b := by
+  intro a b
+  unfold putUInt16s
+  rw [List.foldl_append, ← foldl_putUInt16, ByteArray.append_empty]
+
+private theorem putUInt16s_cons (v : UInt16) (t : List UInt16) :
+    putUInt16s (v :: t) = Protocol.putUInt16 ByteArray.empty v ++ putUInt16s t :=
+  putUInt16s_append [v] t
+
 theorem size_putUInt16s : ∀ l : List UInt16, (putUInt16s l).size = 2 * l.length := by
   intro l
   induction l with
   | nil => rfl
   | cons v t ih =>
-    simp only [putUInt16s, ByteArray.size_append, ih, Protocol.size_putUInt16,
+    simp only [putUInt16s_cons, ByteArray.size_append, ih, Protocol.size_putUInt16,
       ByteArray.size_empty, List.length_cons]
     omega
-
-theorem putUInt16s_append : ∀ a b : List UInt16,
-    putUInt16s (a ++ b) = putUInt16s a ++ putUInt16s b := by
-  intro a b
-  induction a with
-  | nil => simp only [List.nil_append, putUInt16s, ByteArray.empty_append]
-  | cons v t ih => simp only [List.cons_append, putUInt16s, ih, ByteArray.append_assoc]
 
 /-- Field `i` of a written 16-bit sequence reads back as itself, at any offset
 into a preceding buffer. This one lemma serves both the four header words and
@@ -1646,7 +1747,7 @@ theorem getUInt16?_putUInt16s : ∀ (l : List UInt16) (pre : ByteArray) (i : Nat
       rw [ByteArray.size_append, Protocol.size_putUInt16, ByteArray.size_empty]
     cases i with
     | zero =>
-      simp only [putUInt16s, ← ByteArray.append_assoc, Nat.mul_zero, Nat.add_zero,
+      simp only [putUInt16s_cons, ← ByteArray.append_assoc, Nat.mul_zero, Nat.add_zero,
         List.getElem_cons_zero]
       rw [Protocol.getUInt16?_append_left (by omega),
         Protocol.getUInt16?_append_right (Nat.le_refl _), Nat.sub_self,
@@ -1655,7 +1756,7 @@ theorem getUInt16?_putUInt16s : ∀ (l : List UInt16) (pre : ByteArray) (i : Nat
       have hih := ih (pre ++ Protocol.putUInt16 ByteArray.empty v) j
         (by simp only [List.length_cons] at h; omega)
       rw [hp] at hih
-      simp only [putUInt16s, ← ByteArray.append_assoc, List.getElem_cons_succ]
+      simp only [putUInt16s_cons, ← ByteArray.append_assoc, List.getElem_cons_succ]
       rw [show pre.size + 2 * (j + 1) = pre.size + 2 + 2 * j from by omega]
       exact hih
 
@@ -1682,8 +1783,7 @@ theorem readNumericDigits_putUInt16s : ∀ (ds : List UInt16) (pre : ByteArray)
     rw [hp] at hih
     have hsplit : pre ++ putUInt16s (d :: t)
         = (pre ++ Protocol.putUInt16 ByteArray.empty d) ++ putUInt16s t := by
-      show pre ++ (Protocol.putUInt16 ByteArray.empty d ++ putUInt16s t) = _
-      rw [ByteArray.append_assoc]
+      rw [putUInt16s_cons, ByteArray.append_assoc]
     rw [← hsplit] at hih
     simp only [List.length_cons, readNumericDigits, hhead,
       ite_eq_left (hlt d (List.mem_cons_self ..)), hih]
@@ -1715,11 +1815,11 @@ theorem toInt16_toInt_ofNat {k : Nat} (h : k < 32768) :
 
 /-- **Binary `numeric` roundtrips losslessly.** Every field of a finite
 `numeric` — sign, weight, display scale, and each base-10000 digit — is
-recovered exactly. The hypotheses are the wire's own limits: the three header
-counts are `int16` fields and PostgreSQL's digits are below 10000. -/
+recovered exactly. The digit count is unsigned, the weight is signed,
+the display scale is nonnegative and the digits are below 10000. -/
 theorem PgNumeric.fromBinary_toBinary {neg : Bool} {digits : Array UInt16}
     {weight : Int} {dscale : Nat}
-    (hcount : digits.size < 32768)
+    (hcount : digits.size < 65536)
     (hweightLo : -32768 ≤ weight) (hweightHi : weight < 32768)
     (hscale : dscale < 32768)
     (hdigits : ∀ d ∈ digits, d < 10000) :
@@ -1757,37 +1857,21 @@ theorem PgNumeric.fromBinary_toBinary {neg : Bool} {digits : Array UInt16}
     rw [← hbin, Array.length_toList] at hpre
     simpa using hpre
   -- Header fields decode to the values they were built from.
-  have hcnt : (UInt16.ofNat digits.size).toInt16.toInt.toNat = digits.size := by
-    rw [toInt16_toInt_ofNat hcount]; exact Int.toNat_natCast _
+  have hcnt : (UInt16.ofNat digits.size).toNat = digits.size := by
+    rw [UInt16.toNat_ofNat', Nat.mod_eq_of_lt hcount]
+  have hsize : (PgNumeric.toBinary ⟨neg, digits, weight, dscale, none⟩).size =
+      8 + 2 * digits.size := by
+    rw [hbin, ByteArray.size_append, size_putUInt16s, size_putUInt16s, Array.length_toList]
+    rfl
   have hwt : ((Int16.ofInt weight).toUInt16).toInt16.toInt = weight := by
     rw [Int16.toInt16_toUInt16]; exact Int16.toInt_ofInt_of_le hweightLo hweightHi
   have hsc : (UInt16.ofNat dscale).toInt16.toInt.toNat = dscale := by
     rw [toInt16_toInt_ofNat hscale]; exact Int.toNat_natCast _
   unfold PgNumeric.fromBinary
   rw [h0, h2, h4, h6]
-  cases neg with
-  | false =>
-    rw [ite_eq_right (by decide : ¬((false : Bool) = true))]
-    show (if (0 : UInt16).toNat == 0 || (0 : UInt16).toNat == 0x4000 then
-      match readNumericDigits _ 8 (UInt16.ofNat digits.size).toInt16.toInt.toNat #[] with
-      | .ok ds => Except.ok (PgNumeric.mk ((0 : UInt16).toNat == 0x4000) ds
-          ((Int16.ofInt weight).toUInt16.toInt16.toInt)
-          ((UInt16.ofNat dscale).toInt16.toInt.toNat) none)
-      | .error e => .error e
-    else .error s!"bad numeric sign {(0 : UInt16).toNat}") = _
-    rw [ite_eq_left (by decide), hcnt, hdig, hwt, hsc]
-    rfl
-  | true =>
-    rw [ite_eq_left rfl]
-    show (if (0x4000 : UInt16).toNat == 0 || (0x4000 : UInt16).toNat == 0x4000 then
-      match readNumericDigits _ 8 (UInt16.ofNat digits.size).toInt16.toInt.toNat #[] with
-      | .ok ds => Except.ok (PgNumeric.mk ((0x4000 : UInt16).toNat == 0x4000) ds
-          ((Int16.ofInt weight).toUInt16.toInt16.toInt)
-          ((UInt16.ofNat dscale).toInt16.toInt.toNat) none)
-      | .error e => .error e
-    else .error s!"bad numeric sign {(0x4000 : UInt16).toNat}") = _
-    rw [ite_eq_left (by decide), hcnt, hdig, hwt, hsc]
-    rfl
+  simp only [hsize, hcnt, ite_true]
+  cases neg <;> simp only [Bool.false_eq_true, ite_false, ite_true,
+    hdig, hwt, hsc] <;> rfl
 
 /-- Reading a written four-word header back, word by word. -/
 theorem getUInt16?_putUInt16s4 (a b c d : UInt16) :
@@ -1809,7 +1893,7 @@ theorem PgNumeric.fromBinary_toBinary_special (sp : PgNumeric.Special) :
   have h := getUInt16?_putUInt16s4 0 0 (PgNumeric.specialSign sp) 0
   show PgNumeric.fromBinary (putUInt16s [0, 0, PgNumeric.specialSign sp, 0]) = _
   unfold PgNumeric.fromBinary
-  rw [h.1, h.2.1, h.2.2.1, h.2.2.2]
+  rw [h.1, h.2.1, h.2.2.1, h.2.2.2, size_putUInt16s]
   cases sp <;> rfl
 
 
@@ -1855,7 +1939,8 @@ theorem fracMicros_padDigits {f : Nat} (hf : f < 1000000) :
   have hlen : (padDigits 6 f).length = 6 :=
     padDigits_length (natDigits_length_le 5 f (by omega))
   unfold fracMicros
-  rw [List.take_left' hlen, natOfDigitsFull_padDigits]
+  rw [ite_eq_left (List.all_eq_true.mpr fun _ h => isAsciiDigit_of_mem_padDigits h),
+    List.take_left' hlen, natOfDigitsFull_padDigits]
 
 theorem hmsMicros_hmsChars (orig : String) (us f : Nat) :
     hmsMicros orig (hmsChars us) f =
@@ -2038,11 +2123,12 @@ theorem intOfChars_intChars (v : Int) : intOfChars (intChars v) = some v := by
     cases hn : natDigits v.natAbs with
     | nil => exact absurd hn (natDigits_ne_nil _)
     | cons a b =>
-      have hne : a ≠ '-' := by
+      have hne (c : Char) (hc : isAsciiDigit c = false) : a ≠ c := by
         intro h
-        exact absurd (show ('-' : Char) ∈ natDigits v.natAbs by
-          rw [hn, ← h]; exact List.mem_cons_self ..) (not_mem_natDigits (by decide))
-      simp only [intOfChars, beq_false_of_ne hne]
+        exact absurd (show c ∈ natDigits v.natAbs by
+          rw [hn, ← h]; exact List.mem_cons_self ..) (not_mem_natDigits hc)
+      simp only [intOfChars, beq_false_of_ne (hne '-' (by decide)),
+        beq_false_of_ne (hne '+' (by decide))]
       rw [← hn, natOfDigitsFull_natDigits, Option.map_some]
       exact congrArg some (by simp only [Int.ofNat_eq_natCast]; omega)
 
@@ -2842,13 +2928,14 @@ private theorem if_isEmpty_intChars {n : PgNumeric} :
 private theorem ofSigned_body {n : PgNumeric} (hc : Canonical n) (orig : String) :
     ofSigned orig n.neg (n.intChars ++
       (if n.dscale = 0 then [] else '.' :: n.fracChars n.dscale)) = .ok n := by
+  have hne : n.intChars.isEmpty = false := List.isEmpty_eq_false_iff.mpr intChars_ne_nil
   unfold ofSigned
   by_cases hd : n.dscale = 0
   · rw [ite_eq_left hd, List.append_nil,
       List.splitOn_eq_singleton (dot_not_mem_intChars hc.inRange)]
     show ofParts orig n.neg n.intChars [] = _
     unfold ofParts
-    rw [ite_eq_left (by rw [if_isEmpty_intChars, all_digits_intChars hc.inRange]; rfl),
+    rw [ite_eq_left (by rw [hne, all_digits_intChars hc.inRange]; rfl),
       if_isEmpty_intChars,
       show ([] : List Char) = n.fracChars n.dscale from by rw [hd]; rfl,
       ofDigitChars_chars hc]
@@ -2858,7 +2945,7 @@ private theorem ofSigned_body {n : PgNumeric} (hc : Canonical n) (orig : String)
     show ofParts orig n.neg n.intChars (n.fracChars n.dscale) = _
     unfold ofParts
     rw [ite_eq_left (by
-      rw [if_isEmpty_intChars, all_digits_intChars hc.inRange,
+      rw [hne, all_digits_intChars hc.inRange,
         all_digits_fracChars (n := n) (k := n.dscale)]
       rfl),
       if_isEmpty_intChars, ofDigitChars_chars hc]

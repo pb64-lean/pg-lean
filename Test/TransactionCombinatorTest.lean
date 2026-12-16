@@ -93,6 +93,8 @@ def openPool (port : UInt16) : IO Pool := do
 
 inductive ScriptReply where
   | success (tag : String) (status : Char)
+  | successThenBadFrame (tag : String) (status : Char)
+  | tagThenDisconnect (tag : String)
   | serverError (sqlState message : String) (status : Char)
   | disconnect
 
@@ -129,6 +131,16 @@ def serveScriptedClient (client : TCP.Socket.Client) (steps : Array ScriptStep)
       match step.reply with
       | .success tag status =>
         send client (commandComplete tag ++ readyForQuery status)
+      | .successThenBadFrame tag status =>
+        -- One write puts an invalid frame length immediately after ReadyForQuery.
+        send client (commandComplete tag ++ readyForQuery status ++
+          putUInt32 (ByteArray.empty.push 90) 3)
+        shutdownIgnoringErrors client
+        return
+      | .tagThenDisconnect tag =>
+        send client (commandComplete tag)
+        shutdownIgnoringErrors client
+        return
       | .serverError sqlState message status =>
         send client (errorResponse "ERROR" sqlState message ++ readyForQuery status)
       | .disconnect =>
@@ -237,6 +249,56 @@ def commitFailureClassificationTest : IO Unit :=
     | .ok (.ok _) => throw (IO.userError "commit failure classification: succeeded")
     | .error error =>
       throw (IO.userError s!"commit failure classification: pool error: {error}")
+
+def consumedErrorAbortsCommitTest : IO Unit := do
+  for tag in #["ROLLBACK", "UNEXPECTED"] do
+    runScriptCase s!"COMMIT returned {tag}" #[
+        command defaultBegin "BEGIN" 'T',
+        command "UPDATE t SET v = 2" "UPDATE 1" 'T',
+        serverFailure "SELECT 1/0" "22012" "division by zero" 'E',
+        command "COMMIT" tag 'I'] 1 fun pool => do
+      let result ← runAsync <| withPoolTransaction pool {} fun conn => do
+        let .ok _ ← conn.exec "UPDATE t SET v = 2"
+          | throw (IO.userError "UPDATE failed")
+        let .error e ← conn.query "SELECT 1/0"
+          | throw (IO.userError "expected division by zero")
+        expect (e.sqlState? == some "22012") "wrong consumed SQLSTATE"
+        pure (.ok 42)
+      match result with
+      | .ok (.error (.transactionAborted tags)) =>
+        expect (tags == #[tag]) "lost COMMIT response tag"
+        expect (!defaultRetryClassifier (.transactionAborted tags)) "retried aborted callback"
+      | other => throw (IO.userError s!"consumed error gave {repr other}")
+
+def commitDisconnectBeforeReadyTest : IO Unit := do
+  for tag in #["ROLLBACK", "COMMIT"] do
+    runScriptCase s!"disconnect after {tag} before ReadyForQuery" #[
+        command defaultBegin "BEGIN" 'T',
+        { sql := "COMMIT", reply := .tagThenDisconnect tag }] 0 fun pool => do
+      let result ← runAsync <| withPoolTransaction pool {} fun _ => pure (.ok ())
+      match tag, result with
+      | "ROLLBACK", .ok (.error (.transactionAborted #["ROLLBACK"])) => pure ()
+      | "COMMIT", .ok (.error (.connectionLost .commit .disconnected)) => pure ()
+      | _, _ => throw (IO.userError s!"disconnect after {tag} gave {repr result}")
+
+def transactionTrailingFrameTest : IO Unit := do
+  runScriptCase "bad frame after BEGIN" #[
+      { sql := defaultBegin, reply := .successThenBadFrame "BEGIN" 'T' }] 0 fun pool => do
+    let result ← runAsync <| withPoolTransaction pool {} fun _ =>
+      (throw (IO.userError "callback ran after BEGIN lost its connection") :
+        Async (Except Pg.Error Unit))
+    match result with
+    | .ok (.error (.connectionLost .begin .closed)) => pure ()
+    | other => throw (IO.userError s!"bad frame after BEGIN gave {repr other}")
+  for tag in #["COMMIT", "ROLLBACK"] do
+    runScriptCase s!"bad frame after COMMIT returned {tag}" #[
+        command defaultBegin "BEGIN" 'T',
+        { sql := "COMMIT", reply := .successThenBadFrame tag 'I' }] 0 fun pool => do
+      let result ← runAsync <| withPoolTransaction pool {} fun _ => pure (.ok ())
+      match tag, result with
+      | "COMMIT", .ok (.error (.connectionLost .commit .closed)) => pure ()
+      | "ROLLBACK", .ok (.error (.transactionAborted #["ROLLBACK"])) => pure ()
+      | _, _ => throw (IO.userError s!"bad frame after {tag} gave {repr result}")
 
 def nestedTransactionsPairSavepointsTest : IO Unit :=
   runScriptCase "nested transaction savepoints" #[
@@ -561,6 +623,9 @@ def main : IO Unit := do
   commitSuccessTest
   actionFailureRollbackTest
   commitFailureClassificationTest
+  consumedErrorAbortsCommitTest
+  commitDisconnectBeforeReadyTest
+  transactionTrailingFrameTest
   nestedTransactionsPairSavepointsTest
   savepointRecoveryTest
   savepointStatusVerificationTest

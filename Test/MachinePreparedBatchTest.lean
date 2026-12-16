@@ -124,7 +124,7 @@ private def requests (shape : @& Shape) (portal described executed : String := "
 
 private def bytes (shape : @& Shape) (portal described executed : String := "")
     (maxRows : UInt32 := 0) : ByteArray :=
-  Frontend.bind portal statementName shape.paramFormats shape.params shape.resultFormats ++
+  (Frontend.bind portal statementName shape.paramFormats shape.params shape.resultFormats).toOption.get! ++
     Frontend.describePortal described ++ Frontend.execute executed maxRows ++ Frontend.sync
 
 private def expectSuccess (label : String) (state : State) (reqs : Array Request)
@@ -239,7 +239,7 @@ def main : IO Unit := do
       .bind "" statementName shape.paramFormats shape.params shape.resultFormats,
       .execute "" 0, .sync]
     (Frontend.describePortal "" ++
-      Frontend.bind "" statementName shape.paramFormats shape.params shape.resultFormats ++
+      (Frontend.bind "" statementName shape.paramFormats shape.params shape.resultFormats).toOption.get! ++
       Frontend.execute "" 0 ++ Frontend.sync)
     [.describePortal, .bind, .execute, .sync]
   expectSuccess "simple-query" baseState #[.simpleQuery "SELECT 1"]

@@ -49,7 +49,8 @@ def pureChecks : IO Unit := do
   expect (again.use == .prepare 1) "failed parse is prepared again under a new name"
 
   -- a stale statement is forgotten and closed by the next batch
-  let stale := cache.settle (.reuse 0) .stale
+  let (usingA, planA) := cache.plan "A"
+  let stale := usingA.settle planA.use .stale
   expect (stale.size == 0 && stale.garbage == [0]) "stale statement queued for close"
   let (stale, replan) := stale.plan "A"
   expect (replan == { close := [0], use := .prepare 1 }) "stale statement closed and re-prepared"
@@ -57,6 +58,28 @@ def pureChecks : IO Unit := do
   -- a batch that was never sent returns its closes
   let unsent := (stale.settle replan.use .absent).requeue replan.close
   expect (unsent.garbage == [0] && unsent.size == 0) "unsent batch requeues its closes"
+
+  -- Two users hold the same name. A stale settlement invalidates reuse
+  -- immediately, but neither that settlement nor requeue may close it.
+  let (shared, left) := cache.plan "A"
+  let (shared, right) := shared.plan "A"
+  expect (left.use == .reuse 0 && right.use == .reuse 0 && users shared.entries 0 == 2)
+    "overlapping reuses hold distinct references"
+  let retiring := shared.settle left.use .stale
+  expect (retiring.garbage.isEmpty && users retiring.entries 0 == 1)
+    "stale settlement preserved the other reference"
+  expect ((retiring.requeue [0, 1]).garbage.isEmpty)
+    "requeue must reject live and not-yet-issued names"
+  let (retiring, retry) := retiring.plan "A"
+  expect (retry == { close := [], use := .unnamed })
+    "a stale retry cannot reuse or close a pinned name"
+  let retiring := retiring.settle retry.use .kept
+  for outcome in [Outcome.kept, .stale] do
+    let done := retiring.settle right.use outcome
+    expect (done.size == 0 && done.garbage == [0] && done.stats.invalidated == 1)
+      "last user schedules exactly one close, regardless of outcome"
+    expect ((done.plan "A").2 == { close := [0], use := .prepare 1 })
+      "a fresh name replaces the retired statement"
 
   -- capacity two: the least recently used idle statement is displaced
   let settleKept (cache : StatementCache) (sql : String) : StatementCache × Plan :=
@@ -82,7 +105,7 @@ def pureChecks : IO Unit := do
   expect (plan.use == .unnamed && off.size == 0) "capacity zero never caches"
 
   -- one batch closes a bounded number of leftover names
-  let many : StatementCache := { garbage := List.range 40 }
+  let many : StatementCache := { nextId := 40, garbage := List.range 40 }
   let (many, plan) := many.plan "A"
   expect (plan.close.length == maxClosesPerPlan && many.garbage.length == 40 - maxClosesPerPlan)
     "closes per batch are bounded"
@@ -162,7 +185,7 @@ def serve (server : TCP.Socket.Server) (steps : Array Step) : IO Unit := do
     let batch ← readBatch sc
     expect (batch == step.expected)
       s!"{step.label}: expected {step.expected}, received {batch}"
-    (client.send step.reply).block
+    unless step.reply.isEmpty do (client.send step.reply).block
   let final ← sc.readMsg
   expect (final.tag == 88) "fake server: expected Terminate"
   (client.shutdown).block
@@ -290,6 +313,33 @@ def staleChecks : IO Unit := do
     expect (stats.prepared == 3 && stats.reused == 3 && stats.invalidated == 2)
       s!"stale counters: {repr stats}"
 
+/-- Withhold both replies until both reuses are on the wire. Reply to the
+first only, then inspect its transparent retry while the second is pending. -/
+def sharedStaleChecks : IO Unit := do
+  let steps : Array Step := #[
+    { label := "prepare", expected := #["Parse pg_lean_s0"] ++ portal "pg_lean_s0"
+      reply := parseComplete ++ rowsReply "v" },
+    { label := "first reuse", expected := portal "pg_lean_s0", reply := ByteArray.empty },
+    { label := "second reuse", expected := portal "pg_lean_s0"
+      reply := errorResponse "ERROR" "0A000" "cached plan must not change result type" ++
+        readyForQuery 'I' },
+    { label := "retry while second reuse is still pending"
+      expected := #["Parse "] ++ portal ""
+      reply := rowsReply "second" ++ parseComplete ++ rowsReply "retried" },
+    { label := "both reuses settled"
+      expected := #["Close pg_lean_s0", "Parse pg_lean_s1"] ++ portal "pg_lean_s1"
+      reply := closeComplete ++ parseComplete ++ rowsReply "fresh" }]
+  withServer steps 1 fun conn => do
+    expectValue (← runAsync (conn.executeCached "SELECT v")) "v" "prepare"
+    let first ← Async.toIO (conn.executeCached "SELECT v")
+    let second ← Async.toIO (conn.executeCached "SELECT v")
+    expectValue (← runAsync (Async.ofAsyncTask first)) "retried" "stale retry"
+    expectValue (← runAsync (Async.ofAsyncTask second)) "second" "outstanding reuse"
+    expectValue (← runAsync (conn.executeCached "SELECT v")) "fresh" "after retirement"
+    let stats ← conn.statementCacheStats
+    expect (stats.prepared == 2 && stats.reused == 2 && stats.invalidated == 1 &&
+      stats.unnamed == 1) s!"shared stale counters: {repr stats}"
+
 /-- A schema change after the first `Parse` makes the old statement fail
 analysis at `Bind` (class 42) while the same text parses again.  The entry
 must not be kept, or every later use on this session fails the same way. -/
@@ -330,6 +380,45 @@ def reanalysisChecks : IO Unit := do
     expect (stats.prepared == 4 && stats.reused == 4 && stats.invalidated == 3)
       s!"re-analysis counters: {repr stats}"
     expect ((← conn.statementCacheSize) == 1) "one statement stays prepared"
+
+/-- A drained COPY OUT is still a successful Parse. Reuse the one name
+and close it before preparing a different statement at capacity one. -/
+def copyOutChecks : IO Unit := do
+  let reply := bindComplete ++ noData ++ copyOutResponse 0 #[0] ++ copyData (ascii "1\n") ++
+    copyDone ++ commandComplete "COPY 1" ++ readyForQuery 'I'
+  let steps : Array Step := #[
+    { label := "parse COPY", expected := #["Parse pg_lean_s0"] ++ portal "pg_lean_s0"
+      reply := parseComplete ++ reply },
+    { label := "reuse COPY", expected := portal "pg_lean_s0", reply },
+    { label := "evict COPY", expected := #["Close pg_lean_s0", "Parse pg_lean_s1"] ++ portal "pg_lean_s1"
+      reply := closeComplete ++ parseComplete ++ rowsReply "ok" }]
+  withServer steps 1 fun conn => do
+    for _ in [:2] do
+      let result ← runAsync (conn.executeCached "COPY (SELECT 1) TO STDOUT")
+      expect (result matches .error (.rejected (.rejectedInvalid "unexpected CopyOutResponse")))
+        "executeCached accepted COPY OUT"
+      expect ((← conn.statementCacheSize) == 1) "lost the acknowledged COPY statement"
+    expectValue (← runAsync (conn.executeCached "SELECT 'ok'")) "ok" "after COPY OUT"
+
+/-- Reject all three oversized Bind fields before planning changes the LRU. -/
+def oversizedBindChecks : IO Unit := do
+  let steps : Array Step := #[
+    { label := "prepare", expected := #["Parse pg_lean_s0"] ++ portal "pg_lean_s0"
+      reply := parseComplete ++ rowsReply "a" },
+    { label := "reuse after rejected Bind", expected := portal "pg_lean_s0", reply := rowsReply "a" }]
+  withServer steps 1 fun conn => do
+    expectValue (← runAsync (conn.executeCached "SELECT 'a'")) "a" "prepare"
+    let before ← conn.statements.get
+    let formats := Array.replicate 65536 (0 : UInt16)
+    let params := Array.replicate 65536 (none : Option ByteArray)
+    for (ps, pf, rf) in [(params, #[], #[]), (#[], formats, #[]), (#[], #[], formats)] do
+      let result ← runAsync (conn.executeCached "SELECT 'b'" ps pf rf)
+      expect (result matches .error (.rejected (.rejectedInvalid _))) "accepted oversized cached Bind"
+      let after ← conn.statements.get
+      expect (after.entries == before.entries && after.garbage == before.garbage &&
+          after.stats == before.stats && after.nextId == before.nextId && after.clock == before.clock)
+        "oversized Bind changed the cache"
+    expectValue (← runAsync (conn.executeCached "SELECT 'a'")) "a" "reuse"
 
 /-- The bound is enforced on the wire: a displaced statement is closed. -/
 def evictionChecks : IO Unit := do
@@ -373,7 +462,10 @@ def main : IO Unit := do
   pureChecks
   reuseChecks
   staleChecks
+  sharedStaleChecks
   reanalysisChecks
+  copyOutChecks
+  oversizedBindChecks
   evictionChecks
   reconnectChecks
   IO.println "statement cache: all checks passed"

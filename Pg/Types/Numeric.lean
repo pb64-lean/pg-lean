@@ -156,11 +156,11 @@ each leading one dropped lowers the weight by one. -/
       (((group4 (alignInt ip ++ alignFrac fp) #[]).toList.length -
         (dropLeadZeros (group4 (alignInt ip ++ alignFrac fp) #[]).toList).length : Nat) : Int))
 
-/-- Integer and fraction digits, after defaulting an absent integer part to
-`0`. Rejects anything that is not a decimal digit. -/
+/-- Require at least one digit before defaulting an absent integer part to
+`0`, so that `.5` is valid while a bare decimal point is rejected. -/
 @[expose] def ofParts (orig : String) (neg : Bool) (intPart fracPart : List Char) :
     Except String PgNumeric :=
-  if (if intPart.isEmpty then ['0'] else intPart).all isAsciiDigit &&
+  if !(intPart.isEmpty && fracPart.isEmpty) && intPart.all isAsciiDigit &&
       fracPart.all isAsciiDigit then
     .ok (ofDigitChars neg (if intPart.isEmpty then ['0'] else intPart) fracPart)
   else .error s!"numeric: cannot parse {orig}"

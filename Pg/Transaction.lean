@@ -38,6 +38,9 @@ inductive Failure where
   | commandFailed (stage : Stage) (error : Error)
   | actionFailed (error : Error)
   | commitFailed (error : Error)
+  /-- The backend completed COMMIT without confirming it. PostgreSQL
+  reports ROLLBACK when the callback consumed a statement error. -/
+  | transactionAborted (tags : Array String)
   | connectionLost (stage : Stage) (error : Error)
   | cleanupFailed (stage : Stage) (primary cleanup : Error)
   | invalidState (actual : Option TxStatus)
@@ -49,7 +52,7 @@ def error? : Failure → Option Error
   | .commandFailed _ e | .actionFailed e | .commitFailed e
   | .connectionLost _ e => some e
   | .cleanupFailed _ primary _ => some primary
-  | .invalidState _ => none
+  | .invalidState _ | .transactionAborted _ => none
 
 end Failure
 
@@ -85,6 +88,15 @@ private def execStage (conn : Connection) (stage : Stage) (sql : String) :
   | .ok _ => pure (.ok ())
   | .error error => pure (.error (stageFailure stage error))
 
+private def checkStatus (conn : Connection) (stage : Stage) (expected : TxStatus) :
+    Async (Except Failure Unit) := do
+  match ← conn.transactionStatusSnapshot with
+  | .error error => return .error (.connectionLost stage error)
+  | .ok status =>
+    if status == some expected then return .ok ()
+    conn.close
+    return .error (.invalidState status)
+
 private def rollbackAfter (conn : Connection) (primary : Error) :
     Async (Except Failure Unit) := do
   match ← conn.exec "ROLLBACK" with
@@ -93,22 +105,18 @@ private def rollbackAfter (conn : Connection) (primary : Error) :
     else
       conn.close
       pure (.error (.cleanupFailed .rollback primary cleanup))
-  | .ok _ =>
-    let status ← conn.quiescentTransactionStatus?
-    if status == some .idle then pure (.ok ())
-    else
-      conn.close
-      pure (.error (.invalidState status))
+  | .ok _ => checkStatus conn .rollback .idle
 
 /-- Establish a savepoint, execute `action`, and restore a usable transaction
 before returning an action error.  It is an error to call this while idle. -/
 def withSavepoint (conn : Connection)
     (action : Connection → Async (Except Error α)) :
     Async (Except Failure α) := do
-  let initial ← conn.quiescentTransactionStatus?
-  if initial == some .idle then
-    return .error (.invalidState initial)
-  unless initial == some .inTransaction do
+  match ← conn.transactionStatusSnapshot with
+  | .error error => return .error (.connectionLost .status error)
+  | .ok (some .inTransaction) => pure ()
+  | .ok (some .idle) => return .error (.invalidState (some .idle))
+  | .ok initial =>
     conn.close
     return .error (.invalidState initial)
   let name ← conn.nextSavepointName
@@ -117,10 +125,8 @@ def withSavepoint (conn : Connection)
     unless (← conn.quiescentTransactionStatus?) == some .inTransaction do conn.close
     return .error failure
   | .ok () =>
-    let status ← conn.quiescentTransactionStatus?
-    unless status == some .inTransaction do
-      conn.close
-      return .error (.invalidState status)
+    if let .error failure ← checkStatus conn .savepoint .inTransaction then
+      return .error failure
   let result : Except IO.Error (Except Error α) ←
     try pure (Except.ok (← action conn)) catch e => pure (Except.error e)
   match result with
@@ -136,11 +142,7 @@ def withSavepoint (conn : Connection)
   | .ok (.ok value) =>
     match ← execStage conn .releaseSavepoint s!"RELEASE SAVEPOINT {name}" with
     | .ok () =>
-      let status ← conn.quiescentTransactionStatus?
-      if status == some .inTransaction then pure (.ok value)
-      else
-        conn.close
-        pure (.error (.invalidState status))
+      return (← checkStatus conn .releaseSavepoint .inTransaction).map (fun _ => value)
     | .error failure =>
       conn.close
       pure (.error failure)
@@ -151,10 +153,8 @@ def withSavepoint (conn : Connection)
       conn.close
       return .error (.cleanupFailed .rollbackToSavepoint primary cleanup)
     | .ok _ => pure ()
-    let status ← conn.quiescentTransactionStatus?
-    unless status == some .inTransaction do
-      conn.close
-      return .error (.invalidState status)
+    if let .error failure ← checkStatus conn .rollbackToSavepoint .inTransaction then
+      return .error failure
     match ← conn.exec s!"RELEASE SAVEPOINT {name}" with
     | .error cleanup =>
       if isConnectionLost cleanup then pure (.error (.connectionLost .releaseSavepoint cleanup))
@@ -162,21 +162,20 @@ def withSavepoint (conn : Connection)
         conn.close
         pure (.error (.cleanupFailed .releaseSavepoint primary cleanup))
     | .ok _ =>
-      let status ← conn.quiescentTransactionStatus?
-      if status == some .inTransaction then pure (.error (.actionFailed primary))
-      else
-        conn.close
-        pure (.error (.invalidState status))
+      if let .error failure ← checkStatus conn .releaseSavepoint .inTransaction then
+        return .error failure
+      return .error (.actionFailed primary)
 
 /-- Run a transaction on an already leased physical connection.  Calling it
 inside a transaction nests through `withSavepoint`. -/
 def withTransaction (conn : Connection) (options : Options := {})
     (action : Connection → Async (Except Error α)) :
     Async (Except Failure α) := do
-  let initial ← conn.quiescentTransactionStatus?
-  if initial == some .inTransaction then
-    return ← withSavepoint conn action
-  unless initial == some .idle do
+  match ← conn.transactionStatusSnapshot with
+  | .error error => return .error (.connectionLost .status error)
+  | .ok (some .inTransaction) => return ← withSavepoint conn action
+  | .ok (some .idle) => pure ()
+  | .ok initial =>
     conn.close
     return .error (.invalidState initial)
   match ← execStage conn .begin (beginSql options) with
@@ -184,10 +183,8 @@ def withTransaction (conn : Connection) (options : Options := {})
     unless (← conn.quiescentTransactionStatus?) == some .idle do conn.close
     return .error failure
   | .ok () =>
-    let status ← conn.quiescentTransactionStatus?
-    unless status == some .inTransaction do
-      conn.close
-      return .error (.invalidState status)
+    if let .error failure ← checkStatus conn .begin .inTransaction then
+      return .error failure
   let result : Except IO.Error (Except Error α) ←
     try pure (Except.ok (← action conn)) catch e => pure (Except.error e)
   match result with
@@ -205,7 +202,7 @@ def withTransaction (conn : Connection) (options : Options := {})
       | .ok () => pure (.error (.actionFailed primary))
       | .error failure => pure (.error failure)
   | .ok (.ok value) =>
-    match ← conn.exec "COMMIT" with
+    match ← conn.commitTags with
     | .error error =>
       if isConnectionLost error then pure (.error (.connectionLost .commit error))
       else
@@ -216,12 +213,12 @@ def withTransaction (conn : Connection) (options : Options := {})
           unless (← conn.quiescentTransactionStatus?) == some .idle do conn.close
         | .error _ => conn.close
         pure (.error (.commitFailed error))
-    | .ok _ =>
-      let status ← conn.quiescentTransactionStatus?
-      if status == some .idle then pure (.ok value)
-      else
-        conn.close
-        pure (.error (.invalidState status))
+    | .ok tags =>
+      -- A later disconnect cannot undo a confirmed ROLLBACK.
+      unless tags == #["COMMIT"] do
+        unless (← conn.quiescentTransactionStatus?) == some .idle do conn.close
+        return .error (.transactionAborted tags)
+      return (← checkStatus conn .commit .idle).map (fun _ => value)
 
 /-- Pool entry point.  `withConnection` holds one physical session for the
 whole transaction and releases or retires it after explicit cleanup. -/

@@ -135,7 +135,7 @@ private def preparedBytes (portal statement : String)
     (paramFormats : Array UInt16) (params : Array (Option ByteArray))
     (resultFormats : Array UInt16) (describedPortal executedPortal : String)
     (maxRows : UInt32) : ByteArray :=
-  Frontend.bind portal statement paramFormats params resultFormats ++
+  (Frontend.bind portal statement paramFormats params resultFormats).toOption.get! ++
     Frontend.describePortal describedPortal ++
     Frontend.execute executedPortal maxRows ++ Frontend.sync
 
@@ -197,7 +197,7 @@ private def deadPrefixState : State := {
 
 private def successControls : Array Fixture :=
   let canonical := canonicalFixture
-  let bind := Frontend.bind "" statementName #[1] #[some (int8Value 1)] #[1, 1, 0, 0, 1, 0]
+  let bind := (Frontend.bind "" statementName #[1] #[some (int8Value 1)] #[1, 1, 0, 0, 1, 0]).toOption.get!
   #[
     preparedFixture "named-portals" initialState "portal" #[1]
       #[some (int8Value 1)] #[1] "portal" "portal" 0

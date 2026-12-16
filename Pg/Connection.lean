@@ -201,12 +201,21 @@ structure ConnState where
   /-- Monotone source for internally generated transaction savepoint names. -/
   nextSavepoint : Nat := 0
   life : Life := .open
+  /-- A bad frame may follow a completed reply when no other call is
+  queued. Report it once to the next caller without writing to the peer. -/
+  unclaimedDecodeError : Option String := none
+  /-- A disconnect before ReadyForQuery can still leave a confirmed ROLLBACK.
+  Only the owner of that command may use it to classify a failed COMMIT. -/
+  confirmedRollbackOwner : Option Machine.OwnerId := none
   /-- Closing the channel normally drains sealed records. A peer fatal alert
   instead revokes permission to send records still waiting in the FIFO. -/
   abortWriter : Bool := false
   /-- COPY reverses or streams the wire direction.  No later batch is admitted
   until its ReadyForQuery boundary has retired this owner. -/
   exclusiveOwner : Option Machine.OwnerId := none
+  /-- Direction mismatch on the current call. Discard data and drain only
+  this owner, with a bounded wait for ReadyForQuery. -/
+  copyMismatch : Option String := none
 
 inductive Outbound where
   /-- Plaintext PostgreSQL is unchanged; TLS records are sealed before they
@@ -233,6 +242,8 @@ structure Connection where
   drained : IO.Promise Unit
   closeDone : IO.Promise Unit
   onNotice : ErrorFields → IO Unit
+  /-- The connected IP and port, independent of future DNS results. -/
+  peer : Std.Net.SocketAddress
   host : String
   port : UInt16
   connectTimeoutMs : Nat
@@ -562,8 +573,9 @@ private def decodeTransport (a : Attempt) (tls : Option (IO.Ref Tls.Client.State
     pure plaintext
 
 private partial def recvTransport (a : Attempt)
-    (tls : Option (IO.Ref Tls.Client.State)) : Async (Option ByteArray) := do
-  match ← a.recv "PostgreSQL startup handshake" with
+    (tls : Option (IO.Ref Tls.Client.State)) (context := "PostgreSQL startup handshake") :
+    Async (Option ByteArray) := do
+  match ← a.recv context with
   | none =>
     if let some ref := tls then
       unless (Tls.Client.receiveEOF (← ref.get)).isOk do
@@ -572,7 +584,7 @@ private partial def recvTransport (a : Attempt)
   | some chunk =>
     match ← decodeTransport a tls chunk with
     | some plaintext =>
-      if plaintext.isEmpty then recvTransport a tls else pure (some plaintext)
+      if plaintext.isEmpty then recvTransport a tls context else pure (some plaintext)
     | none => pure none
 
 /-- Mirror the response-bearing cases admitted by `Machine.submit`: control
@@ -668,6 +680,7 @@ private structure RouteActions where
   notices : Array ErrorFields := #[]
   notifications : Array Notification := #[]
   resolveDrained : Bool := false
+  pipelinedCopyIn : Bool := false
 
 @[inline] private def RouteActions.pushCompletion (actions : RouteActions)
     (promise : IO.Promise (Except Error (Array Machine.Event)))
@@ -739,12 +752,32 @@ private def eventOwner? (routing : CursorQueue Machine.TaggedOp) :
     pending := st.pending.popFrontClearing .cleared
     activeEvents := #[]
     activeSpanRows := #[]
+    copyMismatch := none
     exclusiveOwner :=
       if st.exclusiveOwner == some owner then none else st.exclusiveOwner }
+
+private def firstServerError (events : Array Machine.Event) : Option ErrorFields :=
+  events.findSome? fun
+    | .errorResponse fields => some fields
+    | _ => none
+
+private def copyError (events : Array Machine.Event) (reason : String) : Error :=
+  match firstServerError events with
+  | some fields => .server fields
+  | none => .rejected (.rejectedInvalid reason)
+
+private def unexpectedCopy (input : Bool) : String :=
+  if input then "unexpected CopyInResponse" else "unexpected CopyOutResponse"
+
+private def unexpectedCopyError? (events : Array Machine.Event) : Machine.Event → Option Error
+  | .copyInStarted _ => some (copyError events (unexpectedCopy true))
+  | .copyOutStarted _ => some (copyError events (unexpectedCopy false))
+  | _ => none
 
 /-- Route one ordinary event without effects. -/
 private def routeEvent (initial : ConnState) (initialActions : RouteActions)
     (ev : Machine.Event) : ConnState × RouteActions := Id.run do
+  if initialActions.pipelinedCopyIn then return (initial, initialActions)
   let mut st := initial
   let mut actions := initialActions
   let before := eventOwner? st.routing
@@ -759,43 +792,57 @@ private def routeEvent (initial : ConnState) (initialActions : RouteActions)
   | .parameterStatus .. => pure ()
   | _ =>
     if let some call := st.pending.front? then
-      match call with
-      | .ordinary _ _ copyStarted copyData =>
-        match ev with
-        | .copyInStarted info | .copyOutStarted info =>
-          st := { st with activeEvents := st.activeEvents.push ev }
-          if let some promise := copyStarted then
-            let copyStartAction : CopyStartAction := { promise, result := .ok info }
-            actions := { actions with copyStarts :=
-              (actions.copyStarts.push copyStartAction) }
-        | .copyData data =>
-          match copyData with
-          | some channel =>
-            let copyDataAction : CopyDataAction := { channel, data }
-            actions := { actions with copyData := (actions.copyData.push copyDataAction) }
-          | none => st := { st with activeEvents := st.activeEvents.push ev }
-        | _ => st := { st with activeEvents := st.activeEvents.push ev }
-      | .spans .. =>
+      match ev with
+      | .copyInStarted info | .copyOutStarted info =>
+        -- Only a dedicated, single-direction COPY call has a producer or
+        -- sink. A second COPY in the same SQL string cannot reuse that pump.
+        let input := ev matches .copyInStarted _
+        -- PostgreSQL can ignore even a single Sync during COPY IN. Stop at
+        -- the start event before a coalesced ReadyForQuery can retire this
+        -- caller and leave the next one waiting for a reply that never comes.
+        if input && st.pending.size > 1 then
+          return (st, { actions with pipelinedCopyIn := true })
+        let started := st.activeEvents.any fun e =>
+          e matches .copyInStarted _ | .copyOutStarted _
+        let expected := match call with
+          | .ordinary _ _ promise data =>
+            if input == data.isNone && !started then promise else none
+          | _ => none
+        if let some promise := expected then
+          let start : CopyStartAction := { promise, result := .ok info }
+          actions := { actions with copyStarts := actions.copyStarts.push start }
+        else
+          st := { st with copyMismatch := some (unexpectedCopy input), exclusiveOwner := before }
         st := { st with activeEvents := st.activeEvents.push ev }
-      | .cleared => pure ()
+      | .copyData data =>
+        if st.copyMismatch.isNone then
+          if let .ordinary _ _ _ (some channel) := call then
+            actions := { actions with copyData := actions.copyData.push { channel, data } }
+      | _ => st := { st with activeEvents := st.activeEvents.push ev }
   st := { st with routing := routingStep st.routing ev }
   let after := eventOwner? st.routing
   if before != after then
     if let some call := st.pending.front? then
       match call with
       | .ordinary owner completion copyStarted copyData =>
-        actions := actions.pushCompletion completion (.ok st.activeEvents)
+        -- Keep ordinary batches intact through cache settlement. Only the
+        -- dedicated COPY calls need their direction checked by the router.
+        let result := match copyStarted, st.copyMismatch with
+          | some _, some why => .error (copyError st.activeEvents why)
+          | _, _ => .ok st.activeEvents
+        actions := actions.pushCompletion completion result
         if let some promise := copyStarted then
-          let copyStartAction : CopyStartAction := { promise, result :=
-            (Except.error (.rejected (.rejectedInvalid
-              "statement did not enter the requested COPY mode"))) }
-          actions := { actions with copyStarts := actions.copyStarts.push copyStartAction }
+          let why := st.copyMismatch.getD "statement did not enter the requested COPY mode"
+          let start : CopyStartAction := { promise, result := .error (copyError st.activeEvents why) }
+          actions := { actions with copyStarts := actions.copyStarts.push start }
         if let some channel := copyData then
           actions := { actions with closeCopyData := actions.closeCopyData.push channel }
         st := retirePendingCall st owner
       | .spans owner completion =>
-        actions := actions.pushSpanCompletion completion
-          (foldSpanCallResult st.activeEvents st.activeSpanRows)
+        let result := match st.copyMismatch with
+          | some why => .error (copyError st.activeEvents why)
+          | none => foldSpanCallResult st.activeEvents st.activeSpanRows
+        actions := actions.pushSpanCompletion completion result
         st := retirePendingCall st owner
       | .cleared =>
         st := { st with
@@ -1205,10 +1252,15 @@ private def dispatchNotices (conn : Connection) (actions : RouteActions) : IO Un
 private def failedState (st : ConnState) : ConnState :=
   { st with
     life := .closed
+    confirmedRollbackOwner :=
+      if st.activeEvents.contains (.commandComplete "ROLLBACK") then
+        st.pending.front?.bind PendingCall.owner?
+      else none
     routing := {}
     pending := {}
     activeEvents := #[]
     activeSpanRows := #[]
+    copyMismatch := none
     exclusiveOwner := none }
 
 /-- Atomically detach only the live caller suffix and restore the canonical
@@ -1431,7 +1483,7 @@ private inductive ReaderOutcome where
   | stop
   | abort (error : Error) (calls : Array PendingCall)
   | failed (error : Error) (calls : Array PendingCall) (finalActions : Option RouteActions := none)
-  | continued (actions : Option RouteActions)
+  | continued (actions : Option RouteActions) (recoveringCopy : Bool)
 
 /-- A PostgreSQL failure still leaves a usable TLS write direction. Queue
 close_notify before detaching callers, preserving the original error. -/
@@ -1440,6 +1492,9 @@ private def closeReaderLocked (conn : Connection) (error : Error)
   let queued ← enqueueCloseNotifyLocked conn
   unless queued && (error matches .disconnected) do terminateTlsLocked conn
   let calls ← modifyGet detachFailure
+  if calls.isEmpty then
+    if let .fatal (.decode reason) := error then
+      modify fun st => { st with unclaimedDecodeError := some reason }
   -- COPY admission is exclusive. If COPY IN is still pending, its start in
   -- this read must be resolved by resolveFailure before any producer runs.
   -- Keep completed calls and COPY OUT's buffered data deliverable.
@@ -1447,6 +1502,23 @@ private def closeReaderLocked (conn : Connection) (error : Error)
     | some (.ordinary _ _ (some _) none) => actions.map fun a => { a with copyStarts := #[] }
     | _ => actions
   return .failed error calls actions
+
+/-- Abort unexpected COPY IN while the coordinator still excludes new
+submissions. Simple Query has its own ReadyForQuery. For extended execution
+a pre-sent Sync may have been consumed in COPY mode, so retire that session.
+Unexpected COPY OUT needs only a bounded drain. -/
+private def abortUnexpectedCopy (conn : Connection) (st : ConnState) :
+    Std.AtomicT ConnState IO (Except Error Unit) := do
+  let some reason := st.copyMismatch | return .ok ()
+  let .running pipe := st.machine.phase | return .error (.fatal (.protocol reason))
+  let some op := pipe.current | return .error (.fatal (.protocol reason))
+  unless op.progress matches .copyIn _ false do return .ok ()
+  unless op.kind == .simpleQuery do return .error (.fatal (.protocol reason))
+  match Machine.submit st.machine (.copyFail reason) with
+  | .error e => return .error (.fatal e)
+  | .ok (machine, bytes) =>
+    set { st with machine }
+    enqueueApplicationLocked conn bytes
 
 /-- The coordinator orders TLS read transitions, generated replies, application
 sealing and writer-queue insertion. No socket I/O runs under either lock. -/
@@ -1489,15 +1561,31 @@ private def processWireChunk (conn : Connection) (wireChunk : ByteArray) : IO Re
               let (next, actions) := routeSpanEvents { current with machine } events
               (actions, next)
             actions? := some actions
+            if actions.pipelinedCopyIn then
+              return ← closeReaderLocked conn
+                (.fatal (.protocol "COPY started with operations pipelined behind it")) actions?
+            if let some reason := machine.decode.bufferedError? then
+              return ← closeReaderLocked conn (.fatal (.decode reason)) actions?
       if peerClosed then
         -- Route the last records before detaching the remaining calls.
         return ← closeReaderLocked conn .disconnected actions?
-      return .continued actions?
+      let current ← get
+      if current.copyMismatch.isSome then
+        if let .error e ← abortUnexpectedCopy conn current then
+          return ← closeReaderLocked conn e actions?
+      return .continued actions? current.copyMismatch.isSome
 
 private partial def readerLoop (conn : Connection)
-    (receiveSizing : ReceiveSizing := {}) : Async Unit := do
+    (receiveSizing : ReceiveSizing := {}) (copyDeadline : Option Nat := none) : Async Unit := do
   try
-    match ← conn.socket.recv? receiveSizing.bytes.toUInt64 with
+    let bytes := receiveSizing.bytes.toUInt64
+    let chunk ← match copyDeadline with
+      | none => conn.socket.recv? bytes
+      | some endNs => do
+        let some chunk ← selectUntil endNs (conn.socket.recvSelector bytes)
+          | throw (IO.userError "unexpected COPY did not reach ReadyForQuery")
+        pure chunk
+    match chunk with
     | none =>
       failConnection conn .disconnected
     | some wireChunk =>
@@ -1515,11 +1603,14 @@ private partial def readerLoop (conn : Connection)
         drainWriter conn ((← IO.monoNanosNow) + 1000000000)
         discard <| conn.closeDone.resolve ()
         if let some actions := finalActions then dispatchNotices conn actions
-      | .continued none => readerLoop conn nextReceiveSizing
-      | .continued (some actions) =>
-        applyRouteActions conn actions
-        dispatchNotices conn actions
-        readerLoop conn nextReceiveSizing
+      | .continued actions? recoveringCopy =>
+        if let some actions := actions? then
+          applyRouteActions conn actions
+          dispatchNotices conn actions
+        let deadline ← if !recoveringCopy then pure none
+          else if copyDeadline.isSome then pure copyDeadline
+          else deadlineFromNow 1000
+        readerLoop conn nextReceiveSizing deadline
   catch e =>
     failConnection conn (.transport (toString e))
 
@@ -1671,9 +1762,9 @@ theorem initialAttemptWith_direct (m : SslMode) (attempt : ConnectPolicy) :
   · intro h
     contradiction
 
-/-- The transport a mode may retry with after the server rejects its first
-attempt — `none` for every mode that requires encryption
-(`fallbackAttempt_of_requireEncryption`). -/
+/-- The alternative transport a mode allows. For `prefer` this only applies
+to an SSLRequest refused with N, before TLS or PostgreSQL startup. Modes
+that require encryption never fall back (`fallbackAttempt_of_requireEncryption`). -/
 def SslMode.fallbackAttempt : SslMode → Option ConnectPolicy
   | .allow => some (.negotiateTls true)
   | .prefer => some .plaintext
@@ -1692,14 +1783,27 @@ private def negotiateTransport (a : Attempt) (cfg : ConnectConfig)
     match ← recvSslResponse a with
     | 83 => some <$> startTls a cfg  -- 'S'
     | 78 =>                            -- 'N'
-      if required then
-        throw (IO.userError "server does not support TLS, but sslmode requires it")
-      else
+      if !required && cfg.sslMode.fallbackAttempt == some .plaintext then
         pure none
+      else
+        throw (IO.userError "server does not support TLS, but sslmode requires it")
     | _ =>
       -- In particular, never surface an ErrorResponse smuggled in place of
       -- the one-byte reply (CVE-2024-10977).
       throw (IO.userError "server sent an invalid response to PostgreSQL SSLRequest")
+
+private def connectAddress (peer : Std.Net.SocketAddress) (deadline : Option Nat)
+    (context : String) : Async Attempt := do
+  checkDeadline deadline context
+  let socket ← TCP.Socket.Client.mk
+  -- Acquire the descriptor before connect, while the socket is idle.
+  socket.bind (match peer with
+    | .v4 _ => .v4 ⟨.ofParts 0 0 0 0, 0⟩
+    | .v6 _ => .v6 ⟨.ofParts 0 0 0 0 0 0 0 0, 0⟩)
+  let a : Attempt := { socket, deadline, abort := ← tcpAbortAction socket.native }
+  a.run context (socket.connect peer)
+  socket.noDelay
+  return a
 
 private def connectSocket (host : String) (port : UInt16) (deadline : Option Nat) :
     Async Attempt := do
@@ -1717,26 +1821,25 @@ private def connectSocket (host : String) (port : UInt16) (deadline : Option Nat
   if addrs.isEmpty then throw (IO.userError s!"could not resolve {host}")
   let mut lastError : Option IO.Error := none
   for addr in addrs do
-    checkDeadline deadline context
-    let socket ← TCP.Socket.Client.mk
     try
-      -- Acquire the descriptor before connect, while the socket is idle.
-      socket.bind (match addr with
-        | .v4 _ => .v4 ⟨.ofParts 0 0 0 0, 0⟩
-        | .v6 _ => .v6 ⟨.ofParts 0 0 0 0 0 0 0 0, 0⟩)
-      let a : Attempt := { socket, deadline, abort := ← tcpAbortAction socket.native }
-      a.run context (socket.connect (toSocketAddress addr port))
-      socket.noDelay
-      return a
+      return ← connectAddress (toSocketAddress addr port) deadline context
     catch e =>
       lastError := some e
   throw (lastError.getD (IO.userError s!"could not connect to {host}:{port.toNat}"))
+
+/-- A startup reply, even ReadyForQuery, can share a read with close_notify.
+Never hand an already closed peer to the background reader. -/
+private def ensureStartupOpen (tls : Option (IO.Ref Tls.Client.State)) : IO Unit := do
+  if let some ref := tls then
+    if (Tls.Client.receiveEOF (← ref.get)).isOk then
+      throw (IO.userError (toString Error.disconnected))
 
 private def connectAttempt (cfg : ConnectConfig) (onNotice : ErrorFields → IO Unit)
     (policy : ConnectPolicy) (statementCacheCapacity : Nat) (deadline : Option Nat) :
     Async (Except Machine.PgError Connection) := do
   let a ← connectSocket cfg.host cfg.port deadline
   try
+    let peer ← a.socket.getPeerName
     let tls ← negotiateTransport a cfg policy
     if cfg.channelBinding == .require && tls.isNone then
       a.shutdown
@@ -1767,17 +1870,17 @@ private def connectAttempt (cfg : ConnectConfig) (onNotice : ErrorFields → IO 
       match ← recvTransport a tls with
       | none => throw (IO.userError (toString Error.disconnected))
       | some chunk =>
-        match Machine.feed m chunk with
+        match ← Machine.feedWithAuthCheck m chunk (checkDeadline deadline "SCRAM authentication") with
         | .error e =>
           if let some ref := tls then sendCloseNotify a ref
           a.shutdown
           return .error e
         | .ok (m', events, out) =>
-          -- A startup reply, even ReadyForQuery, can share a read with
-          -- close_notify. Never hand an already closed peer to the reader.
-          if let some ref := tls then
-            if (Tls.Client.receiveEOF (← ref.get)).isOk then
-              throw (IO.userError (toString Error.disconnected))
+          ensureStartupOpen tls
+          if let some reason := m'.decode.bufferedError? then
+            if let some ref := tls then sendCloseNotify a ref
+            a.shutdown
+            return .error (.decode reason)
           m := m'
           sendTransport a tls out
           for ev in events do
@@ -1789,7 +1892,7 @@ private def connectAttempt (cfg : ConnectConfig) (onNotice : ErrorFields → IO 
             | _ => pure ()
     let state ← Std.Mutex.new { machine := m }
     let conn : Connection := {
-      socket := a.socket, tls, state, onNotice, host := cfg.host, port := cfg.port
+      socket := a.socket, tls, state, onNotice, peer, host := cfg.host, port := cfg.port
       tlsLock := ← Std.Mutex.new ()
       outbound := ← Std.CloseableChannel.new
       notifications := ← Std.CloseableChannel.new
@@ -1813,18 +1916,15 @@ private def connectAttempt (cfg : ConnectConfig) (onNotice : ErrorFields → IO 
     throw e
 
 private def indicatesTlsRequired (fields : ErrorFields) : Bool :=
-  fields.sqlState? == some "28000" &&
-    (fields.message?.map (·.endsWith "no encryption")).getD false
+  (fields.severityCode? <|> fields.severity?) == some "FATAL" &&
+    fields.sqlState? == some "28000" && fields.message?.any fun message =>
+      (message.startsWith "no pg_hba.conf entry for host \"" ||
+       message.startsWith "pg_hba.conf rejects connection for host \"") &&
+      message.endsWith "\", no encryption"
 
-private def indicatesTlsRejected (fields : ErrorFields) : Bool :=
-  fields.sqlState? == some "28000" &&
-    (fields.message?.map (·.endsWith "SSL encryption")).getD false
-
-/-- The server error that licenses a mode's retry: `prefer` retries in
-plaintext when the server rejected SSL, `allow` retries with TLS when the
-server demanded encryption. Modes without a fallback never retry. -/
+/-- Only a plaintext pg_hba transport mismatch may trigger a fresh TLS
+attempt. A PostgreSQL startup error can never authorize a downgrade. -/
 def SslMode.fallbackTriggered : SslMode → ErrorFields → Bool
-  | .prefer, fields => indicatesTlsRejected fields
   | .allow, fields => indicatesTlsRequired fields
   | _, _ => false
 
@@ -1941,6 +2041,11 @@ private def isRunControl : Machine.Request → Bool
   | .flush | .copyData _ | .copyDone | .copyFail _ | .terminate => true
   | _ => false
 
+private def validateCounts : Machine.Request → Except Error Unit
+  | .parse _ _ oids => (Frontend.validateParseCount oids).mapError rejected
+  | .bind _ _ pf ps rf => (Frontend.validateBindCounts pf ps rf).mapError rejected
+  | _ => .ok ()
+
 private def validateRunPrefix (reqs : @& Array Machine.Request)
     (limit index : Nat) (limitBound : limit ≤ reqs.size) : Except Error Unit :=
   if indexBound : index < limit then do
@@ -1951,6 +2056,7 @@ private def validateRunPrefix (reqs : @& Array Machine.Request)
       throw (rejected "run does not allow requests after a response boundary")
     if isRunControl req then
       throw (rejected "run does not accept COPY, Flush, or Terminate control requests")
+    validateCounts req
     validateRunPrefix reqs limit (index + 1) limitBound
   else
     pure ()
@@ -1981,16 +2087,17 @@ private def validateRun (reqs : Array Machine.Request) : Except Error Unit := do
       "run does not allow extended requests before a simpleQuery boundary; end extended batches with sync")
   pure ()
 
-/-- The exact unnamed prepared batch statically satisfies every generic
-`run` validation gate. -/
+/-- The exact unnamed prepared batch passes all structural gates. Its
+remaining validation is precisely the encoder's count check. -/
 private theorem validateRun_unnamedPrepared
     (statement : String) (paramFormats : Array UInt16)
     (params : Array (Option ByteArray)) (resultFormats : Array UInt16) :
     validateRun #[
       .bind "" statement paramFormats params resultFormats,
-      .describePortal "", .execute "" 0, .sync] = .ok () := by
-  simp [validateRun, validateRunPrefix, isBoundary, isRunControl]
-  rfl
+      .describePortal "", .execute "" 0, .sync] =
+        (Frontend.validateBindCounts paramFormats params resultFormats).mapError rejected := by
+  simp [validateRun, validateRunPrefix, isBoundary, isRunControl, validateCounts]
+  cases Frontend.validateBindCounts paramFormats params resultFormats <;> rfl
 
 end Connection
 
@@ -2040,7 +2147,9 @@ intentionally constructed inside every call. -/
     (statement : String) (paramFormats : Array UInt16)
     (params : Array (Option ByteArray)) (resultFormats : Array UInt16) :
     Except Error Result :=
-  finishCandidate routing owner <|
+  match (Frontend.validateBindCounts paramFormats params resultFormats).mapError Connection.rejected with
+  | .error error => .error error
+  | .ok () => finishCandidate routing owner <|
     Machine.submitUnnamedPrepared machine statement paramFormats params resultFormats
 
 /-- The same production admission composite with a cached, proof-indexed
@@ -2050,7 +2159,9 @@ statement-name representation. -/
     (encoded : @& Frontend.EncodedUtf8 statement)
     (paramFormats : Array UInt16) (params : Array (Option ByteArray))
     (resultFormats : Array UInt16) : Except Error Result :=
-  finishCandidate routing owner <|
+  match (Frontend.validateBindCounts paramFormats params resultFormats).mapError Connection.rejected with
+  | .error error => .error error
+  | .ok () => finishCandidate routing owner <|
     Machine.submitUnnamedPreparedUtf8 machine encoded paramFormats params resultFormats
 
 /-- Cached UTF-8 admission preserves complete machine state, wire bytes,
@@ -2076,16 +2187,19 @@ theorem candidate_eq_reference (machine : Machine.State)
       reference machine routing owner statement paramFormats params resultFormats := by
   unfold candidate reference
   simp only [Connection.validateRun_unnamedPrepared]
-  rw [Machine.submitUnnamedPrepared_eq_submitAll]
-  cases hsubmit : Machine.submitAll machine #[
-      .bind "" statement paramFormats params resultFormats,
-      .describePortal "", .execute "" 0, .sync] with
-  | error error => simp [finishCandidate]
-  | ok result =>
-    obtain ⟨next, wire⟩ := result
-    simp only [finishCandidate]
-    rw [appendUnnamedPreparedRouting_eq_appendRequestRouting routing owner statement
-      paramFormats params resultFormats]
+  cases (Frontend.validateBindCounts paramFormats params resultFormats).mapError Connection.rejected with
+  | error => rfl
+  | ok =>
+    rw [Machine.submitUnnamedPrepared_eq_submitAll]
+    cases hsubmit : Machine.submitAll machine #[
+        .bind "" statement paramFormats params resultFormats,
+        .describePortal "", .execute "" 0, .sync] with
+    | error error => simp [finishCandidate]
+    | ok result =>
+      obtain ⟨next, wire⟩ := result
+      simp only [finishCandidate]
+      rw [appendUnnamedPreparedRouting_eq_appendRequestRouting routing owner statement
+        paramFormats params resultFormats]
 
 end PreparedAdmissionBenchmark
 
@@ -2114,6 +2228,11 @@ private inductive CoordinatorResult (α : Type) where
   | failed (error : Error) (calls : Array PendingCall)
   | ok (value : α)
 
+private def rejectClosed (st : ConnState) : Std.AtomicT ConnState IO (CoordinatorResult α) := do
+  let some reason := st.unclaimedDecodeError | return .rejected .closed
+  set { st with unclaimedDecodeError := none }
+  return .rejected (.fatal (.decode reason))
+
 set_option compiler.small 11 in
 private def submitBatch (conn : Connection) (reqs : Array Machine.Request)
     (exclusive : Bool := false)
@@ -2127,7 +2246,7 @@ private def submitBatch (conn : Connection) (reqs : Array Machine.Request)
   let submitted : CoordinatorResult PendingCall ← conn.state.atomically do
     let st ← get
     match st.life with
-    | .closing | .closed => pure (.rejected Error.closed)
+    | .closing | .closed => rejectClosed st
     | .open =>
       if st.exclusiveOwner.isSome then
         pure (.rejected (rejected "a COPY operation owns the connection"))
@@ -2172,7 +2291,7 @@ private def submitSpanBatch (conn : Connection) (reqs : Array Machine.Request) :
   let submitted : CoordinatorResult PendingCall ← conn.state.atomically do
     let st ← get
     match st.life with
-    | .closing | .closed => pure (.rejected Error.closed)
+    | .closing | .closed => rejectClosed st
     | .open =>
       if st.exclusiveOwner.isSome then
         pure (.rejected (rejected "a COPY operation owns the connection"))
@@ -2225,8 +2344,8 @@ machine state on closed or COPY-owned rejection paths. -/
       (cast (by simp [PreparedNameArg]) name) paramFormats params resultFormats
 
 set_option compiler.small 11 in
-/-- Span admission specialized for the statically valid unnamed prepared
-batch.  `validateRun_unnamedPrepared` proves that omitting the generic scan
+/-- Span admission specialized for the unnamed prepared batch.
+`validateRun_unnamedPrepared` proves that omitting the generic scan
 does not change admission.  Promise creation and the complete coordinator,
 writer, failure, pending, and owner transaction remain identical to
 `submitSpanBatch`. -/
@@ -2236,11 +2355,13 @@ writer, failure, pending, and owner transaction remain identical to
     (paramFormats : Array UInt16)
     (params : Array (Option ByteArray)) (resultFormats : Array UInt16) :
     IO (Except Error PendingCall) := do
+  if let .error why := Frontend.validateBindCounts paramFormats params resultFormats then
+    return .error (rejected why)
   let completion : IO.Promise SpanCallResult ← IO.Promise.new
   let submitted : CoordinatorResult PendingCall ← conn.state.atomically do
     let st ← get
     match st.life with
-    | .closing | .closed => pure (.rejected Error.closed)
+    | .closing | .closed => rejectClosed st
     | .open =>
       if st.exclusiveOwner.isSome then
         pure (.rejected (rejected "a COPY operation owns the connection"))
@@ -2302,12 +2423,9 @@ private def awaitCallCompletion
     | none => Except.error (IO.userError
         "PostgreSQL call completion promise was dropped")
 
-/-- Submit one bounded batch.  Batches are admitted concurrently and written
-in submission order.  Each batch must have exactly one final ReadyForQuery
-boundary; protocol-control traffic is reserved for the dedicated COPY/close
-paths. -/
-def run (conn : Connection) (reqs : Array Machine.Request) :
-    Async (Except Error (Array Machine.Event)) := do
+/-- Keep acknowledgements even for unexpected COPY. The caller checks for
+COPY when interpreting the batch, after settling any cached statement. -/
+private def runEvents (conn : Connection) (reqs : Array Machine.Request) : Async CallResult := do
   match ← submitBatch conn reqs with
   | .error e => pure (.error e)
   | .ok (.ordinary _ completion _ _) => awaitCallCompletion completion
@@ -2315,6 +2433,17 @@ def run (conn : Connection) (reqs : Array Machine.Request) :
     pure (.error (rejected "ordinary completion mode was not installed"))
   | .ok .cleared =>
     pure (.error (rejected "cleared call escaped ordinary admission"))
+
+/-- Submit one bounded batch.  Batches are admitted concurrently and written
+in submission order.  Each batch must have exactly one final ReadyForQuery
+boundary; protocol-control traffic is reserved for the dedicated COPY/close
+paths. -/
+def run (conn : Connection) (reqs : Array Machine.Request) :
+    Async (Except Error (Array Machine.Event)) := do
+  return (← runEvents conn reqs).bind fun events =>
+    match events.findSome? (unexpectedCopyError? events) with
+    | some error => .error error
+    | none => .ok events
 
 /-- Interpret a simple-query event stream: one `Rows` per statement. -/
 private def foldSimple (events : Array Machine.Event) :
@@ -2334,7 +2463,7 @@ private def foldSimple (events : Array Machine.Event) :
       current := {}
     | .errorResponse fields =>
       if firstError.isNone then firstError := some fields
-    | _ => pure ()
+    | _ => if let some error := unexpectedCopyError? events ev then return .error error
   match firstError with
   | some fields => return .error (.server fields)
   | none => return .ok results
@@ -2357,6 +2486,21 @@ def query (conn : Connection) (sql : String) : Async (Except Error (Array Rows))
 def exec (conn : Connection) (sql : String) : Async (Except Error (Array String)) := do
   pure ((← conn.query sql).map (·.map (·.tag)))
 
+/-- The transaction combinator needs a confirmed ROLLBACK even if the
+connection failed before ReadyForQuery. Every other incomplete reply
+remains a failure, including a COMMIT tag without the idle boundary. -/
+def commitTags (conn : Connection) : Async (Except Error (Array String)) := do
+  match ← submitBatch conn #[.simpleQuery "COMMIT"] with
+  | .error e => return .error e
+  | .ok (.ordinary owner completion ..) =>
+    match ← awaitCallCompletion completion with
+    | .ok events => return (foldSimple events).map (·.map (·.tag))
+    | .error e =>
+      if ← conn.state.atomically (do pure ((← get).confirmedRollbackOwner == some owner)) then
+        return .ok #["ROLLBACK"]
+      return .error e
+  | .ok _ => return .error (rejected "ordinary completion mode was not installed")
+
 private def foldPrepare (name : String) (events : Array Machine.Event) :
     Except Error Statement := Id.run do
   let mut stmt : Statement := { name }
@@ -2377,7 +2521,7 @@ private def foldExecute (events : Array Machine.Event) : Except Error Rows := Id
     | .commandComplete tag => result := { result with tag }
     | .emptyQuery => result := { result with tag := "EMPTY" }
     | .errorResponse fields => return .error (.server fields)
-    | _ => pure ()
+    | _ => if let some error := unexpectedCopyError? events ev then return .error error
   return .ok result
 
 namespace SpanResultFold
@@ -2493,7 +2637,7 @@ def execute (conn : Connection) (statement : String)
     (params : Array (Option ByteArray) := #[])
     (paramFormats : Array UInt16 := #[])
     (resultFormats : Array UInt16 := #[]) : Async (Except Error Rows) := do
-  pure ((← conn.run #[
+  pure ((← runEvents conn #[
     .bind "" statement paramFormats params resultFormats,
     .describePortal "",
     .execute "" 0,
@@ -2518,11 +2662,6 @@ def waitNotification (conn : Connection) (timeoutMs : Nat := 1000) :
   | .received none =>
     let closed ← conn.state.atomically do pure ((← get).life != .open)
     pure (.error (if closed then .closed else .disconnected))
-
-private def firstServerError (events : Array Machine.Event) : Option ErrorFields :=
-  events.findSome? fun
-    | .errorResponse fields => some fields
-    | _ => none
 
 private def commandTag (events : Array Machine.Event) : String :=
   (events.findSome? fun
@@ -2590,7 +2729,7 @@ private def cachedAttempt (conn : Connection) (sql : String)
       | _ => .absent
     (cache.settle plan.use outcome).requeue plan.close
   let result ← try
-      conn.run (cachedRequests plan sql params paramFormats resultFormats)
+      runEvents conn (cachedRequests plan sql params paramFormats resultFormats)
     catch error =>
       unsent
       throw error
@@ -2624,10 +2763,10 @@ name together with the execution, in one round trip; later calls send only
   generic plan (`plan_cache_mode`).
 * If the server no longer has a usable statement (`DEALLOCATE`, `DISCARD ALL`,
   a schema change that alters the result type or makes the statement fail
-  analysis with the parameter types of its first `Parse`), the entry is
-  dropped.  Outside
-  a transaction block the call is transparently run once more with a fresh
-  `Parse`.  Inside one the server has already aborted the transaction, so the
+  analysis with the parameter types of its first `Parse`), the entry stops
+  accepting new users. Its Close waits for every outstanding user. Outside
+  a transaction block the call is run once more with a fresh `Parse` (unnamed
+  if the stale name is still in use). Inside one the server has already aborted the transaction, so the
   server error is returned and the next use prepares again.
 * Names starting with `pg_lean_s` are reserved for the cache.
 * A connection pooler that shares server sessions between clients in
@@ -2636,6 +2775,8 @@ def executeCached (conn : Connection) (sql : String)
     (params : Array (Option ByteArray) := #[])
     (paramFormats : Array UInt16 := #[])
     (resultFormats : Array UInt16 := #[]) : Async (Except Error Rows) := do
+  if let .error reason := Frontend.validateBindCounts paramFormats params resultFormats then
+    return .error (rejected reason)
   let (result, retry) ← cachedAttempt conn sql params paramFormats resultFormats
   if retry then
     pure (← cachedAttempt conn sql params paramFormats resultFormats).1
@@ -2649,6 +2790,18 @@ def statementCacheStats (conn : Connection) : BaseIO StatementCache.Stats :=
 /-- Number of statements this connection currently keeps prepared. -/
 def statementCacheSize (conn : Connection) : BaseIO Nat :=
   return (← conn.statements.get).size
+
+/-- A server failure may detach the owner while the producer is suspended.
+The completion is authoritative even if the subsequent control was rejected
+before the reader got to resolve the promise outside the lock. -/
+private def awaitCopyResult (completion : IO.Promise CallResult)
+    (controlError : Option Error := none) : Async (Except Error String) := do
+  match ← awaitCallCompletion completion with
+  | .error e => pure (.error e)
+  | .ok events =>
+    if let some fields := firstServerError events then return .error (.server fields)
+    if let some e := controlError then return .error e
+    pure (.ok (commandTag events))
 
 /-- `COPY ... FROM STDIN`.  The producer is cooperative and runs outside the
 reader/coordinator; an exception submits best-effort CopyFail before the final
@@ -2672,20 +2825,14 @@ def copyIn (conn : Connection) (sql : String)
         | some chunk =>
           match ← submitCopyControl conn owner (.copyData chunk) with
           | .ok () => pure ()
-          | .error e => return .error e
+          | .error e => return ← awaitCopyResult completion (some e)
         | none => done := true
       let finish := match producerFailure with
         | some reason => Machine.Request.copyFail reason
         | none => Machine.Request.copyDone
       match ← submitCopyControl conn owner finish with
-      | .error e => pure (.error e)
-      | .ok () =>
-        match ← awaitCallCompletion completion with
-        | .error e => pure (.error e)
-        | .ok events =>
-          match firstServerError events with
-          | some fields => pure (.error (.server fields))
-          | none => pure (.ok (commandTag events))
+      | .error e => awaitCopyResult completion (some e)
+      | .ok () => awaitCopyResult completion
   | .ok (.spans ..) =>
     pure (.error (rejected "ordinary completion mode was not installed for COPY IN"))
   | .ok .cleared =>
@@ -2721,12 +2868,7 @@ def copyOut (conn : Connection) (sql : String) (sink : ByteArray → Async Unit)
     | .error e => pure (.error e)
     | .ok _ =>
       pumpCopyOut data sink
-      match ← awaitCallCompletion completion with
-      | .error e => pure (.error e)
-      | .ok events =>
-        match firstServerError events with
-        | some fields => pure (.error (.server fields))
-        | none => pure (.ok (commandTag events))
+      awaitCopyResult completion
   | .ok (.spans ..) =>
     pure (.error (rejected "ordinary completion mode was not installed for COPY OUT"))
   | .ok .cleared =>
@@ -2747,14 +2889,15 @@ def notify (conn : Connection) (channel payload : String) : Async (Except Error 
     | some fields => .error (.server fields)
     | none => .ok ())
 
-/-- Dispatch PostgreSQL CancelRequest on its policy-equivalent fresh
-connection.  It never consumes the main connection's reader or writer. -/
+/-- Dispatch PostgreSQL CancelRequest to the same peer address on a fresh
+connection. Wait for TCP EOF on plaintext. On TLS, close our write direction
+after the request and wait for the peer's authenticated close_notify. -/
 def cancel (conn : Connection) : Async Unit := do
   match conn.cancelKey with
   | none => pure ()
   | some key =>
     let deadline ← deadlineFromNow conn.connectTimeoutMs
-    let a ← connectSocket conn.host conn.port deadline
+    let a ← connectAddress conn.peer deadline "connecting for PostgreSQL cancellation"
     try
       let cancelCfg : ConnectConfig := {
         host := conn.host
@@ -2771,7 +2914,12 @@ def cancel (conn : Connection) : Async Unit := do
           negotiateTransport a cancelCfg policy
         else pure none
       sendTransport a tls (encodeCancelRequest key.processId key.secret)
-      if let some ref := tls then sendCloseNotify a ref
+      if let some ref := tls then
+        let alert ← sealCloseNotify ref
+        if alert.isEmpty then throw (IO.userError "TLS cancellation close_notify failed")
+        a.send alert
+      if (← recvTransport a tls "PostgreSQL cancellation").isSome then
+        throw (IO.userError "unexpected response to PostgreSQL CancelRequest")
     finally
       a.shutdown
 
@@ -2784,27 +2932,29 @@ def protocolVersion (conn : Connection) : Async Machine.ProtocolVersion :=
 def negotiatedSaslMechanism? (conn : Connection) : Async (Option String) :=
   conn.state.atomically do pure (← get).machine.negotiatedSaslMechanism?
 
-/-- Return the transaction status only when the connection is open and no
-protocol work is in flight.  A pool uses this atomic snapshot before returning
-a physical session to another borrower.  `none` deliberately conflates a
-closed connection with a connection whose caller retained asynchronous work:
-neither is safe to reuse. -/
-def quiescentTransactionStatus? (conn : Connection) :
-    Async (Option Protocol.TxStatus) :=
+/-- Read the lifecycle and transaction status together. A completed command
+can share its final read with a connection failure. Only an open session
+with protocol work in flight reports `.ok none`. -/
+def transactionStatusSnapshot (conn : Connection) :
+    Async (Except Error (Option Protocol.TxStatus)) :=
   conn.state.atomically do
     let st ← get
-    if st.life != .open || !st.pending.isEmpty || !st.routing.isEmpty ||
-        !st.activeEvents.isEmpty || !st.activeSpanRows.isEmpty ||
-        st.exclusiveOwner.isSome then
-      pure none
-    else
-      match st.machine.phase with
-      | .running pipe =>
-        if pipe.current.isNone && pipe.queued.isEmpty && !pipe.aborted then
-          pure (some st.machine.txStatus)
-        else
-          pure none
-      | .startup _ | .closed => pure none
+    if st.life != .open then return .error .closed
+    match st.machine.phase with
+    | .closed => return .error .closed
+    | .startup _ => return .ok none
+    | .running pipe =>
+      if !st.pending.isEmpty || !st.routing.isEmpty || !st.activeEvents.isEmpty ||
+          !st.activeSpanRows.isEmpty || st.exclusiveOwner.isSome ||
+          pipe.current.isSome || !pipe.queued.isEmpty || pipe.aborted then
+        return .ok none
+      return .ok (some st.machine.txStatus)
+
+/-- A pool may reuse only an open session with no protocol work in flight.
+Closed and busy connections both yield `none`. -/
+def quiescentTransactionStatus? (conn : Connection) :
+    Async (Option Protocol.TxStatus) := do
+  return (← conn.transactionStatusSnapshot).toOption.join
 
 /-- Allocate a valid, connection-local, never caller-controlled savepoint
 identifier.  Transaction combinators use this instead of interpolating user

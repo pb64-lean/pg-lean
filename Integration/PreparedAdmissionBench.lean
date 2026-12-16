@@ -146,8 +146,8 @@ private def acmeFixtureNames : Array String :=
   #["get", "list", "insert", "update", "delete"]
 
 private def expectedWire (fixture : @& Fixture) : ByteArray :=
-  Frontend.bind "" statementName fixture.paramFormats fixture.params
-      fixture.resultFormats ++
+  (Frontend.bind "" statementName fixture.paramFormats fixture.params
+      fixture.resultFormats).toOption.get! ++
     Frontend.describePortal "" ++ Frontend.execute "" 0 ++ Frontend.sync
 
 private def appendExpectedRouting (routing : CursorQueue TaggedOp) (owner : OwnerId) :

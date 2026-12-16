@@ -171,14 +171,15 @@ def parseServerFirst (ourNonce : String) (msg : String) : Except Error ServerFir
 /-- Consumes the server-first message; returns the advanced sub-machine
 (holding the expected server signature) and the client-final message. The
 `c=` value is base64 of the exact GS2 header plus any channel-binding data. -/
-def clientFinal (c : Client) (serverFirst : String) : Except Error (Client × String) :=
+def clientFinalM {m : Type → Type} [Monad m] (check : m Unit)
+    (c : Client) (serverFirst : String) : m (Except Error (Client × String)) :=
   match c.phase with
-  | .sentFinal _ => throw (.malformedServerMessage "client-final already sent")
+  | .sentFinal _ => pure (.error (.malformedServerMessage "client-final already sent"))
   | .sentFirst =>
     match parseServerFirst c.nonce serverFirst with
-    | .error e => .error e
-    | .ok sf =>
-      let saltedPassword := Crypto.pbkdf2HmacSha256 c.password.toUTF8 sf.salt sf.iterations 32
+    | .error e => pure (.error e)
+    | .ok sf => do
+      let saltedPassword ← Crypto.pbkdf2HmacSha256M check c.password.toUTF8 sf.salt sf.iterations 32
       let clientKey := Crypto.hmacSha256 saltedPassword "Client Key".toUTF8
       let storedKey := Crypto.sha256 clientKey
       let withoutProof := "c=" ++ c.channelBinding.encoded ++ ",r=" ++ sf.nonce
@@ -187,8 +188,12 @@ def clientFinal (c : Client) (serverFirst : String) : Except Error (Client × St
       let proof := xorBytes clientKey clientSignature
       let serverKey := Crypto.hmacSha256 saltedPassword "Server Key".toUTF8
       let serverSignature := Crypto.hmacSha256 serverKey authMessage.toUTF8
-      .ok ({ c with phase := .sentFinal serverSignature },
+      return .ok ({ c with phase := .sentFinal serverSignature },
         withoutProof ++ ",p=" ++ Crypto.Base64.encode proof)
+
+/-- Pure SCRAM for the protocol machine and its construction laws. -/
+def clientFinal (c : Client) (serverFirst : String) : Except Error (Client × String) :=
+  Id.run (clientFinalM (pure ()) c serverFirst)
 
 /-- Checks the server-final message (`v=<signature>` on success, `e=<msg>` on
 server-reported failure) against the signature computed in `clientFinal`.
@@ -331,7 +336,7 @@ theorem clientFinal_spec {c : Client} {serverFirst : String} {c' : Client}
           ("c=" ++ c.channelBinding.encoded ++ ",r=" ++ sf.nonce)).toUTF8) ∧
       c'.password = c.password ∧ c'.nonce = c.nonce ∧
       c'.clientFirstBare = c.clientFirstBare := by
-  unfold clientFinal at h
+  unfold clientFinal clientFinalM at h
   rw [hphase] at h
   cases hp : parseServerFirst c.nonce serverFirst with
   | error e =>

@@ -127,6 +127,15 @@ def main : IO Unit := do
   -- connected state accessors
   let s ← connected
   expect s.isQuiescent "quiescent after connect"
+  let tooMany := Array.replicate 65536 none
+  expectSubmitError s (.parse "" "SELECT 1" (Array.replicate 65536 23))
+    .rejectedInvalid "oversized Parse"
+  expectSubmitError s (.bind "" "s" #[] tooMany) .rejectedInvalid "oversized Bind"
+  for result in #[
+      Machine.submitAll s #[.bind "" "s" #[] tooMany, .describePortal "", .execute "", .sync],
+      Machine.submitUnnamedPrepared s "s" #[] tooMany #[],
+      Machine.submitUnnamedPreparedUtf8 s (Frontend.EncodedUtf8.ofString "s") #[] tooMany #[]] do
+    expect (result matches .error (.rejectedInvalid _)) "optimized path accepted oversized Bind"
   expect (s.parameter? "server_version" == some "17.5") "parameter tracking"
   expect (s.cancelKey? == some { processId := 7, secret := hex "00 00 00 2a" }) "cancel key"
   expect (s.txStatus == .idle) "tx status"
@@ -350,6 +359,39 @@ def main : IO Unit := do
   -- A single chunk may retire one caller and then poison the next caller.
   let pipelined ← okSubmit queryState (.simpleQuery "SELECT next") "queue second query"
   let success := commandComplete "SELECT 1" ++ readyForQuery 'I'
+  let reply := rowDescription #[col "value" 23] ++ row #["1"] ++ success
+  let malformed := hex "44 00 00 00 03"
+  let .ok framed := pipelined.decode.feed (reply ++ malformed)
+    | throw (IO.userError "lost framed prefix")
+  expect (framed.buffered == malformed && framed.messages.size == 4)
+    "bad header consumed the preceding response or its unread suffix"
+  let .ok (_, expected, _) := Machine.feed pipelined reply
+    | throw (IO.userError "invalid SELECT fixture")
+  let wire := reply ++ malformed
+  let .ok (afterReply, completed, _) := Machine.feed pipelined wire
+    | throw (IO.userError "framing error destroyed a completed reply")
+  expect (completed == expected && afterReply.decode.buffered == malformed)
+    "ReadyForQuery did not leave the invalid header for the next step"
+  let .error (.decode problem) := Machine.feed afterReply ByteArray.empty
+    | throw (IO.userError "bad header was not reported on the next step")
+  expect (problem.contains "invalid message length 3") problem
+  -- Cover every legal split, including a single read and the exact boundary.
+  for i in [:wire.size + 1] do
+    let mut seen := #[]
+    let mut state := pipelined
+    let mut failed := false
+    for bytes in #[wire.extract 0 i, wire.extract i wire.size, ByteArray.empty] do
+      match Machine.feedSpansWithPrefix state bytes with
+      | .ok (next, events, _) =>
+        state := next
+        seen := seen ++ events.map SpanEvent.materialize
+      | .error (.decode message, events) =>
+        expect (message.contains "invalid message length 3") message
+        seen := seen ++ events.map SpanEvent.materialize
+        failed := true
+        break
+      | .error (e, _) => throw (IO.userError s!"unexpected failure {repr e}")
+    expect (failed && seen == expected) s!"lost completed SELECT at split {i}"
   match Machine.feedSpansWithPrefix pipelined (success ++ fatal ++ readyForQuery 'I') with
   | .error (.serverFatal fields, events) =>
     expect (fields.sqlState? == some "57P01" && fields.message? == some "shutting down")

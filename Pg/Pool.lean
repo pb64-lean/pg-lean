@@ -101,6 +101,7 @@ private def State.invariant (cfg : PoolConfig) (st : State) : Bool :=
   st.total <= cfg.size &&
     (st.idle.isEmpty == (st.idleCount == 0)) &&
     (st.waiters.isEmpty == (st.waiterCount == 0)) &&
+    (st.waiters.isEmpty || (st.idle.isEmpty && st.total == cfg.size)) &&
     (st.life == .open || (st.waiters.isEmpty && st.idle.isEmpty))
 
 private def openOne (connectConfig : ConnectConfig)
@@ -146,13 +147,26 @@ private def beginAcquire (pool : Pool) : IO AcquireDecision :=
       match st.life with
       | .closing | .closed => pure (.error .closed)
       | .open =>
-        -- Existing tickets always have priority over a new caller.  The only
-        -- ordinary state with both waiters and spare capacity is a connection
-        -- failure being retired; its replacement is already counted in
-        -- `opening`.
-        if !st.waiters.isEmpty then
-          if pool.config.maxWaiters == 0 ||
-              st.waiterCount >= pool.config.maxWaiters then
+        -- A nonempty queue owns every slot, including replacements in
+        -- progress. Only a returning lease or a replacement can serve it.
+        match hIdle : st.idle with
+        | conn :: idle =>
+          set { st with
+            idle
+            idleCount := st.idleCount - 1
+            idleCount_eq := by
+              have exactCount := st.idleCount_eq
+              rw [hIdle, List.length_cons] at exactCount
+              omega
+            active := st.active + 1 }
+          pure (.ready conn)
+        | [] =>
+          if st.total < pool.config.size then
+            set { st with opening := st.opening + 1 }
+            pure .open
+          else if pool.config.maxWaiters == 0 then
+            pure (.error (.waitQueueFull 0))
+          else if st.waiterCount >= pool.config.maxWaiters then
             pure (.error (.waitQueueFull pool.config.maxWaiters))
           else
             let waiter : Waiter := {
@@ -163,35 +177,6 @@ private def beginAcquire (pool : Pool) : IO AcquireDecision :=
               waiterCount := st.waiterCount + 1
               nextWaiterId := waiter.id + 1 }
             pure (.wait waiter)
-        else
-          match hIdle : st.idle with
-          | conn :: idle =>
-            set { st with
-              idle
-              idleCount := st.idleCount - 1
-              idleCount_eq := by
-                have exactCount := st.idleCount_eq
-                rw [hIdle, List.length_cons] at exactCount
-                omega
-              active := st.active + 1 }
-            pure (.ready conn)
-          | [] =>
-            if st.total < pool.config.size then
-              set { st with opening := st.opening + 1 }
-              pure .open
-            else if pool.config.maxWaiters == 0 then
-              pure (.error (.waitQueueFull 0))
-            else if st.waiterCount >= pool.config.maxWaiters then
-              pure (.error (.waitQueueFull pool.config.maxWaiters))
-            else
-              let waiter : Waiter := {
-                id := st.nextWaiterId
-                completion := ← Std.CloseableChannel.new (some 1) }
-              set { st with
-                waiters := st.waiters.enqueue waiter
-                waiterCount := st.waiterCount + 1
-                nextWaiterId := waiter.id + 1 }
-              pure (.wait waiter)
 
 private def withdrawWaiter (pool : Pool) (id : Nat) : IO Bool :=
   pool.state.atomically do
@@ -250,24 +235,63 @@ private def waitForTicket (pool : Pool) (waiter : Waiter) :
     else
       awaitWaiter waiter
 
-/-! An opening attempt is itself counted in `State.total`.  Once it fails,
-queued callers are stranded only if no other active lease, opening attempt, or
-retirement can ever hand back (or replace) a connection.  Deciding and
-detaching under the same mutex transaction prevents a healthy returning lease
-from racing with an over-broad cohort failure. -/
-private def finishOpeningFailure (pool : Pool) (error : Error) : IO Unit := do
-  let stranded ← pool.state.atomically do
+/-- A direct opener owns only its own acquisition. If another producer is
+still active, keep the failed slot reserved for the queue and give those
+tickets their own opening attempt. A failed queue replacement or the loss
+of the last producer fails the remaining tickets atomically. This bounds
+retries and never leaves a FIFO queue waiting beside a vacant slot. -/
+private def finishOpeningFailure (pool : Pool) (error : Error) (forCaller : Bool) :
+    IO Bool := do
+  let (retry, stranded) ← pool.state.atomically do
     let st ← get
-    let st := { st with opening := st.opening - 1 }
-    let hasProducer := st.active + st.opening + st.retiring > 0
-    if st.life == .open && !hasProducer then
-      set { st with waiters := ∅, waiterCount := 0 }
-      pure st.waiters.toArray
+    let hasOtherProducer := st.active + st.opening + st.retiring > 1
+    if forCaller && hasOtherProducer && st.life == .open && !st.waiters.isEmpty then
+      -- Transfer this reservation directly to the replacement.
+      pure (true, #[])
     else
-      set st
-      pure #[]
+      set { st with opening := st.opening - 1, waiters := ∅, waiterCount := 0 }
+      pure (false, st.waiters.toArray)
   for waiter in stranded do
     completeWaiter waiter (.error error)
+  pure retry
+
+private def finishReplacement (pool : Pool)
+    (result : Except Error Connection) : Async Unit := do
+  match result with
+  | .error error =>
+    discard <| finishOpeningFailure pool error (forCaller := false)
+    finishCloseIfDrained pool
+  | .ok conn =>
+    let waiterOrRetire ← pool.state.atomically do
+      let st ← get
+      match st.life with
+      | .open =>
+        if let some (waiter, waiters) := st.waiters.dequeue? then
+          set { st with
+            opening := st.opening - 1
+            active := st.active + 1
+            waiters
+            waiterCount := st.waiterCount - 1 }
+          pure (some (some waiter))
+        else
+          set { st with
+            opening := st.opening - 1
+            idle := conn :: st.idle
+            idleCount := st.idleCount + 1
+            idleCount_eq := by simp [st.idleCount_eq] }
+          pure (some none)
+      | .closing | .closed =>
+        set { st with opening := st.opening - 1, retiring := st.retiring + 1 }
+        pure none
+    match waiterOrRetire with
+    | some (some waiter) =>
+      completeWaiter waiter (.ok conn)
+    | some none => pure ()
+    | none =>
+      closeOne conn
+      pool.state.atomically do
+        modify fun st => { st with retiring := st.retiring - 1 }
+      finishCloseIfDrained pool
 
 private inductive OpeningDisposition where
   | acquired
@@ -278,7 +302,11 @@ private def finishOpeningForCaller (pool : Pool)
     (result : Except Error Connection) : Async (Except Error Connection) := do
   match result with
   | .error error =>
-    finishOpeningFailure pool error
+    if ← finishOpeningFailure pool error (forCaller := true) then
+      -- The failed caller must not wait for the next network handshake.
+      discard <| Async.toIO do
+        finishReplacement pool (← openOne pool.connectConfig pool.onNotice
+          pool.config.statementCacheCapacity)
     finishCloseIfDrained pool
     pure (.error error)
   | .ok conn =>
@@ -344,44 +372,6 @@ private def beginRelease (pool : Pool) (canReuse : Bool) (conn : Connection) :
       let replace := st.life == .open
       set { st with active := st.active - 1, retiring := st.retiring + 1 }
       pure (.retire replace)
-
-private def finishReplacement (pool : Pool)
-    (result : Except Error Connection) : Async Unit := do
-  match result with
-  | .error error =>
-    finishOpeningFailure pool error
-    finishCloseIfDrained pool
-  | .ok conn =>
-    let waiterOrRetire ← pool.state.atomically do
-      let st ← get
-      match st.life with
-      | .open =>
-        if let some (waiter, waiters) := st.waiters.dequeue? then
-          set { st with
-            opening := st.opening - 1
-            active := st.active + 1
-            waiters
-            waiterCount := st.waiterCount - 1 }
-          pure (some (some waiter))
-        else
-          set { st with
-            opening := st.opening - 1
-            idle := conn :: st.idle
-            idleCount := st.idleCount + 1
-            idleCount_eq := by simp [st.idleCount_eq] }
-          pure (some none)
-      | .closing | .closed =>
-        set { st with opening := st.opening - 1, retiring := st.retiring + 1 }
-        pure none
-    match waiterOrRetire with
-    | some (some waiter) =>
-      completeWaiter waiter (.ok conn)
-    | some none => pure ()
-    | none =>
-      closeOne conn
-      pool.state.atomically do
-        modify fun st => { st with retiring := st.retiring - 1 }
-      finishCloseIfDrained pool
 
 private def release (pool : Pool) (conn : Connection) : Async Unit := do
   let canReuse ← reusable conn

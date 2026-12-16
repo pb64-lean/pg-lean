@@ -76,14 +76,14 @@ def main : IO Unit := do
   expectBytes encodeTerminate (hex "58 00 00 00 04") "terminate"
   expectBytes (encodeQuery "SELECT 1")
     (hex "51 00 00 00 0d" ++ ascii "SELECT 1" ++ hex "00") "query"
-  expectBytes (Frontend.parse "s1" "SELECT 1")
+  expectBytes (← IO.ofExcept <| Frontend.parse "s1" "SELECT 1")
     (hex "50 00 00 00 12" ++ ascii "s1" ++ hex "00" ++ ascii "SELECT 1" ++ hex "00 00 00")
     "parse"
-  expectBytes (Frontend.bind "" "s1" #[] #[some (ascii "42")] #[])
+  expectBytes (← IO.ofExcept <| Frontend.bind "" "s1" #[] #[some (ascii "42")] #[])
     (hex "42 00 00 00 14 00" ++ ascii "s1" ++ hex "00 00 00 00 01 00 00 00 02" ++
       ascii "42" ++ hex "00 00")
     "bind"
-  expectBytes (Frontend.bind "p" "s" #[1] #[none] #[1])
+  expectBytes (← IO.ofExcept <| Frontend.bind "p" "s" #[1] #[none] #[1])
     (hex "42 00 00 00 16" ++ ascii "p" ++ hex "00" ++ ascii "s" ++
       hex "00 00 01 00 01 00 01 ff ff ff ff 00 01 00 01")
     "bind null + binary"

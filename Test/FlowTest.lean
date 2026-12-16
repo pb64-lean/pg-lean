@@ -231,7 +231,7 @@ def main : IO Unit := do
   -- ── extended protocol ───────────────────────────────────────────────────
 
   runIO "extended describe statement" (connectTrust ++ #[
-    .sendExpect (.parse "s1" "SELECT $1::int4 + 1") (Frontend.parse "s1" "SELECT $1::int4 + 1"),
+    .sendExpect (.parse "s1" "SELECT $1::int4 + 1") (← IO.ofExcept <| Frontend.parse "s1" "SELECT $1::int4 + 1"),
     .send (.describeStatement "s1"),
     .sendExpect .sync Frontend.sync,
     .recv (parseComplete ++ parameterDescription #[23] ++
@@ -393,6 +393,14 @@ def main : IO Unit := do
       readyForQuery 'I'),
     .expectEvents #[.copyOutStarted ⟨false, #[0]⟩, .copyData (ascii "1\ta\n"),
       .copyData (ascii "2\tb\n"), .copyOutDone, .commandComplete "COPY 2", .ready .idle]])
+
+  -- The machine admits a trailing Sync. The connection knows whether that
+  -- Sync belongs to a later caller and retires the session in that case.
+  runIO "simple COPY IN with one queued Sync makes progress" (connectTrust ++ #[
+    .send (.simpleQuery "COPY t FROM STDIN"),
+    .send .sync,
+    .recv (copyInResponse 0 #[]),
+    .expectEvents #[.copyInStarted ⟨false, #[]⟩]])
 
   runIO "copy with pipelined op behind it is fatal" (connectTrust ++ #[
     .send (.simpleQuery "COPY t FROM STDIN"),

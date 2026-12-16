@@ -106,6 +106,7 @@ lean_assurance_test(
         "Pg.Protocol.Machine.feed_byte_accounting",
         # Progress and error recovery.
         "Pg.Protocol.Machine.step_progress",
+        "Pg.Protocol.Machine.expectedReply_simpleQuery_copyIn",
         "Pg.Protocol.Machine.expectedReply_nonempty",
         "Pg.Protocol.Machine.step_errorResponse_progress",
         "Pg.Protocol.Machine.step_terminal_errorResponse",
@@ -115,6 +116,7 @@ lean_assurance_test(
         "Pg.Protocol.Machine.readyForQuery_restores_pipeline_alignment",
         "Pg.Protocol.Machine.sync_clears_aborted",
         # Startup: the documented arrows, and no skipping the server signature.
+        "Pg.Protocol.Machine.feedWithAuthCheck_id",
         "Pg.Protocol.Machine.authStep_scram",
         "Pg.Protocol.Machine.authReach_stage_le",
         "Pg.Protocol.Machine.step_startup_order",

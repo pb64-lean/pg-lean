@@ -73,12 +73,13 @@ theorem toString_eq (iv : PgInterval) :
 
 /-! ### Parsing -/
 
-/-- Optional sign, then a decimal field. Matches `String.toInt?`. Written with
-an `if` rather than a character pattern so that proofs can rewrite it. -/
+/-- PostgreSQL marks positive components following a negative component
+with an explicit plus sign. -/
 @[expose] def intOfChars : List Char → Option Int
   | [] => none
   | c :: rest =>
     if c == '-' then (natOfDigitsFull rest).map (fun n => -Int.ofNat n)
+    else if c == '+' then (natOfDigitsFull rest).map Int.ofNat
     else (natOfDigitsFull (c :: rest)).map Int.ofNat
 
 /-- `HH:MM:SS` plus an already-parsed microsecond remainder. -/
@@ -94,7 +95,8 @@ an `if` rather than a character pattern so that proofs can rewrite it. -/
 /-- A fraction of a second: right-pad with zeros and keep six places, so `.5`
 is 500000 microseconds. -/
 @[expose] def fracMicros (frac : List Char) : Option Nat :=
-  natOfDigitsFull ((frac ++ List.replicate 6 '0').take 6)
+  if frac.all isAsciiDigit then natOfDigitsFull ((frac ++ List.replicate 6 '0').take 6)
+  else none
 
 @[expose] def timeMagnitude (orig : String) (body : List Char) : Except String Int :=
   match body.splitOn '.' with

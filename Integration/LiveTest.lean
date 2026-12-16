@@ -142,6 +142,37 @@ def copyRoundtrip (ctx : Ctx) : Async (Option String) := do
     return some s!"copy out tag {tagOut}"
   expectIs ((← linesOut.get) == rows) s!"copy out lines {← linesOut.get}"
 
+def copyRecovery (ctx : Ctx) : Async (Option String) := do
+  let conn ← connectUri ctx.url
+  try
+    discard <| ok! (← conn.exec "CREATE TEMP TABLE copy_modes (v int4)")
+    let sql := "COPY copy_modes FROM STDIN"
+    let unexpected := IO.userError "unexpected COPY callback"
+    let .error (.server fields) ← conn.query sql
+      | return some "query did not abort COPY IN"
+    unless fields.sqlState? == some "57014" do return some s!"unexpected COPY error {repr fields}"
+    let .error (.server fields) ← conn.copyOut sql (fun _ => throw unexpected)
+      | return some "copyOut did not abort COPY IN"
+    unless fields.sqlState? == some "57014" do return some s!"unexpected COPY error {repr fields}"
+    let producerRan ← IO.mkRef false
+    let producer : Async (Option ByteArray) := do
+      producerRan.set true
+      pure none
+    let .error (.rejected (.rejectedInvalid "unexpected CopyOutResponse")) ←
+        conn.copyIn "COPY (SELECT 1) TO STDOUT" producer
+      | return some "copyIn did not reject COPY OUT"
+    let .error (.server fields) ← conn.copyIn "COPY pg_temp.missing FROM STDIN" producer
+      | return some "copyIn lost missing table error"
+    if ← producerRan.get then return some "producer ran before CopyInResponse"
+    unless fields.sqlState? == some "42P01" do return some s!"unexpected COPY error {repr fields}"
+    let .error (.server fields) ← conn.copyOut "COPY pg_temp.missing TO STDOUT" (fun _ => throw unexpected)
+      | return some "copyOut lost missing table error"
+    unless fields.sqlState? == some "42P01" do return some s!"unexpected COPY error {repr fields}"
+    let rows ← ok! (← conn.query "SELECT count(*) FROM copy_modes")
+    expectIs (okEq (rows[0]!.get (α := Int) 0 0) 0) "COPY recovery left data behind"
+  finally
+    conn.close
+
 def listenNotify (ctx : Ctx) : Async (Option String) := do
   let listener ← connectUri ctx.url
   let sender ← connectUri ctx.url
@@ -227,6 +258,20 @@ def statementCacheReuse (ctx : Ctx) : Async (Option String) := do
   finally
     conn.close
 
+def statementCacheCopyOut (ctx : Ctx) : Async (Option String) := do
+  let cfg ← IO.ofExcept (ConnectConfig.parseUri ctx.url)
+  let conn ← connect cfg (statementCacheCapacity := 1)
+  try
+    for _ in [:3] do
+      let .error (.rejected (.rejectedInvalid "unexpected CopyOutResponse")) ←
+          conn.executeCached "COPY (SELECT 1) TO STDOUT"
+        | return some "expected COPY OUT to fail after draining"
+    expectCachedInt conn "SELECT 1" 1
+    let rows ← ok! (← conn.query "SELECT count(*)::int4 FROM pg_prepared_statements")
+    expectIs (okEq (rows[0]!.get (α := Int) 0 0) 1) "COPY OUT leaked a prepared statement"
+  finally
+    conn.close
+
 def statementCacheDeallocateAll (ctx : Ctx) : Async (Option String) := do
   let conn ← connectUri ctx.url
   try
@@ -307,7 +352,8 @@ def portalSuspend (ctx : Ctx) : Async (Option String) := do
 def codecParamRoundtrip (ctx : Ctx) : Async (Option String) := do
   let conn ← connectUri ctx.url
   let bad ← IO.mkRef (#[] : Array String)
-  let roundtrip (α : Type) [PgDecode α] [PgEncode α] (cast : String) (x : α) : Async Unit := do
+  let roundtrip (α : Type) [PgDecode α] [PgEncode α] [BEq α] [Repr α]
+      (cast : String) (x : α) : Async Unit := do
     let fmt := PgEncode.format α
     let bytes := PgEncode.encode x
     let record (why : String) : IO Unit := bad.modify (·.push s!"{cast}: {why}")
@@ -320,10 +366,8 @@ def codecParamRoundtrip (ctx : Ctx) : Async (Option String) := do
         match rows.get (α := α) 0 0 with
         | .error e => record s!"decode: {e}"
         | .ok y =>
-          let hx := (PgEncode.encode x).map Crypto.toHexLower
-          let hy := (PgEncode.encode y).map Crypto.toHexLower
-          unless hx == hy do
-            record s!"sent {hx.getD "-"} got back {hy.getD "-"}"
+          -- A lossy encoder can give two different values identical bytes.
+          unless x == y do record s!"sent {repr x}, got back {repr y}"
   let roundtripBinary (encoded decoded : Type) [PgEncode encoded] [PgDecode decoded]
       [BEq decoded] [Repr decoded] (cast : String) (x : encoded) (want : decoded) : Async Unit := do
     let record (why : String) : IO Unit := bad.modify (·.push s!"binary {cast}: {why}")
@@ -341,16 +385,21 @@ def codecParamRoundtrip (ctx : Ctx) : Async (Option String) := do
             record s!"got {repr got}, want {repr want}"
   roundtrip Int "int8" 9007199254740993
   roundtrip Int "int4" (-42)
+  roundtrip Int "oid" 4294967295
   roundtripBinary BinaryInt16 Int16 "int2" (binaryInt16 (-2)) (-2)
   roundtripBinary BinaryInt32 Int32 "int4" (binaryInt32 (-2)) (-2)
   roundtripBinary BinaryInt64 Int64 "int8" (binaryInt64 (-2)) (-2)
   roundtrip Float "float8" 1.5
+  roundtrip Float "float8" 1e-7
+  roundtrip Float "float8" 1.0000000000000002
+  roundtrip Float "float8" 1e20
   roundtrip Bool "bool" true
   roundtrip String "text" "héllo — 世界"
   roundtrip ByteArray "bytea" ((Crypto.ofHex? "deadbeef00ff").getD ByteArray.empty)
   roundtrip Std.Time.PlainDate "date"
     (Std.Time.PlainDate.ofEpochDay (uv (8780 + pgEpochDays)))
   roundtrip Std.Time.PlainTime "time" (Std.Time.PlainTime.ofNanoseconds (uv 47045500000000))
+  roundtrip PgTime "time" .endOfDay
   roundtrip Std.Time.PlainDateTime "timestamp" (dateTimeOfPgMicros 758966400000000)
   roundtrip Std.Time.Timestamp "timestamptz"
     (Std.Time.Timestamp.ofNanosecondsSinceUnixEpoch (uv ((pgEpochSeconds + 987) * 1000000000)))
@@ -551,6 +600,24 @@ def poolReplacesTerminatedBackend (ctx : Ctx) : Async (Option String) := do
         expectIs (newPid != oldPid) s!"replacement reused terminated pid {oldPid}"
   pool.close
   pure result
+
+def transactionConsumedError (ctx : Ctx) : Async (Option String) := do
+  let conn ← connectUri ctx.url
+  try
+    discard <| ok! (← conn.exec "CREATE TEMP TABLE tx_abort AS SELECT 1 AS v")
+    let result ← conn.withTransaction {} fun tx => do
+      discard <| ok! (← tx.exec "UPDATE tx_abort SET v = 2")
+      let .error e ← tx.query "SELECT 1/0"
+        | throw (IO.userError "expected division by zero")
+      unless e.sqlState? == some "22012" do return .error e
+      pure (.ok ())
+    let .error (.transactionAborted tags) := result
+      | return some s!"expected rollback, got {repr result}"
+    unless tags == #["ROLLBACK"] do return some s!"unexpected tags {tags}"
+    let rows ← ok! (← conn.query "SELECT v FROM tx_abort")
+    expectIs (okEq (rows[0]!.get (α := Int) 0 0) 1) "aborted UPDATE persisted"
+  finally
+    conn.close
 
 def transactionSavepointRecovery (ctx : Ctx) : Async (Option String) := do
   let pool ← match ← Pool.connectUri ctx.url { size := 1 } with
@@ -844,6 +911,7 @@ def runChecklist : Async UInt32 := do
   item ctx "extended.prepare_describe" (extendedPrepare ctx)
   item ctx "extended.portal_suspend" (portalSuspend ctx)
   item ctx "statement_cache.reuse" (statementCacheReuse ctx)
+  item ctx "statement_cache.copy_out" (statementCacheCopyOut ctx)
   item ctx "statement_cache.deallocate_all" (statementCacheDeallocateAll ctx)
   item ctx "statement_cache.ddl_reanalysis" (statementCacheDdlReanalysis ctx)
   item ctx "statement_cache.stale_in_transaction" (statementCacheStaleInTransaction ctx)
@@ -855,11 +923,13 @@ def runChecklist : Async UInt32 := do
   item ctx "unicode.identifiers_data" (unicodeRoundtrip ctx)
   item ctx "bigrow.10mb" (bigRow ctx)
   item ctx "copy.roundtrip_100k" (copyRoundtrip ctx)
+  item ctx "copy.direction_and_server_errors" (copyRecovery ctx)
   item ctx "notify.cross_connection" (listenNotify ctx)
   item ctx "cancel.pg_sleep" (cancelSleep ctx)
   item ctx "pool.parallel_four_backends" (poolParallelBackends ctx)
   item ctx "pool.replaces_terminated_backend" (poolReplacesTerminatedBackend ctx)
   item ctx "transaction.savepoint_unique_recovery" (transactionSavepointRecovery ctx)
+  item ctx "transaction.consumed_error_rollback" (transactionConsumedError ctx)
   item ctx "transaction.nonretryable_once" (transactionNonretryableOnce ctx)
   item ctx "transaction.serialization_retry" (transactionSerializationRetry ctx)
   item ctx "transaction.deadlock_40P01" (transactionDeadlock ctx)

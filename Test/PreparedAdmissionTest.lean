@@ -130,7 +130,7 @@ private def shapes : Array Shape := #[
 ]
 
 private def expectedWire (shape : @& Shape) : ByteArray :=
-  Frontend.bind "" statementName shape.paramFormats shape.params shape.resultFormats ++
+  (Frontend.bind "" statementName shape.paramFormats shape.params shape.resultFormats).toOption.get! ++
     Frontend.describePortal "" ++ Frontend.execute "" 0 ++ Frontend.sync
 
 private def appendExpectedRouting (routing : CursorQueue TaggedOp) (owner : OwnerId) :

@@ -191,6 +191,14 @@ structure DecodeState where
   messages : Array RawMessage := #[]
   deriving Inhabited
 
+/-- Deliver already framed messages before surfacing a bad header. Once
+`take` drains the prefix, feeding even an empty chunk reports the error.
+The caller can thus complete all preceding ReadyForQuery boundaries. -/
+private def invalidLength (buffered : ByteArray) (messages : Array RawMessage)
+    (tag : UInt8) (len : Nat) : Except String DecodeState :=
+  if messages.isEmpty then throw s!"invalid message length {len} (tag {tag})"
+  else pure { buffered, messages }
+
 private def parseBufferedSpec (buffered : ByteArray) (messages : Array RawMessage) :
     Except String DecodeState :=
   if buffered.size < 1 + lengthFieldSize then
@@ -202,7 +210,7 @@ private def parseBufferedSpec (buffered : ByteArray) (messages : Array RawMessag
       let tag := buffered.get! 0
       let len := len32.toNat
       if hlen : len < lengthFieldSize || len > maxMessageLength then
-        throw s!"invalid message length {len} (tag {tag})"
+        invalidLength buffered messages tag len
       else if hend : buffered.size < 1 + len then
         pure { buffered, messages }
       else
@@ -243,7 +251,7 @@ private def parseBufferedAt (bytes : ByteArray) (off : Nat)
       let tag := bytes.get! off
       let len := len32.toNat
       if hlen : len < lengthFieldSize || len > maxMessageLength then
-        throw s!"invalid message length {len} (tag {tag})"
+        invalidLength (retainedSuffix bytes off) messages tag len
       else if hend : bytes.size < off + 1 + len then
         pure { buffered := retainedSuffix bytes off, messages }
       else
@@ -344,7 +352,7 @@ private theorem parseBufferedAt_eq_spec (bytes : ByteArray) (off : Nat)
       omega)]
     rw [getUInt32?_extract_suffix bytes off 1 hoff, hget]
     simp only
-    rw [dite_eq_left hlen]
+    rw [dite_eq_left hlen, retainedSuffix_eq_extract]
     rw [get!_extract_suffix_zero bytes off (by
       simp only [lengthFieldSize] at hheader
       omega)]
@@ -406,7 +414,15 @@ def DecodeState.feed (state : DecodeState) (chunk : ByteArray) :
     Except String DecodeState :=
   parseBuffered (appendChunk state.buffered chunk) state.messages
 
-/-- Drains completed messages, keeping any partial trailing bytes buffered. -/
+/-- After draining completed messages, check the unread header before
+waiting on the socket. An incomplete frame still needs more bytes. -/
+def DecodeState.bufferedError? (state : DecodeState) : Option String :=
+  if state.buffered.isEmpty then none
+  else match parseBuffered state.buffered #[] with
+    | .error reason => some reason
+    | .ok _ => none
+
+/-- Drains completed messages, keeping the trailing bytes buffered. -/
 def DecodeState.take (state : DecodeState) : Array RawMessage × DecodeState :=
   (state.messages, { state with messages := #[] })
 
@@ -827,7 +843,11 @@ private theorem parseBufferedSpec_conservation {buffered : ByteArray}
     rfl
   | case3 =>
     intro st h
-    cases h
+    unfold invalidLength at h
+    split at h
+    · cases h
+    · cases h
+      rfl
   | case4 =>
     intro st h
     cases h
@@ -976,14 +996,18 @@ private theorem parseBufferedSpec_append (buffered : ByteArray)
       simp only [lengthFieldSize] at hsize; omega
     have hlen' : (decide (len32.toNat < lengthFieldSize) ||
         decide (len32.toNat > maxMessageLength)) = true := hlen
-    rw [parseBufferedSpec.eq_def]
-    rw [ite_eq_right (show ¬(buffered ++ b).size < 1 + lengthFieldSize by
-      rw [ByteArray.size_append]; omega)]
-    rw [getUInt32?_append_left (by omega)]
-    simp only [hget]
-    rw [dite_eq_left hlen']
-    rw [get!_append_left (show 0 < buffered.size by omega)]
-    rfl
+    by_cases hempty : messages.isEmpty
+    · rw [parseBufferedSpec.eq_def]
+      rw [ite_eq_right (show ¬(buffered ++ b).size < 1 + lengthFieldSize by
+        rw [ByteArray.size_append]; omega)]
+      rw [getUInt32?_append_left (by omega)]
+      simp only [hget]
+      rw [dite_eq_left hlen']
+      rw [get!_append_left (show 0 < buffered.size by omega)]
+      simp only [invalidLength, hempty, ↓reduceIte]
+      rfl
+    · rw [invalidLength, ite_eq_right hempty]
+      rfl
   | case4 =>
     rename_i buffered messages hsize len32 hget len hlen hend
     rfl

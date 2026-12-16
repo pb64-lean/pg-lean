@@ -49,6 +49,28 @@ def main : IO Unit := do
   -- the full RFC 7677 exchange, byte for byte
   let (c, first) := Scram.clientFirst "user" "pencil" rfcNonce
   expect (first == "n,,n=user,r=rOprNGfwEbeRWgbNEkqO") s!"client-first: {first}"
+  -- Count the initial check and one per batch, including the last partial
+  -- batch. U1 counts toward the first 32, so U33 must start a new batch.
+  for iterations in [31, 32, 33, 63, 64, 65] do
+    let challenge := Scram.renderServerFirst (rfcNonce ++ "server") "AQIDBA==" (toString iterations)
+    let count : StateM Nat Unit := modify (· + 1)
+    let (result, checks) := (Scram.clientFinalM count c challenge).run 0
+    expect (result.isOk && checks == 1 + (iterations + 31) / 32)
+      s!"PBKDF2 ran {checks} deadline checks for {iterations} iterations"
+  -- Interrupt the same derivation deterministically, independently of clock
+  -- speed. The first check runs before U1, subsequent checks run in the loop.
+  let checks ← IO.mkRef (0 : Nat)
+  let check : IO Unit := do
+    checks.modify (· + 1)
+    if (← checks.get) == 3 then throw (IO.userError "deadline")
+  let challenge := Scram.renderServerFirst (rfcNonce ++ "server") "AQIDBA==" "16777216"
+  let .error e ← (Scram.clientFinalM check c challenge).toBaseIO
+    | throw (IO.userError "large SCRAM challenge did not stop at the deadline")
+  expect (toString e == "deadline" && (← checks.get) == 3) "PBKDF2 deadline checks"
+  let .ok (checked, proof) ← Scram.clientFinalM (pure () : IO Unit) c rfcServerFirst
+    | throw (IO.userError "checked SCRAM rejected the RFC exchange")
+  expect (proof == rfcClientFinal && (Scram.verifyServerFinal checked rfcServerFinal).isOk)
+    "checked SCRAM changed the RFC proof or server signature"
   let (c, final) ← match Scram.clientFinal c rfcServerFirst with
     | .ok r => pure r
     | .error e => throw (IO.userError s!"clientFinal: {repr e}")

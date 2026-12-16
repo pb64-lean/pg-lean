@@ -40,13 +40,19 @@ private def testRead (read write : Record.TrafficKeys) : IO Unit := do
   let peer := connected write read
   let ref ← IO.mkRef state
   let payload := "last application bytes".toUTF8
-  for bytes in [ByteArray.empty, payload] do
+  let ready := authOk ++ readyForQuery 'I'
+  for bytes in [ByteArray.empty, payload, ready] do
     ref.set state
     let sent ← IO.ofExcept (Client.run peer [.send bytes, .close])
     let .ok plaintext reply true ← Pg.openTransportBytes (some ref) sent.wireBytes
       | throw (IO.userError "missed close_notify")
     expect (plaintext == (if bytes.isEmpty then none else some bytes) && reply.isEmpty &&
       (Client.receiveEOF (← ref.get)).isOk) "lost data before close_notify"
+    if bytes == ready then
+      -- Pin the coalesced case independently of the socket's segmentation.
+      let .error error ← (Pg.ensureStartupOpen (some ref)).toBaseIO
+        | throw (IO.userError "accepted ReadyForQuery coalesced with close_notify")
+      expect (toString error == toString Pg.Error.disconnected) (toString error)
   expect (!(Client.receiveEOF state).isOk) "bare TCP EOF accepted"
 
   -- A complete KeyUpdate must commit before the following invalid header.
@@ -100,9 +106,17 @@ private def readExact (socket : TCP.Socket.Client) (size : Nat) : IO ByteArray :
     bytes := bytes ++ chunk
   return bytes
 
+private def readRecord? (socket : TCP.Socket.Client) : IO (Option ByteArray) := do
+  let some first ← (Pg.selectUntil ((← IO.monoNanosNow) + 5000000000)
+      (socket.recvSelector Record.headerLength.toUInt64)).block
+    | throw (IO.userError "timed out waiting for client record or EOF")
+  let some first := first | return none
+  let header := first ++ (← readExact socket (Record.headerLength - first.size))
+  return some (header ++ (← readExact socket (Record.getUInt16 header 3).toNat))
+
 private def readRecord (socket : TCP.Socket.Client) : IO ByteArray := do
-  let header ← readExact socket Record.headerLength
-  return header ++ (← readExact socket (Record.getUInt16 header 3).toNat)
+  let some record ← readRecord? socket | throw (IO.userError "unexpected client EOF")
+  return record
 
 private def expectSilentEof (socket : TCP.Socket.Client) : IO Unit := do
   let some reply ← (Pg.selectUntil ((← IO.monoNanosNow) + 5000000000) (socket.recvSelector 1)).block
@@ -243,7 +257,7 @@ private def queuedQuery (socket : TCP.Socket.Client) (ref : IO.Ref Client.State)
     socket, tls := some ref, tlsLock := ← Std.Mutex.new (), state := ← Std.Mutex.new { machine }
     outbound := ← Std.CloseableChannel.new, notifications := ← Std.CloseableChannel.new
     background := ← IO.mkRef {}, drained := ← IO.Promise.new, closeDone := ← IO.Promise.new
-    host := "127.0.0.1", port := 0, connectTimeoutMs := 5000
+    peer := default, host := "127.0.0.1", port := 0, connectTimeoutMs := 5000
     onNotice := fun _ => pure (), cancelKey := none, statements := ← IO.mkRef { capacity := 0 } }
   let .ok (.ordinary _ completion ..) ← conn.submitBatch #[.simpleQuery "SELECT 1"]
     | throw (IO.userError "failed to queue the query")
@@ -293,6 +307,8 @@ private inductive Scenario where
   | peerFatal
   | startupClose
   | startupReject (peerClose : Bool)
+  | startupFramingError
+  | clientCertificateRequired
   | afterReadyFatal
   | finalResult
   | truncated
@@ -314,6 +330,29 @@ private def serverFlight (socket : TCP.Socket.Client) (cert : ByteArray) : IO Se
     "unexpected ClientHello on the IPv4 connection"
   IO.ofExcept (Server.feed (testServer cert) wire)
 
+/-- If TCP splits Finished, KeyUpdate and a fatal alert, the client can
+legitimately send earlier responses before it sees the alert. Decrypt every
+such record until EOF. The coalesced cases above separately require silence. -/
+private def expectPreAlertRecords (socket : TCP.Socket.Client) (initial : Server.State) :
+    IO Unit := do
+  let mut state := initial
+  let mut sawUpdate := false
+  let mut sawStartup := false
+  while let some wire ← readRecord? socket do
+    let out ← IO.ofExcept (Server.feed state wire)
+    expect (!out.state.peerClosed && !out.state.fatalClosed && out.wireBytes.isEmpty)
+      "unexpected client response to fatal alert"
+    if state.connected then
+      if out.plaintext.isEmpty then
+        expect (!sawUpdate && out.state.consecutiveKeyUpdates == 1) "unexpected TLS control record"
+        sawUpdate := true
+      else
+        expect (!initial.connected && !sawStartup &&
+          Pg.Protocol.getUInt32? out.plaintext 4 == some Pg.Protocol.protocolVersion)
+          "unexpected PostgreSQL message before fatal alert"
+        sawStartup := true
+    state := out.state
+
 /-- A PostgreSQL peer that reads exactly one TLS record at a time, so it can
 verify the client's Finished before interpreting the next encrypted record. -/
 private def serve (listener : TCP.Socket.Server) (cert : ByteArray) (scenario : Scenario) :
@@ -323,7 +362,7 @@ private def serve (listener : TCP.Socket.Server) (cert : ByteArray) (scenario : 
     let flight ← serverFlight socket cert
     if scenario == .peerFatalHandshake then
       (socket.send (← fatalFlight flight)).block
-      return ← expectSilentEof socket
+      return ← expectPreAlertRecords socket flight.state
     let suffix := if scenario == .malformed then hex "ff 03 03 00 00" else ByteArray.empty
     (socket.send (flight.wireBytes ++ suffix)).block
     let mut state := flight.state
@@ -343,12 +382,20 @@ private def serve (listener : TCP.Socket.Server) (cert : ByteArray) (scenario : 
     let startup ← IO.ofExcept next
     expect (Pg.Protocol.getUInt32? startup.plaintext 4 == some Pg.Protocol.protocolVersion)
       "missing StartupMessage"
-    if let .startupReject peerClose := scenario then
+    if scenario matches .startupReject _ | .startupFramingError | .clientCertificateRequired then
+      let peerClose := scenario == .startupReject true
       -- Whether the server also closes or withholds its alert, require
       -- exactly one decrypted client close_notify followed by TCP EOF.
-      let fatal := errorResponse "FATAL" "28000" "startup denied"
+      let response := match scenario with
+        -- Keep the valid prefix and bad header in one TLS record so the
+        -- decoder defers the error until after delivering AuthenticationOk.
+        | .startupFramingError => authOk ++ hex "44 00 00 00 03"
+        | .clientCertificateRequired =>
+          errorResponseFields #[('V', "ERROR"), ('C', "28000"),
+            ('M', "client certificate required for SSL encryption")]
+        | _ => errorResponse "FATAL" "28000" "startup denied"
       let rejection ← IO.ofExcept (Server.run startup.state
-        (if peerClose then [.send fatal, .close] else [.send fatal]))
+        (if peerClose then [.send response, .close] else [.send response]))
       (socket.send rejection.wireBytes).block
       let ack ← IO.ofExcept (Server.feed rejection.state (← readRecord socket))
       expect (ack.state.peerClosed && !ack.state.fatalClosed && ack.plaintext.isEmpty)
@@ -363,7 +410,7 @@ private def serve (listener : TCP.Socket.Server) (cert : ByteArray) (scenario : 
       if scenario == .peerFatal then
         let fatal ← IO.ofExcept (Server.run query.state [.requestKeyUpdate true, .fatalAlert 42])
         (socket.send fatal.wireBytes).block
-        return ← expectSilentEof socket
+        return ← expectPreAlertRecords socket query.state
       let response := commandComplete "SELECT 0" ++ readyForQuery 'I'
       let fatal := errorResponseFields #[('S', "localized"), ('V', "FATAL"),
         ('C', "57P01"), ('M', "shutdown")]
@@ -380,7 +427,15 @@ private def serve (listener : TCP.Socket.Server) (cert : ByteArray) (scenario : 
         else noticeResponse "NOTICE" "00000" "closing" ++ notification 7 "jobs" "done"
       IO.ofExcept (Server.sealApplication query.state (response ++ final))
     let close ← IO.ofExcept (Server.closeNotify result.state)
-    (socket.send (result.wireBytes ++ close.wireBytes)).block
+    if scenario == .afterReadyFatal then
+      -- A terminal PostgreSQL error already closes the client on its own.
+      (socket.send (result.wireBytes ++ close.wireBytes)).block
+    else
+      -- Force distinct writes, including a split close_notify header. The
+      -- reader may receive any grouping of these bytes.
+      (socket.send result.wireBytes).block
+      (socket.send (close.wireBytes.extract 0 2)).block
+      (socket.send (close.wireBytes.extract 2 close.wireBytes.size)).block
     -- Withhold TCP FIN until the peer acknowledges our close_notify.
     let ack ← IO.ofExcept (Server.feed close.state (← readRecord socket))
     expect (ack.state.closed && !ack.state.fatalClosed) "missing reciprocal close_notify"
@@ -397,15 +452,18 @@ private def testSocket (cert : ByteArray) (scenario : Scenario) : IO Unit := do
   let server ← IO.asTask (serve listener cert scenario)
   let cfg : Pg.ConnectConfig := {
     host := "127.0.0.1", port := addr.port, user := "u", connectTimeoutMs := 5000
-    sslMode := if scenario == .untrusted then .verifyCa else .require
+    sslMode := if scenario == .untrusted then .verifyCa
+      else if scenario == .clientCertificateRequired then .prefer else .require
     sslRootCert := some "Test/Fixtures/TlsCertificateVerify/rsa.pem" }
   let target ← IO.mkRef (none : Option Pg.Connection)
   let noticeDone : IO.Promise Bool ← IO.Promise.new
   let onNotice : Pg.Protocol.ErrorFields → IO Unit := fun fields => do
     let some conn ← target.swap none | throw (IO.userError "unexpected notice")
-    let done ← conn.closeDone.isResolved
+    -- The notice may be dispatched before the following TLS record arrives.
+    -- Let the reader finish the reciprocal close before reentering close.
+    let done ← (within 5000 (await conn.closeDone)).block
     let closed ← (within 1000 conn.close).block
-    noticeDone.resolve (done && closed.isSome && fields.message? == some "closing")
+    noticeDone.resolve (done.isSome && closed.isSome && fields.message? == some "closing")
     -- A throwing callback cannot change the final query result.
     throw (IO.userError "test notice exception")
   try
@@ -416,6 +474,13 @@ private def testSocket (cert : ByteArray) (scenario : Scenario) : IO Unit := do
       match scenario with
       | .startupReject _ =>
         expect (message == "fatal server error 28000: startup denied") message
+      | .startupFramingError =>
+        expect (message == toString (Pg.Error.fatal (.decode "invalid message length 3 (tag 68)")))
+          message
+      | .clientCertificateRequired =>
+        expect (message == "fatal server error 28000: client certificate required for SSL encryption")
+          message
+        expect (← listener.acceptSelector.tryFn.block).isNone "plaintext retry after startup rejection"
       | .startupClose => expect (message == toString Pg.Error.disconnected) message
       | .untrusted =>
         let leaf ← IO.ofExcept (TLS13.X509.Certificate.decode cert)
@@ -423,11 +488,21 @@ private def testSocket (cert : ByteArray) (scenario : Scenario) : IO Unit := do
         expect (message == s!"TLS certificate verification failed (unknown issuer): \
           certificate {serial} has no issuer in the presented chain or trust store") message
       | .peerFatalHandshake =>
-        expect (message == toString (Pg.tlsFailure "handshake failed" (.peerAlert 2 42))) message
+        expect (["handshake failed", "read failed"].any fun context =>
+          message == toString (Pg.tlsFailure context (.peerAlert 2 42))) message
       | .malformed => expect (message.contains "unsupported TLS content type") message
       | _ => throw e
     | .ok conn =>
       expect (← conn.alpnProtocol?.block).isNone "SSLRequest connection negotiated ALPN"
+      if scenario == .startupClose then
+        -- ReadyForQuery can be received before any part of close_notify.
+        -- In that case the background reader must finish the peer close.
+        let some () ← (within 5000 (await conn.closeDone)).block
+          | throw (IO.userError "fragmented startup close_notify did not close the connection")
+        expect (← conn.quiescentTransactionStatus?.block).isNone "closed peer remained usable"
+        let some ref := conn.tls | throw (IO.userError "expected TLS")
+        expect (Client.receiveEOF (← ref.get)).isOk "missing authenticated startup EOF"
+        return
       if scenario == .finalResult then target.set (some conn)
       unless scenario matches .finalResult | .truncated | .serverFatal | .copyInFatal |
           .afterReadyFatal | .peerFatal do
@@ -578,6 +653,20 @@ private def finishHandshake (socket : TCP.Socket.Client) (initial : Server.State
       "server did not verify client identity and CertificateVerify"
   pure state
 
+private inductive CancelClose where
+  | immediateFin
+  | serverFirst
+  | clientFirst
+  deriving BEq, Repr
+
+private def cancelCloseOrders : List CancelClose := [.immediateFin, .serverFirst, .clientFirst]
+
+private def readCancelClose (socket : TCP.Socket.Client) (state : Server.State) : IO Server.State := do
+  let close ← IO.ofExcept (Server.feed state (← readRecord socket))
+  expect (close.state.peerClosed && !close.state.fatalClosed && close.plaintext.isEmpty)
+    "missing client close_notify on cancellation"
+  return close.state
+
 private def serveDirect (listener : TCP.Socket.Server) (server : Server.State)
     (scenario : DirectCase) : IO Unit := do
   let some socket ← (Pg.selectUntil ((← IO.monoNanosNow) + 5000000000) listener.acceptSelector).block
@@ -607,15 +696,25 @@ private def serveDirect (listener : TCP.Socket.Server) (server : Server.State)
       (authOk ++ backendKeyData 17 secret ++ readyForQuery 'I'))
     (socket.send ready.wireBytes).block
     if scenario == .mutual then
-      let some cancel ← (Pg.selectUntil ((← IO.monoNanosNow) + 5000000000) listener.acceptSelector).block
-        | throw (IO.userError "missing cancellation connection")
-      try
-        let fresh ← finishHandshake cancel (← directFlight cancel server scenario)
-        let request ← IO.ofExcept (Server.feed fresh (← readRecord cancel))
-        expect (request.plaintext == Pg.Protocol.encodeCancelRequest 17 secret)
-          "expected authenticated direct CancelRequest"
-      finally
-        cancel.shutdown.block
+      for order in cancelCloseOrders do
+        let some cancel ← (Pg.selectUntil ((← IO.monoNanosNow) + 5000000000)
+            listener.acceptSelector).block
+          | throw (IO.userError "missing cancellation connection")
+        try
+          let fresh ← finishHandshake cancel (← directFlight cancel server scenario)
+          let request ← IO.ofExcept (Server.feed fresh (← readRecord cancel))
+          expect (request.plaintext == Pg.Protocol.encodeCancelRequest 17 secret)
+            "expected authenticated direct CancelRequest"
+          -- In the client-first case withhold both close_notify and TCP FIN.
+          let state ← if order == .clientFirst then readCancelClose cancel request.state
+            else pure request.state
+          let closed ← IO.ofExcept (Server.closeNotify state)
+          (cancel.send closed.wireBytes).block
+          if order == .serverFirst then
+            -- Withhold TCP FIN until the client reciprocates the TLS shutdown.
+            discard (readCancelClose cancel closed.state)
+        finally
+          cancel.shutdown.block
     let terminate ← IO.ofExcept (Server.feed ready.state (← readRecord socket))
     expect (terminate.plaintext[0]? == some 88) "expected encrypted Terminate"
     let close ← IO.ofExcept (Server.feed terminate.state (← readRecord socket))
@@ -659,7 +758,12 @@ private def testDirect (cert : ByteArray) (serverPath clientCA : System.FilePath
         expect (scenario == .encrypted || scenario == .mutual) s!"accepted {repr scenario}"
         expect ((← conn.alpnProtocol?.block) == some "postgresql") "missing ALPN"
         expect ((← conn.verifiedPeerChain?.block).isSome == verify) "unexpected verified chain"
-        if useMtls then conn.cancel.block
+        if useMtls then
+          let noDeadline := { conn with connectTimeoutMs := 0 }
+          for order in cancelCloseOrders do
+            if order == .immediateFin then conn.cancel.block else
+              let some () ← (within 5000 noDeadline.cancel).block
+                | throw (IO.userError s!"TLS cancellation stalled during {repr order} shutdown")
       finally
         conn.close.block
     | .error error =>
@@ -702,8 +806,8 @@ public def main (args : List String) : IO Unit := do
   testHandshakeFatal certs[0]!
   testFinishedBoundary certs[0]!
   for scenario in [Scenario.malformed, .untrusted, .peerFatalHandshake, .peerFatal, .startupClose,
-      .startupReject false, .startupReject true, .finalResult, .truncated, .serverFatal,
-      .copyInFatal, .afterReadyFatal] do
+      .startupReject false, .startupReject true, .startupFramingError, .clientCertificateRequired,
+      .finalResult, .truncated, .serverFatal, .copyInFatal, .afterReadyFatal] do
     testSocket certs[0]! scenario
   for scenario in [DirectCase.encrypted, .missingAlpn false, .missingAlpn true,
       .wrongAlpn "h2".toUTF8, .wrongAlpn ⟨#[0xff]⟩, .mutual, .untrusted .coalesced,

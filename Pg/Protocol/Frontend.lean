@@ -14,12 +14,28 @@ encoders (`encodeStartup`, `encodeSSLRequest`, `encodeCancelRequest`) live in
 `Message.lean` since they share the untagged framing.
 -/
 
+/-- Parse and Bind counts are unsigned two-byte fields. Validate the
+arrays before allocating a payload or narrowing any of their lengths. -/
+@[inline] def validateParseCount (oids : Array UInt32) : Except String Unit :=
+  if oids.size < UInt16.size then .ok ()
+  else .error "Parse accepts at most 65535 parameter types"
+
+@[inline] def validateBindCounts (paramFormats : Array UInt16)
+    (params : Array (Option ByteArray)) (resultFormats : Array UInt16) :
+    Except String Unit :=
+  if paramFormats.size ≥ UInt16.size then .error "Bind accepts at most 65535 parameter formats"
+  else if params.size ≥ UInt16.size then .error "Bind accepts at most 65535 parameters"
+  else if resultFormats.size ≥ UInt16.size then .error "Bind accepts at most 65535 result formats"
+  else .ok ()
+
 /-- `Parse`: named (or unnamed, `""`) prepared statement from SQL, with
 optional parameter-type OIDs (0 or absent = infer). -/
-def parse (name query : String) (paramTypeOids : Array UInt32 := #[]) : ByteArray :=
+def parse (name query : String) (paramTypeOids : Array UInt32 := #[]) :
+    Except String ByteArray := do
+  validateParseCount paramTypeOids
   let body := putCString (putCString ByteArray.empty name) query
   let body := putUInt16 body (UInt16.ofNat paramTypeOids.size)
-  frame .parse (paramTypeOids.foldl putUInt32 body)
+  return frame .parse (paramTypeOids.foldl putUInt32 body)
 
 /- Bind encoder internals. -/
 private def appendCStringBytes (out bytes : ByteArray) : ByteArray :=
@@ -78,9 +94,7 @@ private def appendBindBody (out portal statement : ByteArray)
   let out := putUInt16 out (UInt16.ofNat resultFormats.size)
   resultFormats.foldl putUInt16 out
 
-/- Exact payload size without constructing the payload.  Counts deliberately
-retain the existing `UInt16.ofNat`/`UInt32.ofNat` truncation behavior: this
-calculation controls only framing and capacity, not what the writer emits. -/
+/- Exact payload size after validating counts. -/
 private def bindBodySize (portal statement : ByteArray)
     (paramFormats : Array UInt16) (params : Array (Option ByteArray))
     (resultFormats : Array UInt16) : Nat :=
@@ -112,7 +126,7 @@ body-to-frame copy. -/
   let out := putUInt32 out (bodySize + lengthFieldSize).toUInt32
   appendBindBody out portal statement paramFormats params resultFormats
 
-private def bindCandidate (portal statement : String)
+private def bindFrameCandidate (portal statement : String)
     (paramFormats : Array UInt16 := #[])
     (params : Array (Option ByteArray) := #[])
     (resultFormats : Array UInt16 := #[]) : ByteArray :=
@@ -230,16 +244,22 @@ private theorem emptyWithCapacity_eq_empty (capacity : Nat) :
     ByteArray.emptyWithCapacity capacity = ByteArray.empty := by
   rfl
 
-private theorem bindCandidate_eq_reference (portal statement : String)
+private theorem bindFrameCandidate_eq_reference (portal statement : String)
     (paramFormats : Array UInt16) (params : Array (Option ByteArray))
     (resultFormats : Array UInt16) :
-    bindCandidate portal statement paramFormats params resultFormats =
+    bindFrameCandidate portal statement paramFormats params resultFormats =
       bindReference portal statement paramFormats params resultFormats := by
-  simp only [bindCandidate, bindBytesCandidate, bindReference,
+  simp only [bindFrameCandidate, bindBytesCandidate, bindReference,
     utf8OrEmpty_eq_toUTF8]
   rw [appendBindBody_eq_append_empty, frame_eq_header_append]
   simp only [emptyWithCapacity_eq_empty]
   rw [appendBindBody_empty_size]
+
+private def bindCandidate (portal statement : String)
+    (paramFormats : Array UInt16 := #[]) (params : Array (Option ByteArray) := #[])
+    (resultFormats : Array UInt16 := #[]) : Except String ByteArray := do
+  validateBindCounts paramFormats params resultFormats
+  return bindFrameCandidate portal statement paramFormats params resultFormats
 
 /-- `Bind`: create a portal from a prepared statement. `paramFormats` and
 `resultFormats` follow the protocol's shorthand: empty = all text, one entry =
@@ -248,8 +268,16 @@ are NULL. -/
 @[implemented_by bindCandidate]
 def bind (portal statement : String) (paramFormats : Array UInt16 := #[])
     (params : Array (Option ByteArray) := #[])
-    (resultFormats : Array UInt16 := #[]) : ByteArray :=
-  bindReference portal statement paramFormats params resultFormats
+    (resultFormats : Array UInt16 := #[]) : Except String ByteArray := do
+  validateBindCounts paramFormats params resultFormats
+  return bindReference portal statement paramFormats params resultFormats
+
+private theorem bindCandidate_eq_bind (portal statement : String)
+    (paramFormats : Array UInt16) (params : Array (Option ByteArray))
+    (resultFormats : Array UInt16) :
+    bindCandidate portal statement paramFormats params resultFormats =
+      bind portal statement paramFormats params resultFormats := by
+  simp only [bindCandidate, bind, bindFrameCandidate_eq_reference]
 
 /-- `Bind` the unnamed portal using a statement name whose UTF-8 bytes were
 cached earlier.  The final wire frame still owns a copy of the name bytes;
@@ -257,21 +285,21 @@ this entry point avoids materializing them again on each prepared execution. -/
 def bindUnnamedUtf8 {statement : String} (encoded : @& EncodedUtf8 statement)
     (paramFormats : Array UInt16 := #[])
     (params : Array (Option ByteArray) := #[])
-    (resultFormats : Array UInt16 := #[]) : ByteArray :=
-  bindBytesCandidate ByteArray.empty encoded.val paramFormats params resultFormats
+    (resultFormats : Array UInt16 := #[]) : Except String ByteArray := do
+  validateBindCounts paramFormats params resultFormats
+  return bindBytesCandidate ByteArray.empty encoded.val paramFormats params resultFormats
 
 /-- Cached statement-name bytes produce exactly the established String Bind
-frame, including Unicode, embedded NUL bytes and count truncation behavior. -/
+result, including identical errors for oversized counts. -/
 theorem bindUnnamedUtf8_eq_bind {statement : String}
     (encoded : EncodedUtf8 statement) (paramFormats : Array UInt16)
     (params : Array (Option ByteArray)) (resultFormats : Array UInt16) :
     bindUnnamedUtf8 encoded paramFormats params resultFormats =
       bind "" statement paramFormats params resultFormats := by
-  change bindBytesCandidate ByteArray.empty encoded.val paramFormats params
-      resultFormats = bindReference "" statement paramFormats params resultFormats
+  rw [← bindCandidate_eq_bind]
+  unfold bindUnnamedUtf8 bindCandidate
   rw [encoded.property]
-  rw [← bindCandidate_eq_reference]
-  simp only [bindCandidate, utf8OrEmpty_eq_toUTF8,
+  simp only [bindFrameCandidate, utf8OrEmpty_eq_toUTF8,
     String.toUTF8_eq_toByteArray, String.toByteArray_empty]
 
 def describeStatement (name : String) : ByteArray :=

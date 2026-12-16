@@ -3,7 +3,7 @@
 #
 #   scripts/pg-pool-bench.sh [17|18]
 #
-# By default this starts a disposable, plaintext/trust PostgreSQL container.
+# By default this starts a disposable loopback server with a random password.
 # Set PG_URL to benchmark an existing server instead.  The Lean driver accepts
 # these optional environment overrides:
 #
@@ -54,11 +54,12 @@ else
     echo "docker is required unless PG_URL points at an existing server" >&2
     exit 2
   }
-  docker run --rm -d --name "$NAME" -p "${PORT}:5432" \
-    -e POSTGRES_HOST_AUTH_METHOD=trust "postgres:${VERSION}" \
+  password="$(od -An -N24 -tx1 /dev/urandom | tr -d '[:space:]')"
+  POSTGRES_PASSWORD="$password" docker run --rm -d --name "$NAME" -p "127.0.0.1:${PORT}:5432" \
+    -e POSTGRES_PASSWORD "postgres:${VERSION}" \
     -c max_connections=200 >/dev/null
   STARTED_CONTAINER=1
-  URL="postgres://postgres@localhost:${PORT}/postgres"
+  URL="postgres://postgres:${password}@127.0.0.1:${PORT}/postgres"
 
   for _ in $(seq 1 120); do
     if docker exec "$NAME" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; then

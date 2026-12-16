@@ -84,9 +84,13 @@ socket or occupies a worker while waiting for its reply.
 
 `ConnectConfig.connectTimeoutMs` defaults to 15 seconds. One monotonic
 deadline covers address resolution, connection attempts (including fallback),
-TLS negotiation, startup, authentication and cleanup. Cancellation uses the
-same budget on a fresh socket. Set it to `0` to disable this timeout. Timed
-reads unregister their receive selector. A stalled connect or write triggers
+TLS negotiation, startup, authentication (including periodic checks during
+SCRAM key derivation) and cleanup. Cancellation uses the same budget on a
+fresh socket to the original peer IP and port. On plaintext it waits for TCP
+EOF. On TLS it sends `close_notify` after the request and waits for the peer's
+`close_notify`.
+Set the timeout to `0` to disable it. Timed reads unregister their receive
+selector. A stalled connect or write triggers
 socket shutdown and the client waits for the native operation to finish.
 
 The optional `onNotice` callback runs asynchronously in wire order, one notice
@@ -150,6 +154,10 @@ is already leased. Nested transactions become scoped savepoints.
 back to and releasing its internally named savepoint, so the caller can inspect
 `error.sqlState?` and continue the outer transaction. Transaction failures
 distinguish action, cleanup, connection-loss, and unknown-outcome COMMIT errors.
+Success requires an idle session and exactly one `COMMIT` tag. If a callback
+consumes a server error and PostgreSQL rolls the transaction back, the result
+is `.transactionAborted #["ROLLBACK"]` even if the connection drops between
+the `ROLLBACK` tag and `ReadyForQuery`.
 
 `Pool.withTransactionRetry` retries the entire callback outside the lease for
 serialization failures, deadlocks, selected resource/operator SQLSTATEs, and
@@ -199,9 +207,10 @@ bazel run //Cmd:pg_lean -- -e -b postgres://postgres@localhost/postgres \
 - **All six libpq `sslmode` values** are active. `verify-ca` validates the
   X.509 path and validity window. `verify-full` also requires a matching
   subject alternative name (SAN). A Common Name alone never suffices.
-  With SSLRequest, `prefer` accepts plaintext on PostgreSQL's `N` response.
-  Only the standard English pg_hba transport-mismatch FATAL allows `allow`
-  or `prefer` to retry on a fresh socket.
+  With SSLRequest, `prefer` accepts plaintext only on PostgreSQL's `N`
+  response. A startup error over TLS never triggers a plaintext retry.
+  In `allow` mode, a standard English pg_hba transport-mismatch FATAL on
+  plaintext allows a fresh TLS attempt.
 - **Trust roots** come from `sslrootcert`, then `PGSSLROOTCERT`, then
   `~/.postgresql/root.crt`. Explicit PEM bundles are parsed strictly.
   For `sslmode=verify-full&sslrootcert=system`, a nonempty `SSL_CERT_FILE`
@@ -238,6 +247,9 @@ bazel run //Cmd:pg_lean -- -e -b postgres://postgres@localhost/postgres \
   skip-until-Sync recovery cannot cross an owner boundary
   (`taggedStep_error_stays_in_batch`). Generic `run` rejects ambiguous
   multi-boundary, mixed extended/simple-query, and protocol-control batches.
+  If a bad frame follows `ReadyForQuery`, the completed reply is delivered.
+  The framing error fails the remaining calls or, if none are pending, the
+  next submission. The connection is then unavailable for reuse.
 - **Fixed-size connection pooling**: eager all-or-nothing startup, exclusive
   callback-scoped leases, exact FIFO/bounded waiting with acquisition timeouts,
   graceful idempotent close, transaction rollback on return, dead-session
@@ -249,11 +261,21 @@ bazel run //Cmd:pg_lean -- -e -b postgres://postgres@localhost/postgres \
   CancelRequest (3.0 4-byte and 3.2 variable-length keys), with a fresh TLS
   handshake using the original negotiation, verification policy and resolved
   client credential paths when the original connection used TLS.
-- **Codecs** (text + binary): bool, int2/4/8, float4/8, text/varchar/bpchar,
+  Use `copyIn` for `FROM STDIN` and `copyOut` for `TO STDOUT`. An unexpected
+  direction fails the operation. For unexpected simple-query input the
+  reader sends `CopyFail` and allows one second to regain `ReadyForQuery`.
+  If another request is already queued, the reader retires the session
+  immediately because PostgreSQL can ignore that request during COPY IN.
+- `Frontend.parse`, `Frontend.bind` and `Frontend.bindUnnamedUtf8` return
+  `Except String ByteArray`. Parameter, type and format counts above 65,535
+  are rejected before submission.
+- **Codecs** (text + binary): bool, int2/4/8, unsigned oid, float4/8, text/varchar/bpchar,
   bytea, uuid, json/jsonb, date/time/timestamp/timestamptz on `Std.Time`
   (PG↔Unix epoch handled), `PgNumeric` (lossless base-10000), `PgInterval`
   (months/days/micros), 1-D arrays with NULLs (`renderArrayText` sends one as
-  a text parameter).
+  a text parameter). For `time`, use `PgTime` to distinguish `.endOfDay`
+  (`24:00:00`) from `.time PlainTime.midnight`. The `PlainTime` decoder reports
+  an error at `24:00:00` because its hours range from 0 to 23.
 - **Errors**: full §53.8 field set with accessors (SQLSTATE, constraint,
   table, position, ...); statement errors are values, connection-fatal
   errors are typed separately.
@@ -356,6 +378,11 @@ section docstring states its scope.
   own trailing Sync (never a later owner's), and
   `taggedStep_error_keeps_simpleQuery` that a lone simple query drops nothing
   at all.
+- **Prepared statement lifetime** (`Pg/StatementCache.lean`) — `plan_users`
+  and `settle_users` track outstanding users of each name. `plan_close_idle`
+  requires zero users even for a deferred Close. `settle_shared_no_close`
+  proves that settling one of several users cannot let the next plan close
+  their shared statement.
 - **Startup ordering** — `AuthStep`/`AuthReach` are PostgreSQL's documented
   authentication sequences; `step_startup_order` and `runSteps_startup_order`
   prove the machine refines them, `authStep_stage_le` that the exchange never
@@ -405,8 +432,8 @@ section docstring states its scope.
 - **Codecs** (`Pg/Types/Codec.lean`) — text and binary integer roundtrips and
   `PgInterval.fromBinary_toBinary`; `PgNumeric.fromBinary_toBinary` — **binary
   `numeric` is lossless**: sign, weight, display scale and every base-10000
-  digit are recovered exactly, under the wire's own limits (the three header
-  counts are `int16` fields, digits are below 10000), with
+  digit are recovered exactly for unsigned 16-bit digit counts (0–65,535),
+  signed 16-bit weights, scales from 0 to 32,767 and digits below 10,000, with
   `fromBinary_toBinary_special` for NaN/±Infinity; and the temporal text
   codecs — `parseDate_renderDate` (a rendered AD date parses back to the same
   `PlainDate`), `parseTimeNanos_renderTimeNanos` (a rendered time-of-day parses
@@ -446,10 +473,10 @@ section docstring states its scope.
   succeeds", which core does not have for a `match`-shaped function
   (`mapM_ok_of_pure`, via `funext` into `Array.mapM_pure`).
 
-  Two gaps are deliberate. **Floats are excluded**: `toString`/`parseFloat` is
-  not an unconditional IEEE-754 roundtrip, and stating the true law needs
-  real-arithmetic support this repository does not have (core + Std only). And
-  the temporal laws stop where `Std.Time` begins: `PlainTime.ofNanoseconds` and
+  Float text encoding uses up to 17 significant digits for binary64 values.
+  Tests check exact bits across the finite range and compare values returned
+  by PostgreSQL. The proofs do not cover floating-point rounding.
+  The temporal laws stop where `Std.Time` begins. `PlainTime.ofNanoseconds` and
   the `Timestamp` epoch conversions are not reasoned about (`Std.Time` ships no
   lemmas and does not expose its definitions), so the laws cover the text
   codecs pg-lean actually owns.

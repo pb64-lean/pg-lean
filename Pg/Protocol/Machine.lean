@@ -388,6 +388,19 @@ private def authName : AuthRequest → String
 private def quiet (s : State) : State × Array Event × ByteArray :=
   (s, #[], ByteArray.empty)
 
+/-- Share the SASL continuation between the pure machine and the startup
+driver. Only the latter needs a deadline check during key derivation. -/
+private def stepScramM {m : Type → Type} [Monad m] (check : m Unit)
+    (s : State) (client : Sasl.Scram.Client) (data : ByteArray) :
+    m (Except PgError (State × Array Event × ByteArray)) := do
+  let some serverFirst := String.fromUTF8? data
+    | return .error (.protocol "SASL server-first is not UTF-8")
+  match ← Sasl.Scram.clientFinalM check client serverFirst with
+  | .ok (client, final) =>
+    return .ok ({ s with phase := .startup (.scram client) }, #[],
+      Frontend.saslResponse final.toUTF8)
+  | .error e => return .error (.authFailed s!"SCRAM: {repr e}")
+
 private def stepStartup (s : State) (auth : AuthState) (m : BackendMsg) :
     Except PgError (State × Array Event × ByteArray) :=
   match m with
@@ -434,14 +447,7 @@ private def stepStartup (s : State) (auth : AuthState) (m : BackendMsg) :
                 negotiatedSaslMechanism := some binding.mechanism
               }, #[], Frontend.saslInitialResponse binding.mechanism firstMsg.toUTF8)
       | .saslContinue data, .scram client =>
-        match String.fromUTF8? data with
-        | none => throw (.protocol "SASL server-first is not UTF-8")
-        | some serverFirst =>
-          match Sasl.Scram.clientFinal client serverFirst with
-          | .ok (client, final) =>
-            pure ({ s with phase := .startup (.scram client) }, #[],
-              Frontend.saslResponse final.toUTF8)
-          | .error e => throw (.authFailed s!"SCRAM: {repr e}")
+        Id.run (stepScramM (pure ()) s client data)
       | .saslFinal data, .scram client =>
         match String.fromUTF8? data with
         | none => throw (.protocol "SASL server-final is not UTF-8")
@@ -645,9 +651,8 @@ def stepRunning (s : State) (pipe : Pipeline) (m : BackendMsg) :
     | none => throw (.protocol "unsolicited CopyInResponse")
     | some op =>
       if (op.kind == .execute || op.kind == .simpleQuery) && op.progress == .start then
-        -- Frontend messages already pipelined behind this op would be consumed
-        -- as COPY data by the backend — unrecoverable (a trailing Sync is
-        -- harmless).
+        -- PostgreSQL ignores Sync during COPY IN. The connection retires
+        -- the session if that Sync belongs to a later caller.
         if pipe.queued.all (· == OpKind.sync) && pipe.queued.size ≤ 1 then
           let info : CopyInfo := { binary := overall == 1, columnFormats := formats }
           pure (progressTo s pipe op (.copyIn info false) (.copyInStarted info))
@@ -713,6 +718,15 @@ def step (s : State) (msg : RawMessage) : Except PgError (State × Array Event �
         | .startup auth => stepStartup s auth m
         | .running pipe => stepRunning s pipe m
         | .closed => throw (.protocol "unreachable")
+
+/-- Startup with an interruptible SCRAM derivation. All other messages
+follow the ordinary machine step, including out-of-sequence challenges. -/
+private def stepWithAuthCheck {m : Type → Type} [Monad m] (check : m Unit)
+    (s : State) (msg : RawMessage) : m (Except PgError (State × Array Event × ByteArray)) := do
+  if let .startup (.scram client) := s.phase then
+    if let .ok (.auth (.saslContinue data)) := Backend.decode msg then
+      return ← stepScramM check s client data
+  return step s msg
 
 /-- Decode and advance the running pipeline for one retained DataRow in the
 private array runner.  This mirrors the public `stepSpans` DataRow arm, whose
@@ -851,6 +865,60 @@ def feed (s : State) (chunk : ByteArray) : Except PgError (State × Array Event 
     let (msgs, decode) := fed.take
     runSteps { s with decode } msgs.toList #[] ByteArray.empty
 
+private def runStepsWithAuthCheck {m : Type → Type} [Monad m] (check : m Unit)
+    (s : State) (msgs : List RawMessage) (events : Array Event) (out : ByteArray) :
+    m (Except PgError (State × Array Event × ByteArray)) := do
+  match msgs with
+  | [] => return .ok (s, events, out)
+  | msg :: rest =>
+    match ← stepWithAuthCheck check s msg with
+    | .error e => return .error e
+    | .ok (s', evs, bytes) =>
+      let out := if bytes.isEmpty then out else if out.isEmpty then bytes else out ++ bytes
+      runStepsWithAuthCheck check s' rest (events ++ evs) out
+
+/-- Startup feed with a caller-supplied deadline check. Reconsider the
+authentication phase after each frame, including coalesced challenges. -/
+def feedWithAuthCheck {m : Type → Type} [Monad m] (s : State) (chunk : ByteArray)
+    (check : m Unit) : m (Except PgError (State × Array Event × ByteArray)) :=
+  match s.decode.feed chunk with
+  | .error e => pure (.error (.decode e))
+  | .ok fed =>
+    let (msgs, decode) := fed.take
+    runStepsWithAuthCheck check { s with decode } msgs.toList #[] ByteArray.empty
+
+private theorem stepWithAuthCheck_id (s : State) (msg : RawMessage) :
+    stepWithAuthCheck (m := Id) (pure ()) s msg = step s msg := by
+  simp only [stepWithAuthCheck, pure]
+  split
+  · split
+    · rename_i client hphase _ data hmsg
+      simp only [step, hphase, hmsg, Bool.false_eq_true, ite_false]
+      delta stepStartup
+      simp [Id.run]
+      rfl
+    · rfl
+  · rfl
+
+private theorem runStepsWithAuthCheck_id (s : State) (msgs : List RawMessage)
+    (evs : Array Event) (out : ByteArray) :
+    runStepsWithAuthCheck (m := Id) (pure ()) s msgs evs out = runSteps s msgs evs out := by
+  induction msgs generalizing s evs out with
+  | nil => rfl
+  | cons msg rest ih =>
+    simp only [runStepsWithAuthCheck, bind, stepWithAuthCheck_id, runSteps]
+    split
+    · rfl
+    · apply ih
+
+/-- Without interruption, the startup driver reduces to the verified machine. -/
+theorem feedWithAuthCheck_id (s : State) (chunk : ByteArray) :
+    feedWithAuthCheck (m := Id) s chunk () = feed s chunk := by
+  unfold feedWithAuthCheck feed
+  split
+  · rfl
+  · exact runStepsWithAuthCheck_id _ _ _ _
+
 /-- On a failing frame, return events from preceding steps so the shell
 can retire calls that completed before the failure in the same read.
 A poisoned connection still yields no resumable state or outgoing bytes. -/
@@ -889,9 +957,14 @@ private def submitIdle (s : State) (pipe : Pipeline) (req : Request) :
   else
     match req with
     | .simpleQuery sql => pure (withPipe s (enqueue pipe .simpleQuery), encodeQuery sql)
-    | .parse name sql oids => pure (withPipe s (enqueue pipe .parse), Frontend.parse name sql oids)
+    | .parse name sql oids =>
+      match Frontend.parse name sql oids with
+      | .error why => throw (.rejectedInvalid why)
+      | .ok bytes => pure (withPipe s (enqueue pipe .parse), bytes)
     | .bind portal stmt pf ps rf =>
-      pure (withPipe s (enqueue pipe .bind), Frontend.bind portal stmt pf ps rf)
+      match Frontend.bind portal stmt pf ps rf with
+      | .error why => throw (.rejectedInvalid why)
+      | .ok bytes => pure (withPipe s (enqueue pipe .bind), bytes)
     | .describeStatement name =>
       pure (withPipe s (enqueue pipe .describeStatement), Frontend.describeStatement name)
     | .describePortal name =>
@@ -1006,29 +1079,33 @@ updates, and the four per-request `Except (State × ByteArray)` results. -/
     (s : State) (pipe : Pipeline) (encoded : @& Frontend.EncodedUtf8 statement)
     (paramFormats : Array UInt16) (params : Array (Option ByteArray))
     (resultFormats : Array UInt16) : Except PgError (State × ByteArray) :=
-  let pipe := enqueue pipe .bind
-  let pipe := enqueue pipe .describePortal
-  let pipe := enqueue pipe .execute
-  let pipe := enqueue pipe .sync
-  let out := Frontend.bindUnnamedUtf8 encoded paramFormats params resultFormats
-  let out := out ++ Frontend.describePortal ""
-  let out := out ++ Frontend.execute "" 0
-  let out := out ++ Frontend.sync
-  pure (withPipe s pipe, out)
+  match Frontend.bindUnnamedUtf8 encoded paramFormats params resultFormats with
+  | .error why => .error (.rejectedInvalid why)
+  | .ok out =>
+    let pipe := enqueue pipe .bind
+    let pipe := enqueue pipe .describePortal
+    let pipe := enqueue pipe .execute
+    let pipe := enqueue pipe .sync
+    let out := out ++ Frontend.describePortal ""
+    let out := out ++ Frontend.execute "" 0
+    let out := out ++ Frontend.sync
+    pure (withPipe s pipe, out)
 
 @[inline] private def submitPreparedBatch
     (s : State) (pipe : Pipeline) (statement : String)
     (paramFormats : Array UInt16) (params : Array (Option ByteArray))
     (resultFormats : Array UInt16) : Except PgError (State × ByteArray) :=
-  let pipe := enqueue pipe .bind
-  let pipe := enqueue pipe .describePortal
-  let pipe := enqueue pipe .execute
-  let pipe := enqueue pipe .sync
-  let out := Frontend.bind "" statement paramFormats params resultFormats
-  let out := out ++ Frontend.describePortal ""
-  let out := out ++ Frontend.execute "" 0
-  let out := out ++ Frontend.sync
-  pure (withPipe s pipe, out)
+  match Frontend.bind "" statement paramFormats params resultFormats with
+  | .error why => .error (.rejectedInvalid why)
+  | .ok out =>
+    let pipe := enqueue pipe .bind
+    let pipe := enqueue pipe .describePortal
+    let pipe := enqueue pipe .execute
+    let pipe := enqueue pipe .sync
+    let out := out ++ Frontend.describePortal ""
+    let out := out ++ Frontend.execute "" 0
+    let out := out ++ Frontend.sync
+    pure (withPipe s pipe, out)
 
 /-- The exact logical request batch used to prove unnamed prepared execution.
 The specialized executor never evaluates this helper. -/
@@ -1162,8 +1239,9 @@ private theorem submit_bind_of_admitted
       ∀ info, op.progress ≠ .copyIn info false) :
     submit { s with phase := .running pipe }
         (.bind "" statement paramFormats params resultFormats) =
-      .ok (withPipe s (enqueue pipe .bind),
-        Frontend.bind "" statement paramFormats params resultFormats) := by
+      match Frontend.bind "" statement paramFormats params resultFormats with
+      | .error why => .error (.rejectedInvalid why)
+      | .ok bytes => .ok (withPipe s (enqueue pipe .bind), bytes) := by
   rw [submit_eq_submitIdle_of_admitted s pipe _ hcopy]
   unfold submitIdle
   rw [haborted]
@@ -1254,40 +1332,43 @@ private theorem submitPreparedBatch_eq_submitArray
   simp only [submitList]
   rw [submit_bind_of_admitted s pipe statement paramFormats params resultFormats
     haborted hcopy]
-  change submitPreparedBatch s pipe statement paramFormats params resultFormats =
-    match submit { s with phase := .running pipe1 } (.describePortal "") with
-    | .error e => .error e
-    | .ok (s', bytes) =>
-      match submit s' (.execute "" 0) with
+  cases hbind : Frontend.bind "" statement paramFormats params resultFormats with
+  | error why => simp [submitPreparedBatch, hbind]
+  | ok bindBytes =>
+    change submitPreparedBatch s pipe statement paramFormats params resultFormats =
+      match submit { s with phase := .running pipe1 } (.describePortal "") with
+      | .error e => .error e
+      | .ok (s', bytes) =>
+        match submit s' (.execute "" 0) with
+        | .error e => .error e
+        | .ok (s', bytes') =>
+          match submit s' .sync with
+          | .error e => .error e
+          | .ok (s', bytes'') =>
+            pure (s', ((ByteArray.empty ++
+              bindBytes) ++ bytes) ++
+              bytes' ++ bytes'')
+    rw [submit_describePortal_of_admitted s pipe1 haborted1 hcopy1]
+    change submitPreparedBatch s pipe statement paramFormats params resultFormats =
+      match submit { s with phase := .running pipe2 } (.execute "" 0) with
       | .error e => .error e
       | .ok (s', bytes') =>
         match submit s' .sync with
         | .error e => .error e
         | .ok (s', bytes'') =>
           pure (s', ((ByteArray.empty ++
-            Frontend.bind "" statement paramFormats params resultFormats) ++ bytes) ++
-            bytes' ++ bytes'')
-  rw [submit_describePortal_of_admitted s pipe1 haborted1 hcopy1]
-  change submitPreparedBatch s pipe statement paramFormats params resultFormats =
-    match submit { s with phase := .running pipe2 } (.execute "" 0) with
-    | .error e => .error e
-    | .ok (s', bytes') =>
-      match submit s' .sync with
+            bindBytes) ++
+            Frontend.describePortal "") ++ bytes' ++ bytes'')
+    rw [submit_execute_of_admitted s pipe2 haborted2 hcopy2]
+    change submitPreparedBatch s pipe statement paramFormats params resultFormats =
+      match submit { s with phase := .running pipe3 } .sync with
       | .error e => .error e
       | .ok (s', bytes'') =>
-        pure (s', ((ByteArray.empty ++
-          Frontend.bind "" statement paramFormats params resultFormats) ++
-          Frontend.describePortal "") ++ bytes' ++ bytes'')
-  rw [submit_execute_of_admitted s pipe2 haborted2 hcopy2]
-  change submitPreparedBatch s pipe statement paramFormats params resultFormats =
-    match submit { s with phase := .running pipe3 } .sync with
-    | .error e => .error e
-    | .ok (s', bytes'') =>
-      pure (s', (((ByteArray.empty ++
-        Frontend.bind "" statement paramFormats params resultFormats) ++
-        Frontend.describePortal "") ++ Frontend.execute "" 0) ++ bytes'')
-  rw [submit_sync_of_admitted s pipe3 haborted3 hcopy3]
-  simp [submitPreparedBatch, pipe1, pipe2, pipe3]
+        pure (s', (((ByteArray.empty ++
+          bindBytes) ++
+          Frontend.describePortal "") ++ Frontend.execute "" 0) ++ bytes'')
+    rw [submit_sync_of_admitted s pipe3 haborted3 hcopy3]
+    simp [submitPreparedBatch, hbind, pipe1, pipe2, pipe3]
 
 private theorem submitUnnamedPreparedCandidate_eq_submitArray
     (s : State) (statement : String) (paramFormats : Array UInt16)
@@ -1682,68 +1763,17 @@ private theorem submitIdle_wf {s : State} {pipe : Pipeline} {req : Request}
   | case3 habt hne =>
     intro s' out h
     cases h
-  | case4 hnab sql =>
-    intro s' out h
-    cases h
-    show Pipeline.WellFormed (enqueue _ _)
-    exact enqueue_wf ⟨h1, h2, h3⟩ (by simpa using hnab) hnocopy _
-  | case5 hnab name sql oids =>
-    intro s' out h
-    cases h
-    show Pipeline.WellFormed (enqueue _ _)
-    exact enqueue_wf ⟨h1, h2, h3⟩ (by simpa using hnab) hnocopy _
-  | case6 hnab portal stmt pf ps rf =>
-    intro s' out h
-    cases h
-    show Pipeline.WellFormed (enqueue _ _)
-    exact enqueue_wf ⟨h1, h2, h3⟩ (by simpa using hnab) hnocopy _
-  | case7 hnab name =>
-    intro s' out h
-    cases h
-    show Pipeline.WellFormed (enqueue _ _)
-    exact enqueue_wf ⟨h1, h2, h3⟩ (by simpa using hnab) hnocopy _
-  | case8 hnab name =>
-    intro s' out h
-    cases h
-    show Pipeline.WellFormed (enqueue _ _)
-    exact enqueue_wf ⟨h1, h2, h3⟩ (by simpa using hnab) hnocopy _
-  | case9 hnab portal maxRows =>
-    intro s' out h
-    cases h
-    show Pipeline.WellFormed (enqueue _ _)
-    exact enqueue_wf ⟨h1, h2, h3⟩ (by simpa using hnab) hnocopy _
-  | case10 hnab name =>
-    intro s' out h
-    cases h
-    show Pipeline.WellFormed (enqueue _ _)
-    exact enqueue_wf ⟨h1, h2, h3⟩ (by simpa using hnab) hnocopy _
-  | case11 hnab name =>
-    intro s' out h
-    cases h
-    show Pipeline.WellFormed (enqueue _ _)
-    exact enqueue_wf ⟨h1, h2, h3⟩ (by simpa using hnab) hnocopy _
-  | case12 hnab =>
+  | case14 hnab =>
     intro s' out h
     cases h
     exact wf_of_phase_running hphase ⟨h1, h2, h3⟩
-  | case13 hnab =>
-    intro s' out h
-    cases h
-    show Pipeline.WellFormed (enqueue _ _)
-    exact enqueue_wf ⟨h1, h2, h3⟩ (by simpa using hnab) hnocopy _
-  | case14 hnab data =>
-    intro s' out h
-    cases h
-  | case15 hnab =>
-    intro s' out h
-    cases h
-  | case16 hnab reason =>
-    intro s' out h
-    cases h
-  | case17 hnab =>
+  | case19 hnab =>
     intro s' out h
     cases h
     exact True.intro
+  | _ =>
+    intro s' out h
+    cases h <;> exact enqueue_wf ⟨h1, h2, h3⟩ (by simp_all) hnocopy _
 
 private theorem submitRunning_wf {s : State} {pipe : Pipeline} {req : Request}
     (hphase : s.phase = .running pipe) (hwf : pipe.WellFormed) :
@@ -2121,26 +2151,28 @@ private theorem startup_parts {s : State} {auth : AuthState}
   rw [hphase] at hwf
   exact hwf
 
+private theorem stepScram_phase {s : State} {client : Sasl.Scram.Client} {data : ByteArray}
+    {s' : State} {evs : Array Event} {out : ByteArray}
+    (h : Id.run (stepScramM (pure ()) s client data) = .ok (s', evs, out)) :
+    ∃ client', s' = { s with phase := .startup (.scram client') } := by
+  simp only [stepScramM, Id.run, bind, pure] at h
+  split at h <;> try contradiction
+  split at h <;> cases h
+  exact ⟨_, rfl⟩
+
 private theorem stepStartup_wf {s : State} {auth : AuthState} {m : BackendMsg}
     (hphase : s.phase = .startup auth) (hwf : s.WellFormed) :
     ∀ {s' : State} {evs : Array Event} {out : ByteArray},
       stepStartup s auth m = .ok (s', evs, out) → s'.WellFormed := by
-  fun_cases stepStartup s auth m <;> intro s' evs out h <;> cases h
-  case case2 => exact ⟨(startup_parts hphase hwf).1, True.intro⟩
-  case case3 => exact ⟨(startup_parts hphase hwf).1, True.intro⟩
-  case case4 => exact ⟨(startup_parts hphase hwf).1, True.intro⟩
-  case case5 => exact ⟨(startup_parts hphase hwf).1, True.intro⟩
-  case case8 => exact ⟨(startup_parts hphase hwf).1, True.intro⟩
-  case case10 => exact ⟨(startup_parts hphase hwf).1, True.intro⟩
-  case case14 => exact ⟨(startup_parts hphase hwf).1, rfl⟩
-  case case16 => exact ⟨(startup_parts hphase hwf).1, (startup_parts hphase hwf).2⟩
-  case case19 => exact ⟨(startup_parts hphase hwf).1, True.intro⟩
-  case case28 => exact hwf
-  case case30 => exact hwf
-  case case31 => exact hwf
-  case case32 => exact hwf
-  case case33 => exact hwf
-  case case36 => exact emptyPipeline_wf
+  fun_cases stepStartup s auth m <;> intro s' evs out h
+  case case15 =>
+    obtain ⟨_, rfl⟩ := stepScram_phase h
+    exact ⟨(startup_parts hphase hwf).1, (startup_parts hphase hwf).2⟩
+  all_goals cases h <;> first
+    | exact ⟨(startup_parts hphase hwf).1, True.intro⟩
+    | exact ⟨(startup_parts hphase hwf).1, rfl⟩
+    | exact hwf
+    | exact emptyPipeline_wf
 
 /-- `step` preserves well-formedness on every accepted backend message. -/
 theorem step_wellFormed {s : State} {msg : RawMessage} {s' : State}
@@ -2213,7 +2245,9 @@ private theorem stepStartup_decode {s : State} {auth : AuthState} {m : BackendMs
     {s' : State} {evs : Array Event} {out : ByteArray}
     (h : stepStartup s auth m = .ok (s', evs, out)) : s'.decode = s.decode := by
   revert h
-  fun_cases stepStartup s auth m <;> intro h <;> cases h <;> rfl
+  fun_cases stepStartup s auth m <;> intro h
+  case case15 => obtain ⟨_, rfl⟩ := stepScram_phase h; rfl
+  all_goals cases h <;> rfl
 
 private theorem stepRunning_decode {s : State} {pipe : Pipeline} {m : BackendMsg}
     {s' : State} {evs : Array Event} {out : ByteArray}
@@ -2436,6 +2470,13 @@ def ExpectedReply (pipe : Pipeline) (op : CurrentOp) (m : BackendMsg) : Prop :=
   | _, .copyOut _, .copyData _ => True
   | _, .copyOut _, .copyDone => True
   | _, _, _ => False
+
+/-- Pin the queue condition itself. A simple-query COPY IN with one trailing
+Sync is an expected reply even when the connection must retire the session. -/
+theorem expectedReply_simpleQuery_copyIn (pipe : Pipeline) (overall : UInt8)
+    (formats : Array UInt16) :
+    ExpectedReply pipe { kind := .simpleQuery } (.copyInResponse overall formats) ↔
+      (pipe.queued.all (· == OpKind.sync) && pipe.queued.size ≤ 1) = true := Iff.rfl
 
 /-- **Progress**: an expected reply for the head op always steps successfully. -/
 theorem step_progress {s : State} {pipe : Pipeline} {op : CurrentOp}
@@ -3554,27 +3595,17 @@ private theorem submitIdle_fifo {s : State} {pipe : Pipeline} {req : Request}
   | case3 habt hne =>
     intro s' out h
     cases h
-  | case12 hnab =>
+  | case14 hnab =>
     intro s' out h
     cases h
     exact Or.inl ⟨pipe, hph, Or.inl rfl⟩
-  | case14 hnab data =>
-    intro s' out h
-    cases h
-  | case15 hnab =>
-    intro s' out h
-    cases h
-  | case16 hnab reason =>
-    intro s' out h
-    cases h
-  | case17 hnab =>
+  | case19 hnab =>
     intro s' out h
     cases h
     exact Or.inr rfl
   | _ =>
     intro s' out h
-    cases h
-    exact Or.inl ⟨_, rfl, Or.inr ⟨_, enqueue_pending hwf _⟩⟩
+    cases h <;> exact Or.inl ⟨_, rfl, Or.inr ⟨_, enqueue_pending hwf _⟩⟩
 
 private theorem submitRunning_fifo {s : State} {pipe : Pipeline} {req : Request}
     (hph : s.phase = .running pipe) (hwf : pipe.WellFormed) :
@@ -3800,13 +3831,15 @@ private theorem stepStartup_order {s : State} {auth : AuthState} {m : BackendMsg
       stepStartup s auth m = .ok (s', evs, out) →
       (∃ auth', s'.phase = .startup auth' ∧ AuthStep auth auth') ∨
         (auth = .awaitingReady ∧ s'.phase = .running {}) := by
-  fun_cases stepStartup s auth m <;> intro s' evs out h <;> cases h <;>
-    first
+  fun_cases stepStartup s auth m <;> intro s' evs out h
+  case case15 =>
+    obtain ⟨_, rfl⟩ := stepScram_phase h
+    exact Or.inl ⟨_, rfl, .saslContinue _ _⟩
+  all_goals cases h <;> first
       | exact Or.inl ⟨_, rfl, .trust⟩
       | exact Or.inl ⟨_, rfl, .cleartext⟩
       | exact Or.inl ⟨_, rfl, .md5⟩
       | exact Or.inl ⟨_, rfl, .saslStart _⟩
-      | exact Or.inl ⟨_, rfl, .saslContinue _ _⟩
       | exact Or.inl ⟨_, rfl, .saslFinal _⟩
       | exact Or.inl ⟨_, rfl, .challengeOk _ (Or.inl rfl)⟩
       | exact Or.inl ⟨_, rfl, .challengeOk _ (Or.inr (Or.inl rfl))⟩

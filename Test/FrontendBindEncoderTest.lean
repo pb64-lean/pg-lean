@@ -6,7 +6,7 @@ open Pg.Protocol
 Exact differential coverage for the direct Bind encoder.  `bindReference`
 freezes the former compositional implementation independently of production.
 The small corpus crosses strings, formats, NULL/value layouts, and result
-formats; directed controls cover UInt16 count truncation and practical payload
+formats; directed controls cover UInt16 count rejection and practical payload
 length boundaries without requiring multi-gigabyte allocations.
 -/
 
@@ -26,7 +26,7 @@ length boundaries without requiring multi-gigabyte allocations.
 
 @[noinline] private def bindCandidate (portal statement : String)
     (paramFormats : Array UInt16) (params : Array (Option ByteArray))
-    (resultFormats : Array UInt16) : ByteArray :=
+    (resultFormats : Array UInt16) : Except String ByteArray :=
   Frontend.bind portal statement paramFormats params resultFormats
 
 private def bytesOfSize (size seed : Nat) : ByteArray := Id.run do
@@ -67,12 +67,12 @@ private def resultFormatCases : Array (Array UInt16) :=
 private def expectBind (testCase : BindCase) : IO Unit := do
   let reference := bindReference testCase.portal testCase.statement
     testCase.paramFormats testCase.params testCase.resultFormats
-  let candidate := bindCandidate testCase.portal testCase.statement
+  let candidate ← IO.ofExcept <| bindCandidate testCase.portal testCase.statement
     testCase.paramFormats testCase.params testCase.resultFormats
   unless candidate == reference do
     throw (IO.userError s!"{testCase.label}: wire bytes differ")
   if testCase.portal.isEmpty then
-    let cached := Frontend.bindUnnamedUtf8
+    let cached ← IO.ofExcept <| Frontend.bindUnnamedUtf8
       (Frontend.EncodedUtf8.ofString testCase.statement)
       testCase.paramFormats testCase.params testCase.resultFormats
     unless cached == reference do
@@ -125,29 +125,38 @@ def main : IO Unit := do
     expectBind testCase
     directedCount := directedCount + 1
 
-  /- The old encoder truncates the advertised counts through `UInt16.ofNat`
-  while still emitting every element.  Preserve that behavior on both sides
-  of the boundary instead of silently introducing validation. -/
+  let encoded := Frontend.EncodedUtf8.ofString "s"
   for count in #[65535, 65536, 65537] do
-    expectBind {
-      label := s!"parameter format count {count}", portal := "", statement := "s"
-      paramFormats := Array.replicate count 1, params := #[], resultFormats := #[]
-    }
-    expectBind {
-      label := s!"result format count {count}", portal := "", statement := "s"
-      paramFormats := #[], params := #[], resultFormats := Array.replicate count 1
-    }
-    expectBind {
-      label := s!"parameter count {count}", portal := "", statement := "s"
-      paramFormats := #[], params := Array.replicate count none, resultFormats := #[]
-    }
-    directedCount := directedCount + 3
+    let formats : Array UInt16 := Array.replicate count 1
+    let params : Array (Option ByteArray) := Array.replicate count none
+    let types := Array.replicate count (23 : UInt32)
+    match Frontend.parse "" "SELECT 1" types with
+    | .ok frame =>
+      unless count == 65535 && getUInt16? frame 15 == some 65535 &&
+          frame.size == 17 + 4 * count do
+        throw (IO.userError s!"wrong Parse frame for count {count}")
+    | .error _ =>
+      unless count > 65535 do throw (IO.userError "rejected maximum Parse count")
+    for (label, pf, ps, rf) in #[
+        ("parameter formats", formats, #[], #[]),
+        ("parameters", #[], params, #[]),
+        ("result formats", #[], #[], formats)] do
+      if count == 65535 then
+        expectBind {
+          label, portal := "", statement := "s"
+          paramFormats := pf, params := ps, resultFormats := rf }
+      else
+        unless (bindCandidate "" "s" pf ps rf).toOption.isNone &&
+            (Frontend.bindUnnamedUtf8 encoded pf ps rf).toOption.isNone do
+          throw (IO.userError s!"encoded {count} {label}")
+      directedCount := directedCount + 1
+    directedCount := directedCount + 1
 
   unless smallCount ==
       portals.size * statements.size * formatCases.size * paramCases.size *
         resultFormatCases.size do
     throw (IO.userError "small differential case count mismatch")
-  unless directedCount == directedCases.size + 9 do
+  unless directedCount == directedCases.size + 12 do
     throw (IO.userError "directed differential case count mismatch")
   IO.println <| s!"frontend Bind differential tests pass: small={smallCount} " ++
-    s!"directed={directedCount} count_edges=9 wire=exact"
+    s!"directed={directedCount} count_edges=12 wire=exact"

@@ -53,12 +53,12 @@ def renderTyped (cd : Pg.Protocol.ColumnDesc) (v : Option ByteArray) : String :=
       | some b => (String.fromUTF8? b).getD ("\\x" ++ Crypto.toHexLower b)
       | none => "NULL"
     | .error e => s!"<decode error: {e}>"
-  let rtArr (α : Type) [PgDecode α] [PgEncode α] [ToString α] : String :=
+  let rtArr (α : Type) [PgDecode α] (render : α → String) : String :=
     match decodeValue (α := Array (Option α)) cd.typeOid cd.format v with
     | .ok xs =>
       let parts := xs.map fun
         | none => "NULL"
-        | some x => toString x
+        | some x => render x
       "{" ++ String.intercalate "," parts.toList ++ "}"
     | .error e => s!"<decode error: {e}>"
   if v.isNone then "NULL"
@@ -72,16 +72,17 @@ def renderTyped (cd : Pg.Protocol.ColumnDesc) (v : Option ByteArray) : String :=
       | .ok b => "\\x" ++ Crypto.toHexLower b
       | .error e => s!"<decode error: {e}>"
     else if oid == Oid.date then rt Std.Time.PlainDate
-    else if oid == Oid.time then rt Std.Time.PlainTime
+    else if oid == Oid.time then rt PgTime
     else if oid == Oid.timestamp then rt Std.Time.PlainDateTime
     else if oid == Oid.timestamptz then rt Std.Time.Timestamp
     else if oid == Oid.interval then rt PgInterval
     else if oid == Oid.numeric then rt PgNumeric
-    else if #[Oid.int2Array, Oid.int4Array, Oid.int8Array].contains oid then rtArr Int
-    else if oid == Oid.float4Array || oid == Oid.float8Array then rtArr Float
+    else if #[Oid.int2Array, Oid.int4Array, Oid.int8Array, Oid.oidArray].contains oid then
+      rtArr Int toString
+    else if oid == Oid.float4Array || oid == Oid.float8Array then rtArr Float renderFloat
     else if #[Oid.text, Oid.varchar, Oid.bpchar, Oid.name, Oid.char, Oid.json,
               Oid.jsonb, Oid.uuid].contains oid then rt String
-    else if Oid.arrayElem oid != 0 then rtArr String
+    else if Oid.arrayElem oid != 0 then rtArr String id
     else rt String
 
 def printRowsTyped (rs : Rows) : IO Unit := do

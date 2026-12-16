@@ -55,6 +55,7 @@ lean_assurance_test(
         "Pg.rdIntAny_putUInt16",
         "Pg.rdIntAny_putInt32",
         "Pg.rdIntAny_putInt64BE",
+        "Pg.decode_binaryOid",
         "Pg.decode_encode_binaryInt2",
         "Pg.decode_encode_binaryInt4",
         "Pg.decode_encode_binaryInt8",

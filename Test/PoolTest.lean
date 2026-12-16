@@ -512,13 +512,17 @@ def failedReplacementCohortTest : IO Unit := do
   runAsync (Pool.close pool)
   finishServer serverTask "failed-replacement cohort server"
 
-/-- Two healthy initial sessions plus one gated reconnect that fails before
-authentication.  The healthy sessions keep their ordinary protocol loop so
-the test can prove an unrelated waiter is eventually handed that connection.
--/
+inductive Recovery where
+  | healthyReturns
+  | replacementSucceeds
+  | replacementFails
+  deriving BEq
+
+/-- Gate both the caller's startup failure and the subsequent replacement
+so the test controls which producer hands off to the queued waiter. -/
 def serveIndependentOpeningFailure (server : TCP.Socket.Server)
-    (control : ServerControl) (openingStarted failOpening : IO.Promise Unit) :
-    IO Unit := do
+    (control : ServerControl) (openingStarted failOpening allowReplacement : IO.Promise Unit)
+    (recovery : Recovery) : IO Unit := do
   let first ← server.accept.block
   let firstTask ← IO.asTask (serveSession first 0 control)
   let second ← server.accept.block
@@ -529,21 +533,30 @@ def serveIndependentOpeningFailure (server : TCP.Socket.Server)
     discard <| openingStarted.resolve ()
     awaitPromise failOpening "independent opening failure gate"
     (failing.shutdown).block
+  let replacement ← server.accept.block
+  awaitPromise allowReplacement "independent replacement gate"
+  if recovery == .replacementFails then
+    readStartup replacement
+    replacement.shutdown.block
+    serveSession (← server.accept.block) 4 control
+  else
+    serveSession replacement 3 control
   finishServer firstTask "independent producer first session"
   finishServer secondTask "independent producer second session"
   finishServer failingTask "independent producer failed opening"
 
-/-- A failed opening owns only the demand it was created to serve.  Another
-active lease is an independent producer for the already-queued FIFO waiter,
-so the opening error must not drain that waiter cohort. -/
-def independentProducerFailureTest : IO Unit := do
+/-- A failed direct opening must leave the FIFO ticket attached to a real
+producer even if the healthy lease never returns and timeouts are off. -/
+def independentProducerFailureTest (recovery : Recovery) : IO Unit := do
   let (server, port) ← mkServer
   let control ← ServerControl.new
   let openingStarted ← IO.Promise.new
   let failOpening ← IO.Promise.new
+  let allowReplacement ← IO.Promise.new
   let serverTask ← IO.asTask
-    (serveIndependentOpeningFailure server control openingStarted failOpening)
-  let pool ← openPool port { size := 2, acquireTimeoutMs := 2000, maxWaiters := 4 }
+    (serveIndependentOpeningFailure server control openingStarted failOpening allowReplacement
+      recovery)
+  let pool ← openPool port { size := 2, acquireTimeoutMs := 0, maxWaiters := 4 }
 
   let healthyHeld ← IO.Promise.new
   let releaseHealthy ← IO.Promise.new
@@ -579,21 +592,48 @@ def independentProducerFailureTest : IO Unit := do
   | .error (.connect _) => pure ()
   | _ => throw (IO.userError "failed opening did not reach its owning caller")
 
-  -- The failure must be local to `opener`: the unrelated ticket remains in
-  -- FIFO order while the healthy session is still leased.
   let afterFailure ← waitForStats pool
-    (fun stats => stats.active == 1 && stats.opening == 0 &&
+    (fun stats => stats.active == 1 && stats.opening == 1 &&
       stats.queuedWaiters == 1 && stats.idle == 0)
-    "independent waiter survived opening failure"
+    "independent waiter survived opening failure with a replacement reserved"
   expect (afterFailure.retiring == 0) "failed opener left a retiring slot"
-  discard <| releaseHealthy.resolve ()
+  match recovery with
+  | .healthyReturns =>
+    -- The healthy producer can still win the handoff while startup is pending.
+    discard <| releaseHealthy.resolve ()
+    expectQuerySuccess (← awaitTask waiter "independent surviving waiter")
+      "independent surviving waiter"
+    discard <| allowReplacement.resolve ()
+  | .replacementSucceeds | .replacementFails =>
+    let later ← Async.toIO
+      (Pool.withConnection pool fun connection => connection.query "WHO")
+    discard <| waitForStats pool (fun stats => stats.queuedWaiters == 2)
+      "subsequent caller queued behind original ticket"
+    discard <| allowReplacement.resolve ()
+    if recovery == .replacementSucceeds then
+      discard <| waitForStats pool (fun stats =>
+        stats.active == 1 && stats.queuedWaiters == 0 && stats.idle == 1)
+        "spare slot served both callers while healthy lease held"
+      for task in #[waiter, later] do
+        let result ← awaitTask task "recovered waiter"
+        expectQuerySuccess result "recovered waiter"
+        expect (result.toOption.bind firstCell? == some "backend-3".toUTF8)
+          "queued caller did not use the recovered session"
+    else
+      discard <| waitForStats pool (fun stats =>
+        stats.active == 1 && stats.queuedWaiters == 0 && stats.opening == 0 && stats.idle == 0)
+        "failed replacement drained both tickets without retrying in a loop"
+      for task in #[waiter, later] do
+        match ← awaitTask task "failed replacement waiter" with
+        | .error (.connect _) => pure ()
+        | _ => throw (IO.userError "failed replacement did not report the connection error")
+      expect ((← who pool) == "backend-4") "next caller did not reopen vacant slot"
+    discard <| releaseHealthy.resolve ()
   match ← awaitTask healthy "independent healthy producer" with
   | .ok () => pure ()
   | .error _ => throw (IO.userError "healthy producer failed while returning its lease")
-  expectQuerySuccess (← awaitTask waiter "independent surviving waiter")
-    "independent surviving waiter"
   let drained ← waitForStats pool
-    (fun stats => stats.idle == 1 && stats.active == 0 &&
+    (fun stats => stats.idle == 2 && stats.active == 0 &&
       stats.opening == 0 && stats.queuedWaiters == 0)
     "independent producer drain"
   expect (drained.retiring == 0) "independent producer drain left retiring work"
@@ -681,7 +721,9 @@ def main : IO Unit := do
   IO.println "pool: failed replacement cohort"
   failedReplacementCohortTest
   IO.println "pool: independent producer opening failure"
-  independentProducerFailureTest
+  independentProducerFailureTest .healthyReturns
+  independentProducerFailureTest .replacementSucceeds
+  independentProducerFailureTest .replacementFails
   IO.println "pool: graceful close"
   gracefulCloseTest
   IO.println "pool: eager failure cleanup"

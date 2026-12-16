@@ -392,6 +392,254 @@ def mkServer : IO (TCP.Socket.Server × UInt16) := do
   | .v4 sa => pure (server, sa.port)
   | .v6 _ => throw (IO.userError "unexpected v6 loopback")
 
+/-- Change both fields that a new DNS lookup would use. Cancellation must
+still reach the actual peer of the original socket, on the original port. -/
+private def cancelChecks (conn : Connection) (listener : TCP.Socket.Server) : IO Unit := do
+  expect (conn.peer == (← conn.socket.getPeerName) && conn.peer == (← listener.getSockName))
+    "connection lost its actual peer"
+  for stall in [false, true] do
+    let changed := { conn with host := "127.0.0.2", port := 0
+                               connectTimeoutMs := if stall then 250 else 5000 }
+    let task ← changed.cancel.toIO
+    let some socket ← (Pg.selectUntil ((← IO.monoNanosNow) + 2000000000)
+        listener.acceptSelector).block
+      | throw (IO.userError "cancel did not connect to the original peer")
+    let packet ← readStartup socket
+    expect (packet == encodeCancelRequest 7 (hex "00 00 00 2a")) "wrong CancelRequest"
+    let wait : Nat → IO (Option (Except IO.Error Unit)) := fun ms => do
+      (Pg.selectUntil ((← IO.monoNanosNow) + ms * 1000000) (Pg.completionSelector task)).block
+    if stall then
+      let some (.error e) ← wait 3000 | throw (IO.userError "cancel ignored the deadline")
+      expect ((toString e).contains "cancellation timed out") (toString e)
+      socket.shutdown.block
+    else
+      expect (← wait 50).isNone "cancel completed before peer EOF"
+      socket.shutdown.block
+      let some (.ok ()) ← wait 3000 | throw (IO.userError "cancel did not finish on EOF")
+
+/-- A valid SCRAM challenge at the iteration limit must consume only the
+remaining connect budget. The client must abort before sending a proof. -/
+private def scramDeadlineCheck : IO Unit := do
+  let (server, port) ← mkServer
+  let peer ← IO.asTask do
+    let client ← server.accept.block
+    discard (readStartup client)
+    send client (authSasl #["SCRAM-SHA-256"])
+    let first ← readMsg (← ServerConn.mk' client)
+    let some nonce := String.fromUTF8? (first.payload.extract
+        (first.payload.size - 24) first.payload.size)
+      | throw (IO.userError "invalid SCRAM nonce")
+    expect (first.tag == 112 && nonce.length == 24) "missing SCRAM initial response"
+    send client (authSaslContinue s!"r={nonce}server,s=AQIDBA==,i=16777216")
+    let some none ← (Pg.selectUntil ((← IO.monoNanosNow) + 5000000000)
+        (client.recvSelector 1)).block
+      | throw (IO.userError "deadline did not abort SCRAM before the client proof")
+    client.shutdown.block
+  let started ← IO.monoNanosNow
+  let .error e ← (connect {
+      host := "127.0.0.1", port, user := "u", password := some "pw"
+      connectTimeoutMs := 500 }).block.toBaseIO
+    | throw (IO.userError "accepted SCRAM challenge past its deadline")
+  expect ((toString e).contains "SCRAM authentication timed out") (toString e)
+  expect ((← IO.monoNanosNow) - started < 5000000000) "SCRAM deadline overrun"
+  if let .error e ← IO.wait peer then throw e
+
+private def runBounded (label : String) (op : Async α) : IO α := do
+  let task ← op.toIO
+  let some result ← (Pg.selectUntil ((← IO.monoNanosNow) + 5000000000)
+      (Pg.completionSelector task)).block
+    | throw (IO.userError s!"{label} did not finish")
+  IO.ofExcept result
+
+private def readyPeer (server : TCP.Socket.Server) : IO ServerConn := do
+  let client ← server.accept.block
+  discard <| readStartup client
+  send client (authOk ++ readyForQuery 'I')
+  ServerConn.mk' client
+
+private def copyRecoveryChecks : IO Unit := do
+  let (server, port) ← mkServer
+  let peer ← IO.asTask do
+    let sc ← readyPeer server
+    for _ in [:3] do
+      expect ((← readTagged sc) == 81) "expected Query before unexpected COPY IN"
+      send sc.client (copyInResponse 0 #[])
+      expect ((← readTagged sc) == 102) "expected CopyFail"
+      send sc.client (errorResponse "ERROR" "57014" "COPY failed" ++ readyForQuery 'I')
+    for _ in [:3] do
+      expect ((← readTagged sc) == 81) "expected Query before unexpected COPY OUT"
+      send sc.client (copyOutResponse 0 #[] ++ copyData (ascii "ignored") ++ copyDone ++
+        commandComplete "COPY 1" ++ readyForQuery 'I')
+    for _ in [:2] do
+      expect ((← readTagged sc) == 81) "expected failing COPY query"
+      send sc.client (errorResponse "ERROR" "42P01" "missing table" ++ readyForQuery 'I')
+    expect ((← readTagged sc) == 81) "expected recovery Query"
+    send sc.client (commandComplete "SELECT 1" ++ readyForQuery 'I')
+    expect ((← readTagged sc) == 88) "expected Terminate after COPY recovery"
+    sc.client.shutdown.block
+  let conn ← runAsync (connect { host := "127.0.0.1", port, user := "u" })
+  let sql := "COPY t FROM STDIN"
+  let check := fun (code : String) (result : Except Pg.Error Unit) => do
+    let .error (.server fields) := result
+      | throw (IO.userError s!"expected COPY server error {code}, got {repr result}")
+    expect (fields.sqlState? == some code) s!"lost COPY SQLSTATE {code}"
+  let unexpected := IO.userError "COPY invoked the wrong producer or sink"
+  check "57014" ((← runBounded "query COPY IN" (conn.query sql)).map fun _ => ())
+  check "57014" ((← runBounded "exec COPY IN" (conn.exec sql)).map fun _ => ())
+  check "57014" ((← runBounded "copyOut COPY IN"
+    (conn.copyOut sql (fun _ => throw unexpected))).map fun _ => ())
+  let producerRan ← IO.mkRef false
+  let producer : Async (Option ByteArray) := do
+    producerRan.set true
+    pure none
+  let out := "COPY t TO STDOUT"
+  let rejectOut := fun (result : Except Pg.Error Unit) =>
+    expect (result matches .error (.rejected (.rejectedInvalid "unexpected CopyOutResponse")))
+      "accepted unexpected COPY OUT"
+  rejectOut ((← runBounded "copyIn COPY OUT" (conn.copyIn out producer)).map fun _ => ())
+  rejectOut ((← runBounded "query COPY OUT" (conn.query out)).map fun _ => ())
+  rejectOut ((← runBounded "run COPY OUT" (conn.run #[.simpleQuery out])).map fun _ => ())
+  check "42P01" ((← runBounded "missing COPY IN"
+    (conn.copyIn "COPY missing FROM STDIN" producer)).map fun _ => ())
+  expect (!(← producerRan.get)) "producer ran before a valid CopyInResponse"
+  check "42P01" ((← runBounded "missing COPY OUT"
+    (conn.copyOut "COPY missing TO STDOUT" (fun _ => throw unexpected))).map fun _ => ())
+  let .ok tags ← runBounded "query after COPY" (conn.exec "SELECT 1")
+    | throw (IO.userError "connection unusable after COPY recovery")
+  expect (tags == #["SELECT 1"]) "COPY left a misattributed reply"
+  runBounded "close after COPY" conn.close
+  IO.ofExcept (← IO.wait peer)
+
+/-- Withhold ReadyForQuery even after receiving CopyFail. A concurrent close
+must still finish. COPY BOTH cannot be drained and must fail immediately. -/
+private def copyCloseChecks : IO Unit := do
+  for both in [false, true] do
+    let (server, port) ← mkServer
+    let peer ← IO.asTask do
+      let sc ← readyPeer server
+      expect ((← readTagged sc) == 81) "expected Query before COPY"
+      if both then send sc.client (copyBothResponse 0 #[])
+      else
+        send sc.client (copyInResponse 0 #[])
+        expect ((← readTagged sc) == 102) "close lost CopyFail"
+      let some none ← (Pg.selectUntil ((← IO.monoNanosNow) + 5000000000)
+          (sc.client.recvSelector 1)).block
+        | throw (IO.userError "COPY session was not shut down")
+    let conn ← runAsync (connect { host := "127.0.0.1", port, user := "u" })
+    let query ← (conn.query "COPY t FROM STDIN").toIO
+    runBounded "close during unexpected COPY" conn.close
+    match both, ← runBounded "unexpected COPY" (Async.ofAsyncTask query) with
+    | true, .error (.fatal (.protocol why)) => expect (why.contains "CopyBothResponse") why
+    | false, .error (.transport why) => expect (why.contains "ReadyForQuery") why
+    | _, _ => throw (IO.userError "wrong result for unrecoverable COPY")
+    IO.ofExcept (← IO.wait peer)
+
+/-- PostgreSQL ignores a Sync received during COPY IN. The next caller
+would never get a ReadyForQuery, even if CopyFail ended the simple query. -/
+private def queuedSyncCopyInCheck (suffix : ByteArray) : IO Unit := do
+  let (server, port) ← mkServer
+  let peer ← IO.asTask do
+    let sc ← readyPeer server
+    expect ((← readTagged sc) == 81) "expected Query before COPY IN"
+    expect ((← readTagged sc) == 83) "expected another caller's Sync"
+    send sc.client (copyInResponse 0 #[] ++ suffix)
+    let some none ← (Pg.selectUntil ((← IO.monoNanosNow) + 5000000000)
+        (sc.client.recvSelector 1)).block
+      | throw (IO.userError "expected shutdown after pipelined COPY IN")
+  let conn ← runAsync (connect { host := "127.0.0.1", port, user := "u" })
+  let query ← (conn.query "COPY t FROM STDIN").toIO
+  let sync ← (conn.run #[.sync]).toIO
+  runBounded "close after queued Sync during COPY IN" conn.close
+  expect ((← runBounded "COPY IN" (Async.ofAsyncTask query)) matches .error (.fatal (.protocol _)))
+    "pipelined COPY IN did not retire the session"
+  expect ((← runBounded "queued Sync" (Async.ofAsyncTask sync)) matches .error (.fatal (.protocol _)))
+    "queued Sync did not receive the protocol failure"
+  IO.ofExcept (← IO.wait peer)
+
+/-- Arrange for the reader to detach the call and resolve its completion
+while the producer is suspended, before either CopyData or CopyDone. -/
+private def copyLateFatalChecks : IO Unit := do
+  for chunk in [some (ascii "late"), none] do
+    let (server, port) ← mkServer
+    let producing ← IO.Promise.new
+    let peer ← IO.asTask do
+      let sc ← readyPeer server
+      expect ((← readTagged sc) == 81) "expected COPY query"
+      send sc.client (copyInResponse 0 #[])
+      runAsync (await producing)
+      send sc.client (errorResponse "FATAL" "57P01" "terminating COPY")
+      sc.client.shutdown.block
+    let conn ← runAsync (connect { host := "127.0.0.1", port, user := "u" })
+    let result ← runBounded "late COPY FATAL" <| conn.copyIn "COPY t FROM STDIN" do
+      producing.resolve ()
+      await conn.closeDone
+      pure chunk
+    let .error (.fatal (.serverFatal fields)) := result
+      | throw (IO.userError s!"lost COPY FATAL: {repr result}")
+    expect (fields.sqlState? == some "57P01" && fields.message? == some "terminating COPY")
+      "wrong COPY FATAL fields"
+    runBounded "close after COPY FATAL" conn.close
+    IO.ofExcept (← IO.wait peer)
+
+/-- A notification after ReadyForQuery lets the producer resume only after
+the reader has retired the COPY owner, while the session remains usable. -/
+private def copyLateErrorCheck : IO Unit := do
+  let (server, port) ← mkServer
+  let producing ← IO.Promise.new
+  let peer ← IO.asTask do
+    let sc ← readyPeer server
+    expect ((← readTagged sc) == 81) "expected COPY query"
+    send sc.client (copyInResponse 0 #[])
+    runAsync (await producing)
+    send sc.client (errorResponse "ERROR" "23514" "check violation" ++
+      readyForQuery 'I' ++ notification 7 "copy" "done")
+    expect ((← readTagged sc) == 81) "COPY sent a late control after ReadyForQuery"
+    send sc.client (commandComplete "SELECT 1" ++ readyForQuery 'I')
+    expect ((← readTagged sc) == 88) "expected Terminate"
+    sc.client.shutdown.block
+  let conn ← runAsync (connect { host := "127.0.0.1", port, user := "u" })
+  let resumed ← IO.mkRef false
+  let result ← runBounded "late COPY ERROR" <| conn.copyIn "COPY t FROM STDIN" do
+    producing.resolve ()
+    let .ok (some n) ← conn.waitNotification 3000 | throw (IO.userError "notification missing")
+    resumed.set (n.channel == "copy" && n.payload == "done")
+    pure (some (ascii "late"))
+  expect (← resumed.get) "producer did not resume after COPY completed"
+  let .error (.server fields) := result
+    | throw (IO.userError s!"lost COPY ERROR: {repr result}")
+  expect (fields.sqlState? == some "23514") "wrong COPY ERROR fields"
+  let .ok tags ← runBounded "query after late COPY error" (conn.exec "SELECT 1")
+    | throw (IO.userError "connection unusable after late COPY error")
+  expect (tags == #["SELECT 1"]) "late COPY data disturbed next query"
+  runBounded "close after late COPY error" conn.close
+  IO.ofExcept (← IO.wait peer)
+
+private def framingFailureCheck : IO Unit := do
+  for pipelined in [false, true] do
+    let (server, port) ← mkServer
+    let peer ← IO.asTask do
+      let sc ← readyPeer server
+      expect ((← readTagged sc) == 81) "expected Query"
+      if pipelined then expect ((← readTagged sc) == 81) "expected pipelined Query"
+      send sc.client (rowDescription #[col "one" 23] ++ row #["1"] ++
+        commandComplete "SELECT 1" ++ readyForQuery 'I' ++ hex "44 00 00 00 03")
+      sc.client.shutdown.block
+    let conn ← runAsync (connect { host := "127.0.0.1", port, user := "u" })
+    let first ← (conn.query "SELECT 1").toIO
+    if !pipelined then runBounded "reader observed bad header" (await conn.closeDone)
+    let second ← (conn.query "SELECT 2").toIO
+    let .ok rows ← runBounded "completed SELECT" (Async.ofAsyncTask first)
+      | throw (IO.userError "lost completed SELECT before framing failure")
+    expect (rows.size == 1 && rows[0]!.tag == "SELECT 1" && rows[0]!.rows == #[#[some (ascii "1")]])
+      "wrong completed result before framing failure"
+    let .error (.fatal (.decode reason)) ← runBounded "failed SELECT" (Async.ofAsyncTask second)
+      | throw (IO.userError "framing error did not fail the next operation")
+    expect (reason.contains "invalid message length 3") reason
+    expect ((← runBounded "retired connection" (conn.query "SELECT 3")) matches .error .closed)
+      "framing failure was reported more than once"
+    runBounded "close after framing error" conn.close
+    IO.ofExcept (← IO.wait peer)
+
 /-- Withhold ReadyForQuery until a notice handler has started closing the
 connection. Only the reader can drain the query that close is waiting on. -/
 private def noticeCloseChecks : IO Unit := do
@@ -1405,6 +1653,19 @@ public def main : IO Unit := do
   | .ok () => pure ()
   | .error e => throw e
 
+  scramDeadlineCheck
+
+  -- A PostgreSQL startup rejection cannot authorize a plaintext retry.
+  let hba := "no pg_hba.conf entry for host \"127.0.0.1\", user \"u\", database \"d\", "
+  let rejection := fun severity ending => ({ fields :=
+    #[(86, severity), (67, "28000"), (77, hba ++ ending)] } : ErrorFields)
+  expect (SslMode.allow.fallbackTriggered (rejection "FATAL" "no encryption"))
+    "allow should retry the standard pg_hba mismatch over TLS"
+  expect (!SslMode.allow.fallbackTriggered (rejection "ERROR" "no encryption"))
+    "allow retried a non-fatal error"
+  expect (!SslMode.prefer.fallbackTriggered (rejection "FATAL" "SSL encryption"))
+    "prefer downgraded after PostgreSQL startup"
+
   -- PostgreSQL's unframed SSLRequest negotiation.
   let (sslPreferServer, sslPreferPort) ← mkServer
   let sslPreferTask ← IO.asTask (serveSslPreferN sslPreferServer)
@@ -1457,6 +1718,8 @@ public def main : IO Unit := do
   expect ((← runAsync conn.negotiatedSaslMechanism?).isNone)
     "trust-auth connection unexpectedly retained a SASL mechanism"
 
+  cancelChecks conn server
+
   -- A TLS connection must also negotiate TLS on its fresh cancellation
   -- socket. If that server replies N, cancel fails closed after the exact
   -- SSLRequest instead of exposing BackendKeyData in a raw CancelRequest.
@@ -1470,6 +1733,7 @@ public def main : IO Unit := do
   let tlsCancelConn := {
     conn with
     tls := some tlsMarker
+    peer := ← cancelServer.getSockName
     port := cancelPort
     connectTimeoutMs := 1000
   }
@@ -1538,6 +1802,13 @@ public def main : IO Unit := do
   mixedSpanChecks
   pendingLifecycleFailureChecks
   noticeCloseChecks
+  copyRecoveryChecks
+  copyCloseChecks
+  queuedSyncCopyInCheck ByteArray.empty
+  queuedSyncCopyInCheck (errorResponse "ERROR" "57014" "COPY canceled" ++ readyForQuery 'I')
+  copyLateFatalChecks
+  copyLateErrorCheck
+  framingFailureCheck
 
   -- COPY IN / COPY OUT through the shell
   let (server4, port4) ← mkServer
@@ -1576,6 +1847,16 @@ public def main : IO Unit := do
   -- coordinator's protocol state.
   let expectRejected (result : Except Pg.Error (Array Machine.Event)) (label : String) :=
     expect (result matches .error (.rejected _)) label
+  let tooMany := Array.replicate 65536 none
+  expectRejected (← runAsync (concurrentConn.run #[.parse "" "SELECT 1" (Array.replicate 65536 23),
+    .sync])) "oversized Parse rejected"
+  expectRejected (← runAsync (concurrentConn.run #[.parse "" "SELECT 1", .bind "" "" #[] tooMany,
+    .sync])) "oversized Bind rejected after a valid Parse"
+  expect ((← runAsync (concurrentConn.executeSpans "s" tooMany)) matches
+    .error (.rejected (.rejectedInvalid _))) "oversized span Bind rejected"
+  expect ((← runAsync (concurrentConn.executeSpansUtf8
+    (Frontend.EncodedUtf8.ofString "s") #[] #[] (Array.replicate 65536 0))) matches
+    .error (.rejected (.rejectedInvalid _))) "oversized cached result format count rejected"
   expectRejected (← runAsync (concurrentConn.run #[])) "empty run rejected"
   expectRejected (← runAsync (concurrentConn.run #[.parse "" "SELECT 1"]))
     "unbounded run rejected"
