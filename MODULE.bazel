@@ -12,9 +12,9 @@ bazel_dep(name = "rules_lean", version = "0.1.0")
 bazel_dep(name = "rules_cc", version = "0.2.17")
 archive_override(
     module_name = "rules_lean",
-    urls = ["https://github.com/pb64-lean/rules_lean/archive/9803f8057d142ca3d652a8ba30f91cc260d05acc.tar.gz"],
-    strip_prefix = "rules_lean-9803f8057d142ca3d652a8ba30f91cc260d05acc",
-    integrity = "sha256-+mvsMahwFY5/WcxE89Gqskio6HCFi1XSWEZonNSISpo=",
+    urls = ["https://github.com/pb64-lean/rules_lean/archive/adb58bc254ef17660fe151877ec87247eda17756.tar.gz"],
+    strip_prefix = "rules_lean-adb58bc254ef17660fe151877ec87247eda17756",
+    integrity = "sha256-gqaNykmztEYMDSP01ykwB0FV3GUVpvuHs/xKlj4QsfY=",
 )
 
 # TLS 1.3 protocol/crypto foundation, including X.509 certificate-purpose
